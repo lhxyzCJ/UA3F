@@ -7,15 +7,15 @@ license.workspace = true
 
 [dependencies]
 ua3f-paths = { path = "../ua3f-paths" }
-serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
-thiserror = "2"
-log = { version = "0.4", features = ["std"] }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-flate2 = "1"
-libc = "0.2"
-http = "1"
-tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros", "rt-multi-thread"] }
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+log.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+libc.workspace = true
+http.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

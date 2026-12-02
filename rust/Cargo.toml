@@ -1,8 +1,20 @@
 [workspace]
 resolver = "2"
-members = ["ua3f-core", "ua3f-paths"]
+members = ["ua3f-core", "ua3f-paths", "ua3f-rule"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+thiserror = "2"
+log = { version = "0.4", features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+flate2 = "1"
+libc = "0.2"
+http = "1"
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros", "rt-multi-thread"] }
+tempfile = "3"

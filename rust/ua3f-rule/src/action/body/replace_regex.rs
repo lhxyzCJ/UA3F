@@ -1,0 +1,93 @@
+//! `body.ReplaceRegex`: rewrites a request/response body with a .NET-style
+//! regex (`regexp2.Compile(pattern)`, case-sensitive).
+
+use std::sync::Arc;
+
+use ua3f_core::common::{Action, ActionType, BoxError, Direction, Metadata};
+use ua3f_core::statistics::Recorder;
+
+use crate::regex::{compile, replace_all};
+
+use super::super::ActionError;
+
+pub struct ReplaceRegex {
+    // Kept for parity with the Go struct; the body action never reads it.
+    _recorder: Option<Arc<Recorder>>,
+    replace_regex: fancy_regex::Regex,
+    replace_value: String,
+    direction: Direction,
+    contine: bool,
+}
+
+impl ReplaceRegex {
+    pub fn new(
+        recorder: Option<Arc<Recorder>>,
+        replace_regex: &str,
+        replace_value: impl Into<String>,
+        contine: bool,
+        direction: Direction,
+    ) -> Option<Self> {
+        let replace_regex = match compile(replace_regex) {
+            Ok(regex) => regex,
+            Err(error) => {
+                ::log::error!("regexp2.Compile error={error}");
+                return None;
+            }
+        };
+
+        Some(Self {
+            _recorder: recorder,
+            replace_regex,
+            replace_value: replace_value.into(),
+            direction,
+            contine,
+        })
+    }
+}
+
+impl Action for ReplaceRegex {
+    fn action_type(&self) -> ActionType {
+        ActionType::ReplaceRegex
+    }
+
+    fn execute(&self, metadata: &mut Metadata) -> Result<bool, BoxError> {
+        let body = match self.direction {
+            Direction::Request => {
+                if metadata.request.is_none() {
+                    return Err(ActionError::RequestNil.into());
+                }
+                metadata.request_body(true)
+            }
+            Direction::Response => {
+                if metadata.response.is_none() {
+                    return Err(ActionError::ResponseNil.into());
+                }
+                metadata.response_body(true)
+            }
+            Direction::Dual => None,
+        };
+
+        let body_str = match body {
+            Some(body) => String::from_utf8_lossy(&body).into_owned(),
+            None => String::new(),
+        };
+
+        let replace_value = replace_all(&self.replace_regex, &body_str, &self.replace_value);
+
+        match self.direction {
+            Direction::Request => {
+                metadata.update_request_body(replace_value.into_bytes(), true);
+            }
+            Direction::Response => {
+                metadata.update_response_body(replace_value.into_bytes(), true);
+            }
+            Direction::Dual => {}
+        }
+
+        Ok(self.contine)
+    }
+
+    fn direction(&self) -> Direction {
+        self.direction
+    }
+}

@@ -27,8 +27,10 @@ Generated from `rust-anything analyze . --whole-app` (plan JSON kept at
 | `ua3f-api` | `api` | `internal/api` |
 | `ua3f-cli` | `main`, `cmd` | `main.go`, `cmd/` |
 
-Only `ua3f-core` exists so far; the other crates are created when their wave
-starts.
+The workspace currently contains `ua3f-core` (config, sniff, common, log,
+daemon, statistics), `ua3f-paths` (Go-compatible path helpers extracted so the
+`rust-anything` gate can read the log port without pulling in process spawning)
+and `ua3f-rule` (actions). The other crates are created when their wave starts.
 
 ## Port waves (from `rust-anything analyze --whole-app`)
 
@@ -46,11 +48,11 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 1 | `internal/log/` | 261 | `ua3f-core::log` | [x] |
 | 2 | `internal/mitm/` | 356 | `ua3f-mitm::mitm` | [ ] |
 | 2 | `internal/netfilter/` | 758 | `ua3f-netfilter::netfilter` | [ ] |
-| 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [ ] |
+| 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [!] writes raw HTTP to the client socket; needs the async `ConnLink` write path, ported with the rewriters (wave 7) |
 | 2 | `internal/statistics/` | 432 | `ua3f-core::statistics` | [x] |
-| 3 | `internal/rule/action/body/` | 95 | `ua3f-rule::action::body` | [ ] |
-| 3 | `internal/rule/action/header/` | 343 | `ua3f-rule::action::header` | [ ] |
-| 4 | `internal/rule/action/` | 231 | `ua3f-rule::action` | [ ] |
+| 3 | `internal/rule/action/body/` | 95 | `ua3f-rule::action::body` | [x] |
+| 3 | `internal/rule/action/header/` | 343 | `ua3f-rule::action::header` | [x] |
+| 4 | `internal/rule/action/` | 231 | `ua3f-rule::action` | [x] (redirect actions deferred with the redirect unit) |
 | 5 | `internal/rule/match/` | 778 | `ua3f-rule::match` | [ ] |
 | 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [ ] |
 | 6 | `internal/rule/` | 108 | `ua3f-rule::rule` | [ ] |
@@ -70,10 +72,12 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 Implementation order inside a wave: dependency-free units first. In wave 1 the
 non-eBPF units (`common`, `log`, `daemon`) are done before the two `bpf` units.
 
-Wave 0 and the non-eBPF part of wave 1 are ported and tested (config, sniff,
-common, log, daemon); the two `internal/bpf` units stay deferred until a
-clang/aya toolchain is available. Next: wave 2 (`mitm`, `netfilter`,
-`rule/action/redirect`, `statistics`).
+Waves 0-4 except the two `internal/bpf` units and the redirect actions are
+ported and tested (config, sniff, common, log, daemon, statistics, header/body
+actions and the action factories). The `internal/bpf` units stay deferred until
+a clang/aya toolchain is available; `rule/action/redirect` is deferred to the
+rewriter wave because it writes raw HTTP to the client socket. Next: wave 2
+`mitm` and `netfilter`, then wave 5 `rule/match` and `server/base`.
 
 ## Go → Rust dependency replacements
 
@@ -85,7 +89,7 @@ clang/aya toolchain is available. Next: wave 2 (`mitm`, `netfilter`,
 | `dlclark/regexp2` | `fancy-regex` | good |
 | `go.yaml.in/yaml/v3` | `serde_yaml` | good |
 | `go-chi/chi/v5` | `axum` | partial |
-| `gopkg.in/natefinch/lumberjack.v2` | `tracing-appender` / `rolling-file` | good |
+| `gopkg.in/natefinch/lumberjack.v2` | custom `log::RollingFile` (`ua3f-core::log`) | good |
 | `hashicorp/golang-lru/v2/expirable` | `moka` | good |
 | `coreos/go-iptables` | `iptables` crate / `rustables` | research |
 | `sigs.k8s.io/knftables` | `rustables` (nftables netlink) | research |
