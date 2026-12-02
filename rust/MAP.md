@@ -1,0 +1,115 @@
+# UA3F → Rust: whole-app map
+
+Source: Go module `github.com/sunbk201/ua3f`, branch `rust` at commit `8747234`
+(identical to `master`). The Rust rewrite lives in `rust/` on the same branch;
+the Go tree stays untouched so the two implementations can be compared.
+
+Generated from `rust-anything analyze . --whole-app` (plan JSON kept at
+`/tmp/ua3f-whole.json` during the port).
+
+## Shape and entry point
+
+- Shape: `cli`
+- Entry point: `main.go` → `cmd/root.go` (`cobra` command + `viper` flags/env/config)
+- Runtime: Linux daemon (OpenWrt-focused) with transparent-proxy modes
+  (`SOCKS5`, `HTTP`, `TPROXY`, `REDIRECT`, `NFQUEUE`), optional MITM, HTTP API.
+
+## Rust workspace layout
+
+| Crate | Modules | Go source |
+| --- | --- | --- |
+| `ua3f-core` | `config`, `sniff`, `common`, `log`, `daemon`, `statistics` | `internal/config`, `internal/sniff`, `internal/common`, `internal/log`, `internal/daemon`, `internal/statistics` |
+| `ua3f-rule` | `rule`, `match`, `action::{header, body, redirect}` | `internal/rule/...` |
+| `ua3f-rewrite` | `rewrite` | `internal/rewrite` |
+| `ua3f-mitm` | `mitm` | `internal/mitm` |
+| `ua3f-netfilter` | `netfilter`, `bpf::{sockmap, tc}`, `netlink` | `internal/netfilter`, `internal/bpf/...`, `internal/server/netlink` |
+| `ua3f-server` | `base`, `http`, `socks5`, `redirect`, `tproxy`, `nfqueue`, `desync` | `internal/server/...` |
+| `ua3f-api` | `api` | `internal/api` |
+| `ua3f-cli` | `main`, `cmd` | `main.go`, `cmd/` |
+
+Only `ua3f-core` exists so far; the other crates are created when their wave
+starts.
+
+## Port waves (from `rust-anything analyze --whole-app`)
+
+Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
+(needs eBPF/clang toolchain or kernel-side work).
+
+| Wave | Unit | LOC | Rust | Status |
+| --- | --- | --- | --- | --- |
+| 0 | `internal/config/` | 244 | `ua3f-core::config` | [x] |
+| 0 | `internal/sniff/` | 374 | `ua3f-core::sniff` | [x] |
+| 1 | `internal/bpf/sockmap/` | 325 | `ua3f-netfilter::bpf::sockmap` | [!] C eBPF program (`sockmap.c`) + bpf2go loader; port loader to `aya`, keep C object |
+| 1 | `internal/bpf/tc/` | 482 | `ua3f-netfilter::bpf::tc` | [!] C eBPF program (`tc.c`) + bpf2go loader; port loader to `aya`, keep C object |
+| 1 | `internal/common/` | 976 | `ua3f-core::common` | [ ] |
+| 1 | `internal/daemon/` | 188 | `ua3f-core::daemon` | [ ] |
+| 1 | `internal/log/` | 261 | `ua3f-core::log` | [ ] |
+| 2 | `internal/mitm/` | 356 | `ua3f-mitm::mitm` | [ ] |
+| 2 | `internal/netfilter/` | 758 | `ua3f-netfilter::netfilter` | [ ] |
+| 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [ ] |
+| 2 | `internal/statistics/` | 432 | `ua3f-core::statistics` | [ ] |
+| 3 | `internal/rule/action/body/` | 95 | `ua3f-rule::action::body` | [ ] |
+| 3 | `internal/rule/action/header/` | 343 | `ua3f-rule::action::header` | [ ] |
+| 4 | `internal/rule/action/` | 231 | `ua3f-rule::action` | [ ] |
+| 5 | `internal/rule/match/` | 778 | `ua3f-rule::match` | [ ] |
+| 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [ ] |
+| 6 | `internal/rule/` | 108 | `ua3f-rule::rule` | [ ] |
+| 6 | `internal/server/desync/` | 620 | `ua3f-server::desync` | [ ] |
+| 6 | `internal/server/netlink/` | 534 | `ua3f-netfilter::netlink` | [ ] |
+| 7 | `internal/api/` | 315 | `ua3f-api::api` | [ ] |
+| 7 | `internal/rewrite/` | 589 | `ua3f-rewrite::rewrite` | [ ] |
+| 8 | `internal/server/http/` | 209 | `ua3f-server::http` | [ ] |
+| 8 | `internal/server/nfqueue/` | 487 | `ua3f-server::nfqueue` | [ ] |
+| 8 | `internal/server/redirect/` | 440 | `ua3f-server::redirect` | [ ] |
+| 8 | `internal/server/socks5/` | 353 | `ua3f-server::socks5` | [ ] |
+| 8 | `internal/server/tproxy/` | 786 | `ua3f-server::tproxy` | [ ] |
+| 9 | `internal/server/` | 48 | `ua3f-server::server` | [ ] |
+| 10 | `cmd/` | 331 | `ua3f-cli::cmd` | [ ] |
+| 11 | `main.go` | 9 | `ua3f-cli::main` | [ ] |
+
+Implementation order inside a wave: dependency-free units first. In wave 1 the
+non-eBPF units (`common`, `log`, `daemon`) are done before the two `bpf` units.
+
+## Go → Rust dependency replacements
+
+| Go dependency | Rust replacement | Fit |
+| --- | --- | --- |
+| `spf13/cobra` | `clap` | good |
+| `spf13/viper` | hand-rolled `Settings` (defaults < file < env/flags) + `serde_yaml` | partial (viper behavior recorded in tests) |
+| `go-playground/validator` | `validator` | good |
+| `dlclark/regexp2` | `fancy-regex` | good |
+| `go.yaml.in/yaml/v3` | `serde_yaml` | good |
+| `go-chi/chi/v5` | `axum` | partial |
+| `gopkg.in/natefinch/lumberjack.v2` | `tracing-appender` / `rolling-file` | good |
+| `hashicorp/golang-lru/v2/expirable` | `moka` | good |
+| `coreos/go-iptables` | `iptables` crate / `rustables` | research |
+| `sigs.k8s.io/knftables` | `rustables` (nftables netlink) | research |
+| `vishvananda/netlink`, `mdlayher/netlink` | `rtnetlink`, `netlink-packet-*` | research |
+| `google/gopacket` (`/layers`) | `etherparse` / `pnet` | research |
+| `florianl/go-nfqueue/v2` | `nfqueue` (libnetfilter_queue binding) | research |
+| `cilium/ebpf` (+`/link`, `/rlimit`) | `aya` (+ `aya-bpf`) | research |
+| `gorilla/websocket` | `axum` WebSocket / `tokio-tungstenite` | good |
+| `luyuhuang/subsocks/socks` | `tokio-socks` | good |
+| `gonetx/ipset` | `ipset` crate / `rustables` | research |
+| `software.sslmate.com/src/go-pkcs12` | `pkcs12` crate | good |
+| `golang.org/x/sys/unix` | `nix` / `rustix` | good |
+| `golang.org/x/net` | `std` / `tokio` | good |
+
+## rust-anything bridgeable units
+
+`rust-anything analyze` reports cgo-bridgeable exports only for:
+`internal/daemon/` (6), `internal/log/` (3), `internal/netfilter/` (3),
+`internal/server/netlink/` (1). For these units the plan is to validate the
+hand-written port with the rust-anything bridge/record/diff/gate flow
+(`--end-state bindings`), since `rust-anything go` cannot select any hot
+function in this repository (see `DECISIONS.md`, A1).
+
+## Verification per wave
+
+1. `cargo test -p <crate>` — unit + ported tests.
+2. `cargo clippy -p <crate> --all-targets` — no warnings.
+3. For bridgeable units: `rust-anything bridge/record/diff/gate` against the Go
+   original.
+4. Integration: build `ua3f` binary, `ua3f --version`, `ua3f -g` template
+   generation, `ua3f -c config.yaml -t` (test config), then mode-by-mode smoke
+   tests as the servers come online.

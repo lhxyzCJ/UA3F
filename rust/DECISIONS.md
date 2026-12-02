@@ -1,0 +1,138 @@
+# Decisions: UA3F → Rust
+
+Format: each decision records the question, the choice, and the reason. The
+`D*` entries come from `rust-anything analyze . --whole-app`; the `A*` entries
+are project decisions taken during the port.
+
+## Project decisions
+
+### A1 — Hand-written Rust rewrite instead of `rust-anything go`
+
+**Question:** `rust-anything go -- UA3F` cannot port this repository. Why, and
+what do we do instead?
+
+**Decision:** Port the whole application by hand, wave by wave, in `rust/` on
+branch `rust`.
+
+**Reason:**
+- `rust-anything go` needs a hot function that is (a) exported by a unit,
+  (b) data-only, (c) package-level, (d) profiled from a `go test` run. UA3F has
+  none: every hot path is a pointer-receiver method
+  (`internal/rewrite.PacketRewriter.RewritePacketUserAgent`,
+  `RuleRewriter.RewriteRequest`, `rule.Engine.MatchWithRuleIndex`), and the Go
+  bridge only extracts top-level `function_declaration`s (methods are never
+  exports).
+- `rust-anything analyze` reports `bridgeable = 0` for all core units; the only
+  bridgeable units are OS helpers (`daemon`, `log`, `netfilter`, `netlink`).
+- The whole-app recording flow (`app record`) cannot faithfully drive a
+  transparent-proxy daemon that depends on netfilter/TPROXY/NFQUEUE and kernel
+  state, so it cannot produce a full-app equivalence oracle.
+- Conclusion: a hand-written rewrite is the only route to a complete Rust UA3F.
+  rust-anything is still used for the whole-app plan, for the four bridgeable
+  units (bridge/record/diff/gate as an equivalence check), and for its language
+  guides.
+
+### A2 — Rust workspace layout
+
+**Decision:** A Cargo workspace in `rust/` with crates split along the Go
+packages' dependency direction: `ua3f-core` (config, sniff, common, log,
+daemon, statistics), `ua3f-rule`, `ua3f-rewrite`, `ua3f-mitm`,
+`ua3f-netfilter`, `ua3f-server`, `ua3f-api`, `ua3f-cli`. See `MAP.md`.
+
+**Reason:** Keeps the rewrite testable per unit, avoids one giant crate, and
+mirrors the Go package graph so the map stays readable.
+
+### A3 — Port order
+
+**Decision:** Follow the analyze waves, but inside a wave do dependency-free
+units first and defer kernel-side units. Concretely: wave 0 (`config`, `sniff`)
+done; then wave 1 `common` → `log` → `daemon`; the two `bpf` units are deferred
+until the eBPF toolchain (clang `bpf` target + `aya`) is set up; then the rule
+engine, rewrite, statistics/mitm, netfilter/netlink, servers, api, cli.
+
+**Reason:** `common`/`log` are imported by almost everything and unblock the
+rest; eBPF work has a different toolchain and can land later without blocking
+user-space code.
+
+### A4 — Config behavior
+
+**Decision:** Port `internal/config` as a hand-rolled layered `Settings`:
+defaults < config file < env/flags, with mapstructure-style weak typing, the
+legacy `RULES` → `RULE` alias, the `l3-rewrite` → top-level field merge, and
+go-playground/validator-equivalent validation. Template generation writes the
+same YAML as the Go version.
+
+**Reason:** viper+mapstructure behavior is the observable contract of the Go
+binary (flags, `UA3F_*` env vars, YAML). `figment` covers only part of it, so
+the behavior is encoded in `ua3f-core::config` and locked by ported tests.
+
+### A5 — Sniffing API
+
+**Decision:** Rust sniffers take `&[u8]` (the already-buffered bytes) and
+return `Result<_, PeekEof>` where Go returns `io.EOF`; `sniff_protocol` returns
+the `Protocol` enum.
+
+**Reason:** `bufio.Reader.Peek` has no direct Rust equivalent; call sites own
+the buffer anyway. Behavior (including `SniffProtocol` not testing WebSocket)
+is preserved and covered by tests.
+
+### A6 — YAML and logging libraries
+
+**Decision:** `serde_yaml` for config/template YAML; `tracing` +
+`tracing-appender`/rolling file for the log unit; `tracing-subscriber` with a
+broadcast layer for the API log stream.
+
+**Reason:** Closest ecosystem equivalents of `go.yaml.in/yaml/v3` and
+`lumberjack`; the log unit's contract (levels, file rotation, broadcast to API)
+is what must be preserved.
+
+### A7 — Go tree untouched
+
+**Decision:** All Rust code goes under `rust/`; the Go implementation is not
+modified (the temporary benchmark used for `rust-anything profile` was deleted).
+
+**Reason:** The Go binary remains the reference oracle for differential tests,
+and the user asked for the refactor on the current branch without breaking the
+existing project.
+
+### A8 — Error handling
+
+**Decision:** Use `thiserror` for typed errors per unit and keep Go's error
+wording where it is user-visible; no `anyhow` in library crates.
+
+**Reason:** Typed errors preserve the ported tests' expectations and make
+mapping back to Go call sites straightforward.
+
+## Whole-app decisions from `rust-anything analyze`
+
+Status: `accepted` = the recommendation is adopted as-is.
+
+| ID | Topic | Recommendation | Status |
+| --- | --- | --- | --- |
+| D1 | shape | Port every entry point as a `clap` front door | accepted |
+| D2 | `coreos/go-iptables/iptables` | research crate before porting | accepted (research in wave 2) |
+| D3 | `hashicorp/golang-lru/v2/expirable` | research crate | accepted (`moka`) |
+| D4 | `sigs.k8s.io/knftables` | research crate | accepted (research in wave 2) |
+| D5 | `florianl/go-nfqueue/v2` | research crate | accepted (research in wave 8) |
+| D6 | `golang.org/x/sys/unix` | research crate | accepted (`nix`/`rustix`) |
+| D7 | `google/gopacket/layers` | research crate | accepted (`etherparse`) |
+| D8 | `cilium/ebpf` | research crate | accepted (`aya`) |
+| D9 | `cilium/ebpf/link` | research crate | accepted (`aya`) |
+| D10 | `cilium/ebpf/rlimit` | research crate | accepted (`aya`) |
+| D11 | `google/gopacket` | research crate | accepted (`etherparse`) |
+| D12 | `mdlayher/netlink` | research crate | accepted (`netlink-packet-*`) |
+| D13 | `go-viper/mapstructure/v2` | research crate | accepted (replaced by `Settings`) |
+| D14 | `gonetx/ipset` | research crate | accepted (research in wave 2) |
+| D15 | `gorilla/websocket` | research crate | accepted (`axum`/`tokio-tungstenite`) |
+| D16 | `luyuhuang/subsocks/socks` | research crate | accepted (`tokio-socks`) |
+| D17 | `vishvananda/netlink` | research crate | accepted (`rtnetlink`) |
+| D18 | `go.yaml.in/yaml/v3` | research crate | accepted (`serde_yaml`) |
+| D19 | `natefinch/lumberjack.v2` | research crate | accepted (`tracing-appender`) |
+| D20 | `software.sslmate.com/src/go-pkcs12` | research crate | accepted (`pkcs12`) |
+| D21 | `coreos/go-iptables` | research crate | accepted (declared-only) |
+| D22 | `hashicorp/golang-lru/v2` | research crate | accepted (declared-only) |
+| D23 | `luyuhuang/subsocks` | research crate | accepted (declared-only) |
+| D24 | `golang.org/x/net` | research crate | accepted (declared-only) |
+| D25 | `golang.org/x/sys` | research crate | accepted (declared-only) |
+| D26 | `spf13/viper` → `config`+`figment` (partial) | use it + record uncovered behavior | replaced by A4 (hand-rolled `Settings`) |
+| D27 | `go-chi/chi/v5` → `axum` (partial) | use it + record uncovered behavior | accepted (wave 7) |
