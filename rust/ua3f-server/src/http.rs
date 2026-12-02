@@ -276,6 +276,7 @@ impl HttpServerInner {
                     request,
                     reader.as_mut().expect("reader"),
                     writer.as_mut().expect("writer"),
+                    &src_addr,
                 )
                 .await;
             if !keep_alive {
@@ -290,14 +291,18 @@ impl HttpServerInner {
 
     async fn handle_http(
         &self,
-        request: HttpRequest,
+        mut request: HttpRequest,
         _reader: &mut ua3f_core::common::Http1Reader<OwnedReadHalf>,
         writer: &mut OwnedWriteHalf,
+        peer_addr: &str,
     ) -> bool {
         let keep_alive = !request_wants_close(&request);
         let mut metadata = Metadata::new();
         let is_head = request.method == http::Method::HEAD;
-    metadata.update_request(request);
+        // `net/http` fills `Request.RemoteAddr` before calling the handler;
+        // SRC-IP rules and the connection record depend on it.
+        request.remote_addr = peer_addr.to_string();
+        metadata.update_request(request);
         let record = ConnectionRecord::new(
             Protocol::Http,
             metadata.src_addr(),

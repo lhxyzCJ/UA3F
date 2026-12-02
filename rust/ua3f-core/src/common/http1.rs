@@ -377,7 +377,55 @@ pub async fn write_request<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// `textproto.CanonicalMIMEHeaderKey` for the names accepted by `http`.
+/// `HeaderName::as_str` is always lowercase, so this only has to capitalize
+/// the first letter and every letter after a hyphen.
+fn canonical_header_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut upper = true;
+    for ch in name.chars() {
+        if ch == '-' {
+            out.push(ch);
+            upper = true;
+        } else if upper {
+            out.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Go's `http.Header.writeSubset` sorts the canonical header names and writes
+/// one line per value. The excluded names are handled by the caller.
+fn sorted_header_lines(
+    headers: &HeaderMap,
+    excluded: &[http::header::HeaderName],
+) -> Vec<(String, Vec<u8>)> {
+    let mut lines = Vec::with_capacity(headers.len());
+    for (name, value) in headers.iter() {
+        if excluded.contains(name) {
+            continue;
+        }
+        lines.push((canonical_header_name(name.as_str()), value.as_bytes().to_vec()));
+    }
+    lines.sort_by(|left, right| left.0.cmp(&right.0));
+    lines
+}
+
+fn append_header(out: &mut Vec<u8>, name: &str, value: &[u8]) {
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(value);
+    out.extend_from_slice(b"\r\n");
+}
+
 /// Serializes one HTTP request (synchronous variant of [`write_request`]).
+///
+/// The header order and canonical casing mirror Go's `http.Request.Write`:
+/// `Host` first, then `User-Agent`, the framing header, then the remaining
+/// headers sorted by canonical name.
 pub fn serialize_request(request: &HttpRequest) -> Vec<u8> {
     let mut head = Vec::with_capacity(256);
     head.extend_from_slice(request.method.as_str().as_bytes());
@@ -392,32 +440,40 @@ pub fn serialize_request(request: &HttpRequest) -> Vec<u8> {
     head.extend_from_slice(version_str(request.version).as_bytes());
     head.extend_from_slice(b"\r\n");
 
-    let chunked = request.chunked || !request.trailers.is_empty();
-    for (name, value) in request.headers.iter() {
-        if *name == http::header::HOST
-            || *name == http::header::CONTENT_LENGTH
-            || *name == http::header::TRANSFER_ENCODING
-            || *name == http::header::TRAILER
-        {
-            continue;
-        }
-        head.extend_from_slice(name.as_str().as_bytes());
-        head.extend_from_slice(b": ");
-        head.extend_from_slice(value.as_bytes());
-        head.extend_from_slice(b"\r\n");
-    }
     if !request.host.is_empty() {
-        head.extend_from_slice(b"Host: ");
-        head.extend_from_slice(request.host.as_bytes());
-        head.extend_from_slice(b"\r\n");
+        append_header(&mut head, "Host", request.host.as_bytes());
+    }
+    if let Some(value) = request.headers.get(http::header::USER_AGENT) {
+        if !value.is_empty() {
+            append_header(&mut head, "User-Agent", value.as_bytes());
+        }
+    }
+
+    let chunked = request.chunked || !request.trailers.is_empty();
+    if chunked {
+        append_header(&mut head, "Transfer-Encoding", b"chunked");
+    } else if let Some(body) = &request.body {
+        append_header(
+            &mut head,
+            "Content-Length",
+            body.len().to_string().as_bytes(),
+        );
+    } else if request.headers.contains_key(http::header::CONTENT_LENGTH) {
+        append_header(&mut head, "Content-Length", b"0");
+    }
+
+    let excluded = [
+        http::header::HOST,
+        http::header::USER_AGENT,
+        http::header::CONTENT_LENGTH,
+        http::header::TRANSFER_ENCODING,
+        http::header::TRAILER,
+    ];
+    for (name, value) in sorted_header_lines(&request.headers, &excluded) {
+        append_header(&mut head, &name, &value);
     }
     if chunked {
-        head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
         append_trailer_names(&mut head, &request.trailers);
-    } else if let Some(body) = &request.body {
-        head.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    } else if request.headers.contains_key(http::header::CONTENT_LENGTH) {
-        head.extend_from_slice(b"Content-Length: 0\r\n");
     }
     head.extend_from_slice(b"\r\n");
     if chunked {
@@ -432,7 +488,7 @@ pub fn serialize_request(request: &HttpRequest) -> Vec<u8> {
 fn append_trailer_names(out: &mut Vec<u8>, trailers: &HeaderMap) {
     for name in trailers.keys() {
         out.extend_from_slice(b"Trailer: ");
-        out.extend_from_slice(name.as_str().as_bytes());
+        out.extend_from_slice(canonical_header_name(name.as_str()).as_bytes());
         out.extend_from_slice(b"\r\n");
     }
 }
@@ -448,7 +504,7 @@ fn append_chunked_body(out: &mut Vec<u8>, body: Option<&[u8]>, trailers: &Header
     }
     out.extend_from_slice(b"0\r\n");
     for (name, value) in trailers.iter() {
-        out.extend_from_slice(name.as_str().as_bytes());
+        out.extend_from_slice(canonical_header_name(name.as_str()).as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(value.as_bytes());
         out.extend_from_slice(b"\r\n");
@@ -480,25 +536,30 @@ pub fn serialize_response(response: &HttpResponse) -> Vec<u8> {
 
     let body_allowed = response_body_allowed(response.status);
     let chunked = (response.chunked || !response.trailers.is_empty()) && body_allowed;
-    for (name, value) in response.headers.iter() {
-        if *name == http::header::CONTENT_LENGTH
-            || *name == http::header::TRANSFER_ENCODING
-            || *name == http::header::TRAILER
-        {
-            continue;
-        }
-        head.extend_from_slice(name.as_str().as_bytes());
-        head.extend_from_slice(b": ");
-        head.extend_from_slice(value.as_bytes());
-        head.extend_from_slice(b"\r\n");
+    // `http.Response.Write` sorts the headers it was given. A parsed response
+    // keeps a `Content-Length` for HEAD (and no body), so preserve the original
+    // value instead of replacing it with zero.
+    let excluded = [
+        http::header::CONTENT_LENGTH,
+        http::header::TRANSFER_ENCODING,
+        http::header::TRAILER,
+    ];
+    for (name, value) in sorted_header_lines(&response.headers, &excluded) {
+        append_header(&mut head, &name, &value);
     }
     if chunked {
-        head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        append_header(&mut head, "Transfer-Encoding", b"chunked");
         append_trailer_names(&mut head, &response.trailers);
     } else if let Some(body) = &response.body {
-        head.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        append_header(
+            &mut head,
+            "Content-Length",
+            body.len().to_string().as_bytes(),
+        );
+    } else if let Some(value) = response.headers.get(http::header::CONTENT_LENGTH) {
+        append_header(&mut head, "Content-Length", value.as_bytes());
     } else if body_allowed {
-        head.extend_from_slice(b"Content-Length: 0\r\n");
+        append_header(&mut head, "Content-Length", b"0");
     }
     head.extend_from_slice(b"\r\n");
     if chunked {

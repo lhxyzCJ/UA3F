@@ -207,7 +207,7 @@ async fn write_request_roundtrip() {
 
     assert!(text.starts_with("POST /submit HTTP/1.1\r\n"));
     assert!(text.contains("Host: example.com\r\n"));
-    assert!(text.contains("user-agent: test-agent\r\n"));
+    assert!(text.contains("User-Agent: test-agent\r\n"));
     assert!(text.contains("Content-Length: 5\r\n"));
     assert!(text.ends_with("\r\n\r\nhello"));
 
@@ -232,7 +232,7 @@ async fn write_response_roundtrip() {
     write_response(&mut writer, &response).await.expect("write");
     let text = String::from_utf8(writer.0.clone()).expect("utf8");
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(text.contains("content-type: text/plain\r\n"));
+    assert!(text.contains("Content-Type: text/plain\r\n"));
     assert!(text.contains("Content-Length: 5\r\n"));
 
     let mut reader = reader(&writer.0);
@@ -294,7 +294,7 @@ async fn read_request_chunked_keeps_framing_and_trailers() {
     );
     let serialized = String::from_utf8_lossy(&serialize_request(&request)).to_string();
     assert!(serialized.contains("Transfer-Encoding: chunked"), "{serialized}");
-    assert!(serialized.contains("x-t: v"), "{serialized}");
+    assert!(serialized.contains("X-T: v"), "{serialized}");
     assert!(!serialized.contains("Content-Length"), "{serialized}");
 }
 
@@ -352,5 +352,28 @@ async fn read_response_chunked_keeps_trailers() {
     assert_eq!(response.body.as_deref(), Some(&b"ok"[..]));
     let serialized = String::from_utf8_lossy(&serialize_response(&response)).to_string();
     assert!(serialized.contains("Transfer-Encoding: chunked"), "{serialized}");
-    assert!(serialized.contains("x-t: v"), "{serialized}");
+    assert!(serialized.contains("X-T: v"), "{serialized}");
+}
+
+#[tokio::test]
+async fn head_response_preserves_content_length() {
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let response = read_response(&mut reader, true).await.expect("read");
+    assert!(response.body.is_none());
+    let serialized = String::from_utf8_lossy(&serialize_response(&response)).to_string();
+    assert!(serialized.contains("Content-Length: 12\r\n"), "{serialized}");
+    assert!(!serialized.contains("Content-Length: 0\r\n"), "{serialized}");
+}
+
+#[tokio::test]
+async fn serialized_headers_use_go_canonical_casing_and_order() {
+    let raw = b"HTTP/1.1 200 OK\r\nx-zed: 1\r\nx-alpha: 2\r\nContent-Type: text/plain\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let response = read_response(&mut reader, false).await.expect("read");
+    let serialized = String::from_utf8_lossy(&serialize_response(&response)).to_string();
+    let content_type = serialized.find("Content-Type: text/plain\r\n").expect("content type");
+    let x_alpha = serialized.find("X-Alpha: 2\r\n").expect("x-alpha");
+    let x_zed = serialized.find("X-Zed: 1\r\n").expect("x-zed");
+    assert!(content_type < x_alpha && x_alpha < x_zed, "{serialized}");
 }

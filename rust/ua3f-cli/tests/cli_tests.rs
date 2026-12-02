@@ -98,6 +98,18 @@ fn config_precedence_is_file_then_env_then_flag() {
     assert_eq!(cfg.port, 3333);
     std::env::remove_var("UA3F_PORT");
 
+    // viper.AutomaticEnv: generic UA3F_<KEY> spelling works for every key
+    // and wins over the explicit backward-compatible alias.
+    std::env::set_var("UA3F_USER_AGENT", "GenericUA");
+    std::env::set_var("UA3F_PAYLOAD_UA", "AliasUA");
+    std::env::set_var("UA3F_L3_REWRITE_TTL_VALUE", "42");
+    let cfg = Cli::try_parse_from(["ua3f"]).expect("parse").config().expect("config");
+    assert_eq!(cfg.user_agent, "GenericUA");
+    assert_eq!(cfg.l3_rewrite.ttl_value, 42);
+    std::env::remove_var("UA3F_USER_AGENT");
+    std::env::remove_var("UA3F_PAYLOAD_UA");
+    std::env::remove_var("UA3F_L3_REWRITE_TTL_VALUE");
+
     let env_path = dir.path().join("env-config.yaml");
     std::fs::write(&env_path, "server-mode: HTTP\nport: 4444\n").expect("write config");
     std::env::set_var("UA3F_CONFIG", env_path.to_str().expect("path"));

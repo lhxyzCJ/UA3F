@@ -384,7 +384,131 @@ impl Default for Config {
     }
 }
 
+impl Rule {
+    /// Go's `json.Marshal` shape for a config rule. Go's `Rule` struct only
+    /// has `json` tags (snake_case), while the YAML template uses the
+    /// `match-header` spelling; the API exposes the JSON shape.
+    pub fn to_api_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        if let Some(enabled) = self.enabled {
+            map.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+        }
+        map.insert(
+            "type".to_string(),
+            serde_json::Value::String(self.rule_type.clone()),
+        );
+        if !self.match_header.is_empty() {
+            map.insert(
+                "match_header".to_string(),
+                serde_json::Value::String(self.match_header.clone()),
+            );
+        }
+        if !self.match_value.is_empty() {
+            map.insert(
+                "match_value".to_string(),
+                serde_json::Value::String(self.match_value.clone()),
+            );
+        }
+        map.insert(
+            "action".to_string(),
+            serde_json::Value::String(self.action.clone()),
+        );
+        if !self.rewrite_header.is_empty() {
+            map.insert(
+                "rewrite_header".to_string(),
+                serde_json::Value::String(self.rewrite_header.clone()),
+            );
+        }
+        if !self.rewrite_value.is_empty() {
+            map.insert(
+                "rewrite_value".to_string(),
+                serde_json::Value::String(self.rewrite_value.clone()),
+            );
+        }
+        if !self.rewrite_direction.is_empty() {
+            map.insert(
+                "rewrite_direction".to_string(),
+                serde_json::Value::String(self.rewrite_direction.clone()),
+            );
+        }
+        if !self.rewrite_regex.is_empty() {
+            map.insert(
+                "rewrite_regex".to_string(),
+                serde_json::Value::String(self.rewrite_regex.clone()),
+            );
+        }
+        if self.continue_ {
+            map.insert("continue".to_string(), serde_json::Value::Bool(true));
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
 impl Config {
+    /// `json.Marshal(*config.Config)` as returned by `GET /config`.
+    ///
+    /// Go's `Config` has YAML tags only, so the JSON keys are the Go field
+    /// names, nested structs included. Empty slices marshal as `null` because
+    /// the Go values are nil when the key is absent from the YAML.
+    pub fn to_api_json(&self) -> serde_json::Value {
+        fn rule_list(rules: &[Rule]) -> serde_json::Value {
+            if rules.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Array(rules.iter().map(Rule::to_api_json).collect())
+            }
+        }
+        serde_json::json!({
+            "ServerMode": self.server_mode.as_str(),
+            "BindAddress": self.bind_address,
+            "Port": self.port,
+            "APIServer": self.api_server,
+            "APIServerSecret": self.api_server_secret,
+            "LogLevel": self.log_level,
+            "RewriteMode": self.rewrite_mode.as_str(),
+            "UserAgent": self.user_agent,
+            "UserAgentRegex": self.user_agent_regex,
+            "UserAgentPartialReplace": self.user_agent_partial_replace,
+            "IncludeLanRoutes": self.include_lan_routes,
+            "TTL": self.ttl,
+            "IPID": self.ipid,
+            "TCPTimeStamp": self.tcp_timestamp,
+            "TCPInitialWindow": self.tcp_initial_window,
+            "L3Rewrite": {
+                "BPFOffload": self.l3_rewrite.bpf_offload,
+                "TTL": self.l3_rewrite.ttl,
+                "TTLValue": self.l3_rewrite.ttl_value,
+                "IPID": self.l3_rewrite.ipid,
+                "TCPWIN": self.l3_rewrite.tcpwin,
+                "TCPTS": self.l3_rewrite.tcpts,
+                "BLOCKQUIC": self.l3_rewrite.block_quic,
+            },
+            "MitM": {
+                "Enabled": self.mitm.enabled,
+                "Hostname": self.mitm.hostname,
+                "CAP12": self.mitm.ca_p12,
+                "CAP12Base64": self.mitm.ca_p12_base64,
+                "CAPassphrase": self.mitm.ca_passphrase,
+                "InsecureSkipVerify": self.mitm.insecure_skip_verify,
+            },
+            "Desync": {
+                "DesyncPorts": self.desync.desync_ports,
+                "ReorderBytes": self.desync.reorder_bytes,
+                "ReorderPackets": self.desync.reorder_packets,
+                "Reorder": self.desync.reorder,
+                "Inject": self.desync.inject,
+                "InjectTTL": self.desync.inject_ttl,
+            },
+            "BPFOffload": self.bpf_offload,
+            "HeaderRules": rule_list(&self.header_rules),
+            "HeaderRulesJson": self.header_rules_json,
+            "BodyRules": rule_list(&self.body_rules),
+            "BodyRulesJson": self.body_rules_json,
+            "URLRedirectRules": rule_list(&self.url_redirect_rules),
+            "URLRedirectJson": self.url_redirect_json,
+        })
+    }
+
     /// Build a config from the merged settings layers.
     ///
     /// Mirrors `config.BuildConfigFromViper`: unmarshal, normalize, merge the

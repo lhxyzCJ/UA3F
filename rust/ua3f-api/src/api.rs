@@ -248,13 +248,16 @@ async fn version(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> 
     Json(json!({ "version": state.version }))
 }
 
-async fn config(State(state): State<Arc<ApiState>>) -> Json<Config> {
-    Json((*state.current_config()).clone())
+async fn config(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
+    let cfg = state.current_config();
+    Json(cfg.to_api_json())
 }
 
-/// Go returns a nil slice as JSON `null`; mirror that for empty lists.
-fn rule_list_json(rules: Vec<serde_json::Value>) -> serde_json::Value {
-    if rules.is_empty() {
+/// Go returns a nil slice as JSON `null`; mirror that for empty lists. The
+/// RULE rewriter always owns non-nil rule-engine slices, so its empty engines
+/// marshal as `[]` instead.
+fn rule_list_json(rules: Vec<serde_json::Value>, rule_mode: bool) -> serde_json::Value {
+    if rules.is_empty() && !rule_mode {
         serde_json::Value::Null
     } else {
         serde_json::Value::Array(rules)
@@ -262,27 +265,35 @@ fn rule_list_json(rules: Vec<serde_json::Value>) -> serde_json::Value {
 }
 
 async fn rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
+    let rule_mode = is_rule_mode(&state);
     let (header, body, redirect) = rule_lists(&state).await;
     Json(json!({
-        "header": rule_list_json(header),
-        "body": rule_list_json(body),
-        "redirect": rule_list_json(redirect),
+        "header": rule_list_json(header, rule_mode),
+        "body": rule_list_json(body, rule_mode),
+        "redirect": rule_list_json(redirect, rule_mode),
     }))
 }
 
+fn is_rule_mode(state: &ApiState) -> bool {
+    state.current_config().rewrite_mode == ua3f_core::config::RewriteMode::Rule
+}
+
 async fn header_rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
+    let rule_mode = is_rule_mode(&state);
     let (header, _, _) = rule_lists(&state).await;
-    Json(rule_list_json(header))
+    Json(rule_list_json(header, rule_mode))
 }
 
 async fn body_rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
+    let rule_mode = is_rule_mode(&state);
     let (_, body, _) = rule_lists(&state).await;
-    Json(rule_list_json(body))
+    Json(rule_list_json(body, rule_mode))
 }
 
 async fn redirect_rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
+    let rule_mode = is_rule_mode(&state);
     let (_, _, redirect) = rule_lists(&state).await;
-    Json(rule_list_json(redirect))
+    Json(rule_list_json(redirect, rule_mode))
 }
 
 async fn rule_lists(
@@ -662,8 +673,12 @@ mod tests {
         let state = test_state(cfg);
         let (status, value) = get_json(state, "/config").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(value["port"], 8080);
-        assert_eq!(value["server-mode"], "HTTP");
+        // Go marshals the config struct with its Go field names (YAML tags do
+        // not affect encoding/json).
+        assert_eq!(value["Port"], 8080);
+        assert_eq!(value["ServerMode"], "HTTP");
+        assert!(value["BodyRules"].is_null());
+        assert_eq!(value["Desync"]["ReorderBytes"], 1500);
     }
 
     #[tokio::test]
@@ -675,8 +690,10 @@ mod tests {
         assert_eq!(value["header"][0]["type"], "HEADER-KEYWORD");
         assert_eq!(value["header"][0]["header"], "User-Agent");
         assert_eq!(value["header"][0]["action"]["type"], "REPLACE");
-        // Go marshals a nil rule slice as JSON null.
-        assert!(value["body"].is_null());
+        // The RULE rewriter owns non-nil empty engines, so empty lists are
+        // `[]`; GLOBAL/DIRECT return nil and marshal as `null`.
+        assert_eq!(value["body"], serde_json::json!([]));
+        assert_eq!(value["redirect"], serde_json::json!([]));
 
         let (status, value) = get_json(state, "/rules/header").await;
         assert_eq!(status, StatusCode::OK);

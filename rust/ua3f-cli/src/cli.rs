@@ -233,6 +233,66 @@ pub struct Cli {
     pub bpf_offload: Option<bool>,
 }
 
+/// Every viper key the Go binary reads. `viper.AutomaticEnv` with the
+/// `UA3F` prefix and the `-`/`.` → `_` replacer maps each of these to
+/// `UA3F_<UPPER_SNAKE>`; the automatic lookup has priority over the explicit
+/// `BindEnv` aliases below (checked with the Go binary).
+const CONFIG_KEYS: &[&str] = &[
+    "config",
+    "server-mode",
+    "bind-address",
+    "port",
+    "api-server",
+    "api-server-secret",
+    "log-level",
+    "rewrite-mode",
+    "user-agent",
+    "user-agent-regex",
+    "user-agent-partial-replace",
+    "include-lan-routes",
+    "ttl",
+    "ipid",
+    "tcp_timestamp",
+    "tcp_initial_window",
+    "l3-rewrite.bpf-offload",
+    "l3-rewrite.ttl",
+    "l3-rewrite.ttl-value",
+    "l3-rewrite.ipid",
+    "l3-rewrite.tcpwin",
+    "l3-rewrite.tcpts",
+    "l3-rewrite.block-quic",
+    "mitm.enabled",
+    "mitm.hostname",
+    "mitm.ca-p12",
+    "mitm.ca-p12-base64",
+    "mitm.ca-passphrase",
+    "mitm.insecure-skip-verify",
+    "desync.desync-ports",
+    "desync.reorder-bytes",
+    "desync.reorder-packets",
+    "desync.reorder",
+    "desync.inject",
+    "desync.inject-ttl",
+    "bpf-offload",
+    "header-rewrite",
+    "header-rewrite-json",
+    "body-rewrite",
+    "body-rewrite-json",
+    "url-redirect",
+    "url-redirect-json",
+];
+
+fn automatic_env_key(key: &str) -> String {
+    let mut env = String::from("UA3F_");
+    for ch in key.chars() {
+        match ch {
+            '-' | '.' => env.push('_'),
+            other => env.push(other.to_ascii_uppercase()),
+        }
+    }
+    env
+}
+
 const ENV_KEYS: &[(&str, &str)] = &[
     ("UA3F_CONFIG", "config"),
     ("UA3F_SERVER_MODE", "server-mode"),
@@ -296,6 +356,16 @@ impl Cli {
         for (env_key, config_key) in ENV_KEYS {
             if let Ok(value) = std::env::var(env_key) {
                 settings.set_str(config_key, &value);
+            }
+        }
+        // `viper.AutomaticEnv` is checked before explicit `BindEnv` aliases,
+        // so the generic `UA3F_<KEY>` spelling wins when both are set.
+        for key in CONFIG_KEYS {
+            if *key == "config" {
+                continue;
+            }
+            if let Ok(value) = std::env::var(automatic_env_key(key)) {
+                settings.set_str(key, &value);
             }
         }
         self.apply_flags(&mut settings);
