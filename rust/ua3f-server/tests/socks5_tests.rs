@@ -1,0 +1,122 @@
+//! Tests for the SOCKS5 server mode.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+use ua3f_core::common::Server;
+use ua3f_core::config::Config;
+use ua3f_core::statistics::Recorder;
+use ua3f_rewrite::rewrite::new_rewriter;
+
+use ua3f_server::socks5::Socks5Server;
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    port
+}
+
+fn start_server() -> (Socks5Server, u16) {
+    let port = free_port();
+    let cfg = Config {
+        bind_address: "127.0.0.1".to_string(),
+        port: i32::from(port),
+        ..Default::default()
+    };
+    let recorder = Arc::new(Recorder::new());
+    let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+    let mut server = Socks5Server::new(Arc::new(cfg), rewriter, recorder, None);
+    server.start().expect("start");
+    (server, port)
+}
+
+async fn handshake(stream: &mut TcpStream) {
+    stream.write_all(&[5, 1, 0]).await.expect("methods");
+    let mut response = [0u8; 2];
+    stream.read_exact(&mut response).await.expect("method reply");
+    assert_eq!(response, [5, 0]);
+}
+
+#[tokio::test]
+async fn socks5_connect_tunnels_to_destination() {
+    let echo = TcpListener::bind("127.0.0.1:0").await.expect("echo");
+    let echo_port = echo.local_addr().expect("addr").port();
+    let echo_task = tokio::spawn(async move {
+        let (mut stream, _) = echo.accept().await.expect("accept");
+        let mut buffer = [0u8; 1024];
+        let read = stream.read(&mut buffer).await.expect("read");
+        stream.write_all(&buffer[..read]).await.expect("write");
+    });
+
+    let (mut server, port) = start_server();
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    handshake(&mut client).await;
+
+    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    request.extend_from_slice(&echo_port.to_be_bytes());
+    client.write_all(&request).await.expect("request");
+    let mut reply = [0u8; 10];
+    client.read_exact(&mut reply).await.expect("reply");
+    assert_eq!(reply[0], 5);
+    assert_eq!(reply[1], 0, "reply code: {}", reply[1]);
+
+    client.write_all(b"ping").await.expect("payload");
+    let mut echoed = [0u8; 4];
+    client.read_exact(&mut echoed).await.expect("echo");
+    assert_eq!(&echoed, b"ping");
+    let _ = echo_task.await;
+    server.close().expect("close");
+}
+
+#[tokio::test]
+async fn socks5_udp_associate_relays_datagrams() {
+    let echo = UdpSocket::bind("127.0.0.2:0").await.expect("udp echo");
+    let echo_addr = echo.local_addr().expect("addr");
+    let echo_task = tokio::spawn(async move {
+        let mut buffer = [0u8; 1024];
+        let (read, peer) = echo.recv_from(&mut buffer).await.expect("recv");
+        echo.send_to(&buffer[..read], peer).await.expect("send");
+    });
+
+    let (mut server, port) = start_server();
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    handshake(&mut client).await;
+    client
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .expect("udp associate");
+    let mut reply = [0u8; 10];
+    client.read_exact(&mut reply).await.expect("reply");
+    assert_eq!(reply[0], 5);
+    assert_eq!(reply[1], 0, "reply code: {}", reply[1]);
+    let udp_proxy_addr = std::net::SocketAddr::from((
+        [reply[4], reply[5], reply[6], reply[7]],
+        u16::from_be_bytes([reply[8], reply[9]]),
+    ));
+
+    let client_udp = UdpSocket::bind("127.0.0.1:0").await.expect("client udp");
+    let mut datagram = vec![0, 0, 0, 1];
+    match echo_addr.ip() {
+        std::net::IpAddr::V4(ip) => datagram.extend_from_slice(&ip.octets()),
+        std::net::IpAddr::V6(_) => panic!("expected ipv4"),
+    }
+    datagram.extend_from_slice(&echo_addr.port().to_be_bytes());
+    datagram.extend_from_slice(b"ping");
+    client_udp
+        .send_to(&datagram, udp_proxy_addr)
+        .await
+        .expect("send datagram");
+
+    let mut buffer = [0u8; 1024];
+    let (read, _) = tokio::time::timeout(Duration::from_secs(5), client_udp.recv_from(&mut buffer))
+        .await
+        .expect("timeout")
+        .expect("recv");
+    assert!(buffer[..read].ends_with(b"ping"), "datagram: {:?}", &buffer[..read]);
+    let _ = echo_task.await;
+    server.close().expect("close");
+}

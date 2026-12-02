@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 ua3f-core = { path = "../ua3f-core" }
 ua3f-mitm = { path = "../ua3f-mitm" }
+ua3f-rewrite = { path = "../ua3f-rewrite" }
 tokio.workspace = true
 log.workspace = true
 thiserror.workspace = true
@@ -17,5 +18,4 @@ socket2.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-ua3f-rewrite = { path = "../ua3f-rewrite" }
 tempfile.workspace = true

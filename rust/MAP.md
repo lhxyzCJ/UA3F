@@ -62,10 +62,10 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 6 | `internal/server/netlink/` | 534 | `ua3f-netfilter::netlink` | [ ] |
 | 7 | `internal/api/` | 315 | `ua3f-api::api` | [x] axum router, Bearer auth, rules JSON via `Rule::to_json`/`Action::to_json`, chunked + WebSocket logs, restart via `ConfigLoader`; pprof routes answer 501 (DECISIONS A16) |
 | 7 | `internal/rewrite/` | 589 | `ua3f-rewrite::rewrite` | [x] |
-| 8 | `internal/server/http/` | 209 | `ua3f-server::http` | [ ] |
+| 8 | `internal/server/http/` | 209 | `ua3f-server::http` | [x] manual HTTP/1.1 proxy loop + `CONNECT` hijack into the base loop; `https` absolute-form requests answer 502 (clients use `CONNECT`) |
 | 8 | `internal/server/nfqueue/` | 487 | `ua3f-server::nfqueue` | [ ] |
 | 8 | `internal/server/redirect/` | 440 | `ua3f-server::redirect` | [ ] |
-| 8 | `internal/server/socks5/` | 353 | `ua3f-server::socks5` | [ ] |
+| 8 | `internal/server/socks5/` | 353 | `ua3f-server::socks5` | [x] no-auth handshake, `CONNECT`/`BIND`/`UDP ASSOCIATE` (datagram relay, loopback client detection mirrors Go) |
 | 8 | `internal/server/tproxy/` | 786 | `ua3f-server::tproxy` | [ ] |
 | 9 | `internal/server/` | 48 | `ua3f-server::server` | [ ] |
 | 10 | `cmd/` | 331 | `ua3f-cli::cmd` | [ ] |

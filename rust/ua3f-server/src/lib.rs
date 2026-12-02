@@ -5,3 +5,5 @@
 //! proxy, SOCKS5, TPROXY, REDIRECT, NFQUEUE) build on top of it.
 
 pub mod base;
+pub mod http;
+pub mod socks5;
