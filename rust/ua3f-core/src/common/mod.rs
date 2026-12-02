@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-pub use connlink::ConnLink;
+pub use connlink::{ConnLink, ConnStream, ConnWriter, TcpConn};
 pub use frame::{FragmentConfig, Frame};
 pub use metadata::{decode_body, encode_body, HttpRequest, HttpResponse, Metadata};
 pub use packet::{NfAttribute, Packet, PacketError};

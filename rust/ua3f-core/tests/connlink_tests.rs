@@ -1,11 +1,10 @@
 //! Tests for the ported `common.ConnLink` (copy loops, sniff signal, cookies).
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use ua3f_core::common::connlink::ConnLink;
+use ua3f_core::common::connlink::{ConnLink, TcpConn};
 
 async fn tcp_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -22,8 +21,8 @@ async fn test_copy_lr_forwards_bytes() {
     let (r_side, mut r_peer) = tcp_pair().await;
 
     let mut link = ConnLink::new();
-    link.l_conn = Some(l_side);
-    link.r_conn = Some(r_side);
+    link.attach_l(TcpConn::new(l_side).unwrap()).unwrap();
+    link.attach_r(TcpConn::new(r_side).unwrap()).unwrap();
 
     let handle = tokio::spawn(async move { link.copy_lr().await });
     l_peer.write_all(b"hello world").await.unwrap();
@@ -42,8 +41,8 @@ async fn test_copy_rl_forwards_bytes() {
     let (r_side, mut r_peer) = tcp_pair().await;
 
     let mut link = ConnLink::new();
-    link.l_conn = Some(l_side);
-    link.r_conn = Some(r_side);
+    link.attach_l(TcpConn::new(l_side).unwrap()).unwrap();
+    link.attach_r(TcpConn::new(r_side).unwrap()).unwrap();
 
     let handle = tokio::spawn(async move { link.copy_rl().await });
     r_peer.write_all(b"response").await.unwrap();
@@ -60,7 +59,7 @@ async fn test_copy_rl_forwards_bytes() {
 async fn test_socket_cookie_is_cached() {
     let (side, _peer) = tcp_pair().await;
     let mut link = ConnLink::new();
-    link.l_conn = Some(side);
+    link.attach_l(TcpConn::new(side).unwrap()).unwrap();
 
     let cookie = link.l_socookie().expect("SO_COOKIE should be supported");
     assert_eq!(link.l_socookie().unwrap(), cookie);
@@ -69,17 +68,20 @@ async fn test_socket_cookie_is_cached() {
 
 #[tokio::test]
 async fn test_sniff_signal() {
-    let link = Arc::new(ConnLink::with_sniff());
-    let signaller = Arc::clone(&link);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        signaller.done_sniff();
-        signaller.done_sniff();
-    });
-
-    tokio::time::timeout(Duration::from_secs(1), link.wait_sniff_done())
-        .await
-        .expect("sniff signal should arrive");
+    let link = ConnLink::with_sniff();
+    let signaller = &link;
+    tokio::join!(
+        async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            signaller.done_sniff();
+            signaller.done_sniff();
+        },
+        async {
+            tokio::time::timeout(Duration::from_secs(1), link.wait_sniff_done())
+                .await
+                .expect("sniff signal should arrive");
+        }
+    );
 }
 
 #[tokio::test]
@@ -99,7 +101,7 @@ async fn test_address_and_fd_accessors() {
     assert_eq!(link.r_port(), "");
 
     let (side, _peer) = tcp_pair().await;
-    link.l_conn = Some(side);
+    link.attach_l(TcpConn::new(side).unwrap()).unwrap();
     assert_eq!(link.l_ip(), "127.0.0.1");
     assert!(link.l_port().parse::<u16>().unwrap() > 0);
     assert!(link.l_fd().unwrap() > 0);
@@ -109,7 +111,7 @@ async fn test_address_and_fd_accessors() {
 async fn test_close_drops_streams() {
     let (side, _peer) = tcp_pair().await;
     let mut link = ConnLink::new();
-    link.l_conn = Some(side);
+    link.attach_l(TcpConn::new(side).unwrap()).unwrap();
     link.close();
     assert!(link.l_conn.is_none());
     assert!(link.r_conn.is_none());

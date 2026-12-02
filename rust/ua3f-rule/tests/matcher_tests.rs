@@ -164,8 +164,12 @@ async fn ip_rules_match_the_connection_peer_addresses() {
     let (server, _) = listener.accept().await.unwrap();
 
     let mut conn_link = ConnLink::new();
-    conn_link.l_conn = Some(client);
-    conn_link.r_conn = Some(server);
+    conn_link
+        .attach_l(ua3f_core::common::TcpConn::new(client).unwrap())
+        .unwrap();
+    conn_link
+        .attach_r(ua3f_core::common::TcpConn::new(server).unwrap())
+        .unwrap();
 
     let mut metadata = metadata("example.com", "");
     metadata.conn_link = Some(Arc::new(conn_link));

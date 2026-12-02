@@ -1,11 +1,20 @@
-//! Port of `internal/common/connlink.go`: a client/server TCP connection pair
+//! Port of `internal/common/connlink.go`: a client/server connection pair
 //! with sniff coordination and Linux socket cookies.
+//!
+//! The Go fields are `net.Conn`, which lets MitM replace the plain TCP
+//! connections with TLS connections in place. The Rust port keeps that
+//! ability with a [`ConnStream`] trait object (`TcpConn` for plain TCP, the
+//! MitM crate's TLS wrapper otherwise).
 
 use std::fmt;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::net::{IpAddr, SocketAddr};
+use std::os::fd::{AsRawFd, RawFd};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
@@ -14,8 +23,8 @@ use crate::sniff::Protocol;
 /// Linux `SO_COOKIE` socket option (uapi/asm-generic/socket.h).
 const SO_COOKIE: libc::c_int = 57;
 
-fn shutdown_read(stream: &TcpStream) -> io::Result<()> {
-    let rc = unsafe { libc::shutdown(stream.as_raw_fd(), libc::SHUT_RD) };
+fn shutdown_fd(fd: RawFd, how: libc::c_int) -> io::Result<()> {
+    let rc = unsafe { libc::shutdown(fd, how) };
     if rc == 0 {
         Ok(())
     } else {
@@ -23,21 +32,12 @@ fn shutdown_read(stream: &TcpStream) -> io::Result<()> {
     }
 }
 
-fn shutdown_write(stream: &TcpStream) -> io::Result<()> {
-    let rc = unsafe { libc::shutdown(stream.as_raw_fd(), libc::SHUT_WR) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn socket_cookie(stream: &TcpStream) -> io::Result<u64> {
+fn socket_cookie(fd: RawFd) -> io::Result<u64> {
     let mut cookie: u64 = 0;
     let mut length = std::mem::size_of::<u64>() as libc::socklen_t;
     let rc = unsafe {
         libc::getsockopt(
-            stream.as_raw_fd(),
+            fd,
             libc::SOL_SOCKET,
             SO_COOKIE,
             &mut cookie as *mut u64 as *mut libc::c_void,
@@ -51,6 +51,100 @@ fn socket_cookie(stream: &TcpStream) -> io::Result<u64> {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     Ok(cookie)
+}
+
+/// A byte stream [`ConnLink`] can own: plain TCP or a TLS-wrapped stream.
+pub trait ConnStream: AsyncRead + AsyncWrite + Unpin + Send {
+    /// Half-closes the read side (`(*net.TCPConn).CloseRead`); no-op for
+    /// streams that do not support it.
+    fn shutdown_read(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Half-closes the write side (`(*net.TCPConn).CloseWrite`); no-op for
+    /// streams that do not support it.
+    fn shutdown_write(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A plain TCP connection (`*net.TCPConn`).
+pub struct TcpConn {
+    stream: TcpStream,
+    fd: RawFd,
+}
+
+impl TcpConn {
+    pub fn new(stream: TcpStream) -> io::Result<Self> {
+        let fd = stream.as_raw_fd();
+        Ok(Self { stream, fd })
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.fd
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.stream.local_addr()
+    }
+
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.stream.peer_addr()
+    }
+
+    pub fn into_stream(self) -> TcpStream {
+        self.stream
+    }
+}
+
+impl AsyncRead for TcpConn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TcpConn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
+impl ConnStream for TcpConn {
+    fn shutdown_read(&self) -> io::Result<()> {
+        shutdown_fd(self.fd, libc::SHUT_RD)
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        shutdown_fd(self.fd, libc::SHUT_WR)
+    }
 }
 
 /// A sink for bytes written to one side of a connection.
@@ -71,10 +165,10 @@ impl<W: std::io::Write + Send> ConnWriter for std::sync::Mutex<W> {
     }
 }
 
-/// A pair of TCP connections (`common.ConnLink`).
+/// A pair of connections (`common.ConnLink`).
 pub struct ConnLink {
-    pub l_conn: Option<TcpStream>,
-    pub r_conn: Option<TcpStream>,
+    pub l_conn: Option<Box<dyn ConnStream>>,
+    pub r_conn: Option<Box<dyn ConnStream>>,
 
     sniff_tx: Option<watch::Sender<bool>>,
     sniff_rx: Option<watch::Receiver<bool>>,
@@ -83,6 +177,15 @@ pub struct ConnLink {
 
     pub l_addr: String,
     pub r_addr: String,
+
+    /// Remote address of the client connection (`LConn.RemoteAddr`).
+    pub l_remote: Option<SocketAddr>,
+    /// Remote address of the server connection (`RConn.RemoteAddr`).
+    pub r_remote: Option<SocketAddr>,
+
+    /// Underlying descriptors, captured before any TLS wrapping.
+    pub l_fd: Option<RawFd>,
+    pub r_fd: Option<RawFd>,
 
     /// Client-side byte sink (redirect responses).
     pub l_writer: Option<Arc<dyn ConnWriter>>,
@@ -113,6 +216,10 @@ impl ConnLink {
             protocol: Protocol::Tcp,
             l_addr: String::new(),
             r_addr: String::new(),
+            l_remote: None,
+            r_remote: None,
+            l_fd: None,
+            r_fd: None,
             l_writer: None,
             r_writer: None,
             l_cookie: 0,
@@ -129,6 +236,42 @@ impl ConnLink {
         link.sniff_tx = Some(tx);
         link.sniff_rx = Some(rx);
         link
+    }
+
+    /// Installs the client-side plain TCP connection (`ConnLink{LConn: ...}`).
+    pub fn attach_l(&mut self, conn: TcpConn) -> io::Result<()> {
+        let remote = conn.peer_addr()?;
+        self.l_remote = Some(remote);
+        if self.l_addr.is_empty() {
+            self.l_addr = remote.to_string();
+        }
+        self.l_fd = Some(conn.fd());
+        self.l_cookie = 0;
+        self.l_conn = Some(Box::new(conn));
+        Ok(())
+    }
+
+    /// Installs the server-side plain TCP connection (`ConnLink{RConn: ...}`).
+    pub fn attach_r(&mut self, conn: TcpConn) -> io::Result<()> {
+        let remote = conn.peer_addr()?;
+        self.r_remote = Some(remote);
+        if self.r_addr.is_empty() {
+            self.r_addr = remote.to_string();
+        }
+        self.r_fd = Some(conn.fd());
+        self.r_cookie = 0;
+        self.r_conn = Some(Box::new(conn));
+        Ok(())
+    }
+
+    /// Replaces the client stream in place (MitM).
+    pub fn replace_l(&mut self, stream: Box<dyn ConnStream>) {
+        self.l_conn = Some(stream);
+    }
+
+    /// Replaces the server stream in place (MitM).
+    pub fn replace_r(&mut self, stream: Box<dyn ConnStream>) {
+        self.r_conn = Some(stream);
     }
 
     /// Writes bytes to the client side (`ConnLink.LConn.Write`).
@@ -153,10 +296,10 @@ impl ConnLink {
         }
     }
 
-    /// Marks the first sniff as done (`DoneSniff`); idempotent.
+    /// `ConnLink.DoneSniff`.
     pub fn done_sniff(&self) {
-        if let Some(tx) = &self.sniff_tx {
-            let _ = tx.send(true);
+        if let Some(sender) = &self.sniff_tx {
+            let _ = sender.send(true);
         }
     }
 
@@ -173,53 +316,51 @@ impl ConnLink {
 
     /// `ConnLink.LIP`.
     pub fn l_ip(&self) -> String {
-        self.l_conn
-            .as_ref()
-            .and_then(|conn| conn.peer_addr().ok())
+        self.l_remote
             .map(|addr| addr.ip().to_string())
             .unwrap_or_default()
     }
 
     /// `ConnLink.RIP`.
     pub fn r_ip(&self) -> String {
-        self.r_conn
-            .as_ref()
-            .and_then(|conn| conn.peer_addr().ok())
+        self.r_remote
             .map(|addr| addr.ip().to_string())
             .unwrap_or_default()
     }
 
     /// `ConnLink.LPort`.
     pub fn l_port(&self) -> String {
-        self.l_conn
-            .as_ref()
-            .and_then(|conn| conn.peer_addr().ok())
+        self.l_remote
             .map(|addr| addr.port().to_string())
             .unwrap_or_default()
     }
 
     /// `ConnLink.RPort`.
     pub fn r_port(&self) -> String {
-        self.r_conn
-            .as_ref()
-            .and_then(|conn| conn.peer_addr().ok())
+        self.r_remote
             .map(|addr| addr.port().to_string())
             .unwrap_or_default()
     }
 
+    /// Remote IP of the client connection.
+    pub fn l_ip_addr(&self) -> Option<IpAddr> {
+        self.l_remote.map(|addr| addr.ip())
+    }
+
+    /// Remote IP of the server connection.
+    pub fn r_ip_addr(&self) -> Option<IpAddr> {
+        self.r_remote.map(|addr| addr.ip())
+    }
+
     /// `ConnLink.LFD`.
-    pub fn l_fd(&self) -> io::Result<i32> {
-        self.l_conn
-            .as_ref()
-            .map(|conn| conn.as_raw_fd())
+    pub fn l_fd(&self) -> io::Result<RawFd> {
+        self.l_fd
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
     }
 
     /// `ConnLink.RFD`.
-    pub fn r_fd(&self) -> io::Result<i32> {
-        self.r_conn
-            .as_ref()
-            .map(|conn| conn.as_raw_fd())
+    pub fn r_fd(&self) -> io::Result<RawFd> {
+        self.r_fd
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
     }
 
@@ -228,12 +369,9 @@ impl ConnLink {
         if self.l_cookie != 0 {
             return Ok(self.l_cookie);
         }
-        let cookie = match &self.l_conn {
-            Some(conn) => socket_cookie(conn)?,
-            None => return Err(io::Error::from(io::ErrorKind::NotConnected)),
-        };
-        self.l_cookie = cookie;
-        Ok(cookie)
+        let fd = self.l_fd()?;
+        self.l_cookie = socket_cookie(fd)?;
+        Ok(self.l_cookie)
     }
 
     /// `ConnLink.RSOCookie`.
@@ -241,24 +379,20 @@ impl ConnLink {
         if self.r_cookie != 0 {
             return Ok(self.r_cookie);
         }
-        let cookie = match &self.r_conn {
-            Some(conn) => socket_cookie(conn)?,
-            None => return Err(io::Error::from(io::ErrorKind::NotConnected)),
-        };
-        self.r_cookie = cookie;
-        Ok(cookie)
+        let fd = self.r_fd()?;
+        self.r_cookie = socket_cookie(fd)?;
+        Ok(self.r_cookie)
     }
 
     /// Copies client → server until EOF, then half-closes both directions
-    /// (`CopyLR`). The Go code uses a one-byte buffer; the port uses a normal
-    /// 32 KiB copy buffer.
+    /// (`CopyLR`).
     pub async fn copy_lr(&mut self) -> io::Result<u64> {
         let (Some(l), Some(r)) = (self.l_conn.as_mut(), self.r_conn.as_mut()) else {
             return Ok(0);
         };
         let result = tokio::io::copy(l, r).await;
-        let _ = shutdown_write(r);
-        let _ = shutdown_read(l);
+        let _ = r.shutdown_write();
+        let _ = l.shutdown_read();
         match &result {
             Ok(bytes) => log::debug!("CopyLR done bytes={}", bytes),
             Err(error) => log::debug!("CopyLR done error={}", error),
@@ -273,8 +407,8 @@ impl ConnLink {
             return Ok(0);
         };
         let result = tokio::io::copy(r, l).await;
-        let _ = shutdown_write(l);
-        let _ = shutdown_read(r);
+        let _ = l.shutdown_write();
+        let _ = r.shutdown_read();
         match &result {
             Ok(bytes) => log::debug!("CopyRL done bytes={}", bytes),
             Err(error) => log::debug!("CopyRL done error={}", error),
@@ -285,10 +419,10 @@ impl ConnLink {
     /// Closes the client→server half (`CloseLR`).
     pub fn close_lr(&self) -> io::Result<()> {
         if let Some(l) = &self.l_conn {
-            let _ = shutdown_read(l);
+            let _ = l.shutdown_read();
         }
         if let Some(r) = &self.r_conn {
-            let _ = shutdown_write(r);
+            let _ = r.shutdown_write();
         }
         Ok(())
     }
@@ -296,10 +430,10 @@ impl ConnLink {
     /// Closes the server→client half (`CloseRL`).
     pub fn close_rl(&self) -> io::Result<()> {
         if let Some(r) = &self.r_conn {
-            let _ = shutdown_read(r);
+            let _ = r.shutdown_read();
         }
         if let Some(l) = &self.l_conn {
-            let _ = shutdown_write(l);
+            let _ = l.shutdown_write();
         }
         Ok(())
     }
