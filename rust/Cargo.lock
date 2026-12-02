@@ -828,6 +828,17 @@ name = "ua3f-paths"
 version = "0.1.0"
 
 [[package]]
+name = "ua3f-rewrite"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "log",
+ "thiserror",
+ "ua3f-core",
+ "ua3f-rule",
+]
+
+[[package]]
 name = "ua3f-rule"
 version = "0.1.0"
 dependencies = [

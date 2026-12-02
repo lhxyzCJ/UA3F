@@ -44,56 +44,43 @@ impl Action for Replace {
         let name = HeaderName::from_bytes(self.header.as_bytes())?;
         let value = HeaderValue::from_str(&self.value)?;
 
-        let header = match self.direction {
-            Direction::Request => metadata
-                .request
-                .as_ref()
-                .ok_or(ActionError::RequestNil)?
-                .headers
-                .get(&name)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_string(),
-            Direction::Response => metadata
-                .response
-                .as_ref()
-                .ok_or(ActionError::ResponseNil)?
-                .headers
-                .get(&name)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_string(),
+        // The Go code sets the header before it checks the original value, so a
+        // missing header is still created here; only the record/log below are
+        // skipped for it.
+        let original = match self.direction {
+            Direction::Request => {
+                let request = metadata.request.as_mut().ok_or(ActionError::RequestNil)?;
+                let original = request
+                    .headers
+                    .get(&name)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                request.headers.insert(name, value);
+                original
+            }
+            Direction::Response => {
+                let response = metadata.response.as_mut().ok_or(ActionError::ResponseNil)?;
+                let original = response
+                    .headers
+                    .get(&name)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                response.headers.insert(name, value);
+                original
+            }
             Direction::Dual => String::new(),
         };
 
-        if header.is_empty() {
+        if original.is_empty() {
             return Ok(self.contine);
-        }
-
-        match self.direction {
-            Direction::Request => {
-                metadata
-                    .request
-                    .as_mut()
-                    .ok_or(ActionError::RequestNil)?
-                    .headers
-                    .insert(name, value);
-            }
-            Direction::Response => {
-                metadata
-                    .response
-                    .as_mut()
-                    .ok_or(ActionError::ResponseNil)?
-                    .headers
-                    .insert(name, value);
-            }
-            Direction::Dual => {}
         }
 
         if let Some(recorder) = &self.recorder {
             recorder.add_record(Record::Rewrite(RewriteRecord::new(
                 metadata.dest_addr(),
-                header.clone(),
+                original.clone(),
                 self.value.clone(),
             )));
         }
@@ -102,7 +89,7 @@ impl Action for Replace {
             &metadata.dest_addr(),
             &format!(
                 "Rewrite {} from ({}) to ({})",
-                self.header, header, self.value
+                self.header, original, self.value
             ),
         );
 

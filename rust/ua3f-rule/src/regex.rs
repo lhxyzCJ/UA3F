@@ -9,6 +9,8 @@
 
 use fancy_regex::Regex;
 
+pub use fancy_regex::Regex as CompiledRegex;
+
 /// A regex that failed to compile.
 #[derive(Debug, thiserror::Error)]
 pub enum RegexError {

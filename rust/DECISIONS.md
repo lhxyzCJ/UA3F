@@ -182,3 +182,32 @@ The Go `config.Rule` has different json and yaml tags (`match_header` vs
 `match-header`). The Rust struct serializes the YAML spelling (used by the
 generated template) and accepts both spellings when deserializing, so the
 rule engine can parse the JSON rule lists the API serves.
+
+## A13. Redirect actions write through a `ConnWriter` trait
+
+The Go redirect actions write the raw HTTP response to
+`metadata.ConnLink.LConn` (`net.Conn.Write`). The Rust `ConnLink` owns
+`tokio::net::TcpStream`s behind `&mut self`, while `Metadata` holds an
+`Option<Arc<ConnLink>>`, so a `&mut` write is not reachable from an `Action`.
+`ConnLink` gained two `Arc<dyn ConnWriter>` slots (`l_writer`/`r_writer`,
+`None` in `new()`); the trait is implemented for any
+`std::sync::Mutex<W: std::io::Write>`, and the servers will install the real
+socket writers when they own the connection. `write_l`/`write_r` return the
+Go error strings ("redirect client connection is nil", "server connection is
+nil").
+
+## A14. `Metadata.packet` owns the packet (`Box<Packet>`)
+
+The NFQUEUE rewriter must rewrite the User-Agent inside the packet payload in
+place. `Metadata.packet` is therefore `Option<Box<Packet>>` (not
+`Arc<Packet>`), so `PacketRewriter` can mutate `packet.payload` and then let
+the server serialize the packet back to netfilter.
+
+## A15. Cross-host `REDIRECT-HEADER` is deferred
+
+`redirect.Header` either rewrites `Request.URL` in place (same host) or, for a
+different host, builds a new request marked with `SO_MARK 0xc9` and writes the
+response back. The same-host path is ported; the cross-host path needs the
+server's socket/mark plumbing and returns `RedirectError::CrossHost` until the
+server layer exists. The URL-only `REDIRECT-302`/`REDIRECT-307` responses are
+fully ported.

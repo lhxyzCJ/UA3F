@@ -3,6 +3,7 @@
 
 pub mod body;
 pub mod header;
+pub mod redirect;
 
 mod direct;
 mod drop;
@@ -15,6 +16,7 @@ pub use header::add::Add as HeaderAdd;
 pub use header::delete::Delete as HeaderDelete;
 pub use header::replace::Replace as HeaderReplace;
 pub use header::replace_regex::ReplaceRegex as HeaderReplaceRegex;
+pub use redirect::{Redirect302, Redirect307, RedirectHeader};
 pub use reject::Reject;
 
 use std::sync::Arc;
@@ -140,11 +142,22 @@ pub fn new_body_action(
     })
 }
 
-/// `action.NewURLAction`: the redirect actions need the connection write path
-/// and are ported with the rewriters (wave 7); until then only `DIRECT` exists.
-pub fn new_url_action(rule: &config::Rule, recorder: Option<Arc<Recorder>>) -> Option<Box<dyn Action>> {
-    match ActionType::parse(&rule.action)? {
-        ActionType::Direct => Some(Box::new(Direct::new(recorder))),
-        _ => None,
-    }
+/// `action.NewURLAction`.
+pub fn new_url_action(
+    rule: &config::Rule,
+    recorder: Option<Arc<Recorder>>,
+) -> Option<Box<dyn Action>> {
+    Some(match ActionType::parse(&rule.action)? {
+        ActionType::Direct => Box::new(Direct::new(recorder)),
+        ActionType::Redirect302 => {
+            Box::new(Redirect302::new(&rule.rewrite_regex, &rule.rewrite_value)?)
+        }
+        ActionType::Redirect307 => {
+            Box::new(Redirect307::new(&rule.rewrite_regex, &rule.rewrite_value)?)
+        }
+        ActionType::RedirectHeader => {
+            Box::new(RedirectHeader::new(&rule.rewrite_regex, &rule.rewrite_value)?)
+        }
+        _ => return None,
+    })
 }

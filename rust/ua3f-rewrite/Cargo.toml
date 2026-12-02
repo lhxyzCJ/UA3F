@@ -1,0 +1,15 @@
+[package]
+name = "ua3f-rewrite"
+description = "Request/response rewriters for UA3F (port of internal/rewrite)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ua3f-core = { path = "../ua3f-core" }
+ua3f-rule = { path = "../ua3f-rule" }
+log.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+http.workspace = true

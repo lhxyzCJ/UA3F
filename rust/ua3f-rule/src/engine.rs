@@ -105,6 +105,11 @@ impl Engine {
         self.rules.len()
     }
 
+    /// The engine's rules (`Engine.Rules`).
+    pub fn rules(&self) -> Vec<Arc<dyn Rule>> {
+        self.rules.clone()
+    }
+
     pub fn serve_request(&self) -> bool {
         self.serve_request
     }

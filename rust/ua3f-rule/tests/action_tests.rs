@@ -136,15 +136,13 @@ fn header_replace_overwrites_existing_value() {
         "curl/8.0"
     );
 
-    // Missing header: no change, only the continue flag is returned.
+    // Missing header: Go sets it anyway, then returns the continue flag.
     let action = HeaderReplace::new(None, "X-Missing", "value", false, Direction::Request);
     assert!(!action.execute(&mut metadata).unwrap());
-    assert!(!metadata
-        .request
-        .as_ref()
-        .unwrap()
-        .headers
-        .contains_key("X-Missing"));
+    assert_eq!(
+        metadata.request.as_ref().unwrap().headers["X-Missing"],
+        "value"
+    );
 }
 
 #[test]
@@ -318,11 +316,12 @@ fn new_body_action_covers_the_body_actions() {
 }
 
 #[test]
-fn new_url_action_is_limited_to_direct_until_redirect_is_ported() {
+fn new_url_action_builds_direct_and_redirect_actions() {
     assert!(action::new_url_action(&rule_with("DIRECT"), None).is_some());
-    assert!(action::new_url_action(&rule_with("REDIRECT-302"), None).is_none());
-    assert!(action::new_url_action(&rule_with("REDIRECT-307"), None).is_none());
-    assert!(action::new_url_action(&rule_with("REDIRECT-HEADER"), None).is_none());
+    assert!(action::new_url_action(&rule_with("REDIRECT-302"), None).is_some());
+    assert!(action::new_url_action(&rule_with("REDIRECT-307"), None).is_some());
+    assert!(action::new_url_action(&rule_with("REDIRECT-HEADER"), None).is_some());
+    assert!(action::new_url_action(&rule_with("ADD"), None).is_none());
 }
 
 fn rule_with(action: &str) -> Rule {

@@ -80,7 +80,7 @@ pub struct Metadata {
     pub conn_link: Option<Arc<ConnLink>>,
     pub request: Option<HttpRequest>,
     pub response: Option<HttpResponse>,
-    pub packet: Option<Arc<Packet>>,
+    pub packet: Option<Box<Packet>>,
 
     src_addr: String,
     dest_addr: Mutex<String>,

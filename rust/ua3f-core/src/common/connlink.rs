@@ -4,6 +4,7 @@
 use std::fmt;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -52,6 +53,24 @@ fn socket_cookie(stream: &TcpStream) -> io::Result<u64> {
     Ok(cookie)
 }
 
+/// A sink for bytes written to one side of a connection.
+///
+/// The Go code writes redirect responses straight to the client `net.Conn`.
+/// The Rust port keeps the byte sink separate from the socket so the rule
+/// actions stay synchronous; servers wire a socket-backed writer in.
+pub trait ConnWriter: Send + Sync {
+    fn write(&self, bytes: &[u8]) -> io::Result<()>;
+}
+
+/// A [`ConnWriter`] for a blocking stream behind a mutex (tests and servers).
+impl<W: std::io::Write + Send> ConnWriter for std::sync::Mutex<W> {
+    fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        self.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .write_all(bytes)
+    }
+}
+
 /// A pair of TCP connections (`common.ConnLink`).
 pub struct ConnLink {
     pub l_conn: Option<TcpStream>,
@@ -64,6 +83,11 @@ pub struct ConnLink {
 
     pub l_addr: String,
     pub r_addr: String,
+
+    /// Client-side byte sink (redirect responses).
+    pub l_writer: Option<Arc<dyn ConnWriter>>,
+    /// Server-side byte sink.
+    pub r_writer: Option<Arc<dyn ConnWriter>>,
 
     l_cookie: u64,
     r_cookie: u64,
@@ -89,6 +113,8 @@ impl ConnLink {
             protocol: Protocol::Tcp,
             l_addr: String::new(),
             r_addr: String::new(),
+            l_writer: None,
+            r_writer: None,
             l_cookie: 0,
             r_cookie: 0,
             skipped: false,
@@ -103,6 +129,28 @@ impl ConnLink {
         link.sniff_tx = Some(tx);
         link.sniff_rx = Some(rx);
         link
+    }
+
+    /// Writes bytes to the client side (`ConnLink.LConn.Write`).
+    pub fn write_l(&self, bytes: &[u8]) -> io::Result<()> {
+        match &self.l_writer {
+            Some(writer) => writer.write(bytes),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "redirect client connection is nil",
+            )),
+        }
+    }
+
+    /// Writes bytes to the server side (`ConnLink.RConn.Write`).
+    pub fn write_r(&self, bytes: &[u8]) -> io::Result<()> {
+        match &self.r_writer {
+            Some(writer) => writer.write(bytes),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "server connection is nil",
+            )),
+        }
     }
 
     /// Marks the first sniff as done (`DoneSniff`); idempotent.

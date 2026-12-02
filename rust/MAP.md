@@ -49,18 +49,18 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 1 | `internal/log/` | 261 | `ua3f-core::log` | [x] |
 | 2 | `internal/mitm/` | 356 | `ua3f-mitm::mitm` | [ ] |
 | 2 | `internal/netfilter/` | 758 | `ua3f-netfilter::netfilter` | [ ] |
-| 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [!] writes raw HTTP to the client socket; needs the async `ConnLink` write path, ported with the rewriters (wave 7) |
+| 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [x] raw HTTP response written through `ConnLink::write_l`; cross-host `REDIRECT-HEADER` deferred (DECISIONS A15) |
 | 2 | `internal/statistics/` | 432 | `ua3f-core::statistics` | [x] |
 | 3 | `internal/rule/action/body/` | 95 | `ua3f-rule::action::body` | [x] |
 | 3 | `internal/rule/action/header/` | 343 | `ua3f-rule::action::header` | [x] |
-| 4 | `internal/rule/action/` | 231 | `ua3f-rule::action` | [x] (redirect actions deferred with the redirect unit) |
+| 4 | `internal/rule/action/` | 231 | `ua3f-rule::action` | [x] |
 | 5 | `internal/rule/match/` | 778 | `ua3f-rule::matcher` | [x] (`match` is a Rust keyword) |
 | 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [ ] |
 | 6 | `internal/rule/` | 108 | `ua3f-rule::engine` | [x] |
 | 6 | `internal/server/desync/` | 620 | `ua3f-server::desync` | [ ] |
 | 6 | `internal/server/netlink/` | 534 | `ua3f-netfilter::netlink` | [ ] |
 | 7 | `internal/api/` | 315 | `ua3f-api::api` | [ ] |
-| 7 | `internal/rewrite/` | 589 | `ua3f-rewrite::rewrite` | [ ] |
+| 7 | `internal/rewrite/` | 589 | `ua3f-rewrite::rewrite` | [x] |
 | 8 | `internal/server/http/` | 209 | `ua3f-server::http` | [ ] |
 | 8 | `internal/server/nfqueue/` | 487 | `ua3f-server::nfqueue` | [ ] |
 | 8 | `internal/server/redirect/` | 440 | `ua3f-server::redirect` | [ ] |
@@ -73,13 +73,12 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 Implementation order inside a wave: dependency-free units first. In wave 1 the
 non-eBPF units (`common`, `log`, `daemon`) are done before the two `bpf` units.
 
-Waves 0-6 except the two `internal/bpf` units and the redirect actions are
-ported and tested (config, sniff, common, log, daemon, statistics, header/body
-actions and the action factories, all matchers and the rule engine). The
-`internal/bpf` units stay deferred until a clang/aya toolchain is available;
-`rule/action/redirect` is deferred to the rewriter wave because it writes raw
-HTTP to the client socket. Next: wave 7 `internal/rewrite` (the UA rewriting
-itself), then wave 2 `mitm`/`netfilter` and wave 5 `server/base`.
+Waves 0-7 except the two `internal/bpf` units are ported and tested (config,
+sniff, common, log, daemon, statistics, header/body/redirect actions and the
+action factories, all matchers, the rule engine, and the Direct/Global/Rule/
+Packet rewriters). The `internal/bpf` units stay deferred until a clang/aya
+toolchain is available; cross-host `REDIRECT-HEADER` is deferred (DECISIONS
+A15). Next: wave 2 `mitm`/`netfilter` and wave 5 `server/base`.
 
 ## Go → Rust dependency replacements
 

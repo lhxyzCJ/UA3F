@@ -134,14 +134,14 @@ fn test_metadata_src_addr_precedence() {
     assert_eq!(metadata.src_addr(), "10.0.0.9:1111");
 
     let mut packet_metadata = Metadata::new();
-    packet_metadata.packet = Some(Arc::new(Packet::new(NfAttribute::new(packet_bytes())).unwrap()));
+    packet_metadata.packet = Some(Box::new(Packet::new(NfAttribute::new(packet_bytes())).unwrap()));
     assert_eq!(packet_metadata.src_addr(), "10.0.0.1:12345");
 }
 
 #[test]
 fn test_metadata_packet_dest_addr() {
     let mut metadata = Metadata::new();
-    metadata.packet = Some(Arc::new(Packet::new(NfAttribute::new(packet_bytes())).unwrap()));
+    metadata.packet = Some(Box::new(Packet::new(NfAttribute::new(packet_bytes())).unwrap()));
     assert_eq!(metadata.dest_addr(), "10.0.0.2:443");
 }
 
