@@ -99,4 +99,14 @@ impl Action for Replace {
     fn direction(&self) -> Direction {
         self.direction
     }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": self.action_type().as_str(),
+            "header": self.header,
+            "value": self.value,
+            "continue": self.contine,
+            "direction": self.direction.as_str(),
+        })
+    }
 }

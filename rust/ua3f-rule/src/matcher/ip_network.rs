@@ -10,6 +10,11 @@ pub struct IpNetwork {
 }
 
 impl IpNetwork {
+    /// The canonical CIDR string (`ipNet.String()` in Go).
+    pub fn to_cidr_string(&self) -> String {
+        format!("{}/{}", self.addr, self.prefix)
+    }
+
     /// Parses a CIDR string; a bare address gets `/32` before parsing, exactly
     /// like `match.NewIPCIDR` / `NewSrcIP`.
     pub fn parse_with_default_prefix(value: &str) -> Option<Self> {

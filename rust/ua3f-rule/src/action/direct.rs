@@ -28,4 +28,8 @@ impl Action for Direct {
     fn direction(&self) -> Direction {
         Direction::Dual
     }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "type": self.action_type().as_str() })
+    }
 }

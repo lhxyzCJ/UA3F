@@ -211,3 +211,25 @@ response back. The same-host path is ported; the cross-host path needs the
 server's socket/mark plumbing and returns `RedirectError::CrossHost` until the
 server layer exists. The URL-only `REDIRECT-302`/`REDIRECT-307` responses are
 fully ported.
+
+## A16. pprof routes answer 501
+
+`/debug/pprof`, `/debug/pprof/{*rest}` exist so the route table matches Go,
+but they return `501 Not Implemented`. `net/http/pprof` exposes Go runtime
+internals (goroutine stacks, heap profiles) that have no faithful Rust
+equivalent; a future port can wire `tokio-console` or `pprof-rs` behind the
+same routes.
+
+## A17. API server: axum, shared handles, `ConfigLoader`
+
+The Go `api.APIServer` holds concrete `*server.Server`, `*netlink.Server` and
+`*desync.Server` pointers and restarts them with a reloaded config. The Rust
+port keeps the same shape with `SharedServer = Arc<tokio::sync::Mutex<Box<dyn
+Server>>>` and `SharedRestartable` handles (new `common::Restartable` trait for
+the netlink helper/desync), so `ua3f-api` does not depend on crates that are
+not ported yet. Reloading is injected as a `ConfigLoader` closure (the CLI
+builds it from the same settings sources), replacing the global viper reload.
+`/logs` streams `log::Broadcaster` messages: WebSocket when the client
+upgrades, otherwise a chunked `text/plain` body (Go's two paths); the blocking
+`std::sync::mpsc` receiver is drained on a `spawn_blocking` thread into a
+tokio channel.

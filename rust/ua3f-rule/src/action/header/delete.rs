@@ -105,4 +105,13 @@ impl Action for Delete {
     fn direction(&self) -> Direction {
         self.direction
     }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": self.action_type().as_str(),
+            "header": self.header,
+            "continue": self.contine,
+            "direction": self.direction.as_str(),
+        })
+    }
 }

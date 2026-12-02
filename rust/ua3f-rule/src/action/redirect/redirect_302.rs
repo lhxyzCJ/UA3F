@@ -56,4 +56,12 @@ impl Action for Redirect302 {
     fn direction(&self) -> Direction {
         Direction::Request
     }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": self.action_type().as_str(),
+            "regex": self.regex.as_str(),
+            "replace_value": self.replace_value,
+        })
+    }
 }

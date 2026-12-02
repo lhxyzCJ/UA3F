@@ -97,6 +97,13 @@ impl Rule for DomainSet {
     fn action(&self) -> Arc<dyn Action> {
         self.action.clone()
     }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": self.rule_type().as_str(),
+            "action": self.action.to_json(),
+        })
+    }
 }
 
 fn load_from_url(url: &str) -> Result<Vec<u8>, String> {

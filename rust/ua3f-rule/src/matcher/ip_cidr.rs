@@ -51,6 +51,14 @@ impl Rule for IpCidr {
     fn action(&self) -> Arc<dyn Action> {
         self.action.clone()
     }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": self.rule_type().as_str(),
+            "ip_cidr": self.network.to_cidr_string(),
+            "action": self.action.to_json(),
+        })
+    }
 }
 
 pub struct SrcIp {
@@ -93,5 +101,13 @@ impl Rule for SrcIp {
 
     fn action(&self) -> Arc<dyn Action> {
         self.action.clone()
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": self.rule_type().as_str(),
+            "ip_cidr": self.network.to_cidr_string(),
+            "action": self.action.to_json(),
+        })
     }
 }

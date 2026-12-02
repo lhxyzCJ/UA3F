@@ -29,9 +29,10 @@ Generated from `rust-anything analyze . --whole-app` (plan JSON kept at
 
 The workspace currently contains `ua3f-core` (config, sniff, common, log,
 daemon, statistics), `ua3f-paths` (Go-compatible path helpers extracted so the
-`rust-anything` gate can read the log port without pulling in process spawning)
-and `ua3f-rule` (actions, matchers, rule engine). The other crates are created
-when their wave starts.
+`rust-anything` gate can read the log port without pulling in process spawning),
+`ua3f-rule` (actions, matchers, rule engine), `ua3f-rewrite` (Direct/Global/
+Rule/Packet rewriters) and `ua3f-api` (HTTP API server). The other crates are
+created when their wave starts.
 
 ## Port waves (from `rust-anything analyze --whole-app`)
 
@@ -59,7 +60,7 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 6 | `internal/rule/` | 108 | `ua3f-rule::engine` | [x] |
 | 6 | `internal/server/desync/` | 620 | `ua3f-server::desync` | [ ] |
 | 6 | `internal/server/netlink/` | 534 | `ua3f-netfilter::netlink` | [ ] |
-| 7 | `internal/api/` | 315 | `ua3f-api::api` | [ ] |
+| 7 | `internal/api/` | 315 | `ua3f-api::api` | [x] axum router, Bearer auth, rules JSON via `Rule::to_json`/`Action::to_json`, chunked + WebSocket logs, restart via `ConfigLoader`; pprof routes answer 501 (DECISIONS A16) |
 | 7 | `internal/rewrite/` | 589 | `ua3f-rewrite::rewrite` | [x] |
 | 8 | `internal/server/http/` | 209 | `ua3f-server::http` | [ ] |
 | 8 | `internal/server/nfqueue/` | 487 | `ua3f-server::nfqueue` | [ ] |
@@ -75,10 +76,11 @@ non-eBPF units (`common`, `log`, `daemon`) are done before the two `bpf` units.
 
 Waves 0-7 except the two `internal/bpf` units are ported and tested (config,
 sniff, common, log, daemon, statistics, header/body/redirect actions and the
-action factories, all matchers, the rule engine, and the Direct/Global/Rule/
-Packet rewriters). The `internal/bpf` units stay deferred until a clang/aya
-toolchain is available; cross-host `REDIRECT-HEADER` is deferred (DECISIONS
-A15). Next: wave 2 `mitm`/`netfilter` and wave 5 `server/base`.
+action factories, all matchers, the rule engine, the Direct/Global/Rule/Packet
+rewriters, and the HTTP API server). The `internal/bpf` units stay deferred
+until a clang/aya toolchain is available; cross-host `REDIRECT-HEADER` is
+deferred (DECISIONS A15). Next: wave 2 `mitm`/`netfilter` and wave 5
+`server/base`.
 
 ## Go → Rust dependency replacements
 

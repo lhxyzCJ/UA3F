@@ -244,6 +244,13 @@ pub trait Server: Send {
 }
 
 /// Port of the `common.Rewriter` interface.
+/// A component the API can restart with a reloaded config (Go's
+/// `desync.Server.Restart` / `netlink.Server.Restart`).
+pub trait Restartable: Send {
+    fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Restartable>, ServerError>;
+    fn close(&mut self) -> Result<(), ServerError>;
+}
+
 pub trait Rewriter: Send + Sync {
     fn rewrite_request(&self, metadata: &mut Metadata) -> RewriteDecision;
     fn rewrite_response(&self, metadata: &mut Metadata) -> RewriteDecision;
@@ -257,6 +264,12 @@ pub trait Rewriter: Send + Sync {
 /// Port of the `common.Rule` interface.
 pub trait Rule: Send + Sync {
     fn rule_type(&self) -> RuleType;
+
+    /// The `MarshalJSON` shape of the Go matcher (used by the API `/rules`
+    /// endpoints). Defaults to `null` until a ported matcher overrides it.
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
     fn matches(&self, metadata: &mut Metadata) -> bool;
     fn action(&self) -> Arc<dyn Action>;
 }
@@ -264,6 +277,12 @@ pub trait Rule: Send + Sync {
 /// Port of the `common.Action` interface.
 pub trait Action: Send + Sync {
     fn action_type(&self) -> ActionType;
+
+    /// The `MarshalJSON` shape of the Go action (used by the API `/rules`
+    /// endpoints). Defaults to `null` until a ported action overrides it.
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
     fn execute(&self, metadata: &mut Metadata) -> Result<bool, BoxError>;
     fn direction(&self) -> Direction;
 }

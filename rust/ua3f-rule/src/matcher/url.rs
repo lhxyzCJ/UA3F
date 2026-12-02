@@ -44,4 +44,12 @@ impl Rule for UrlRegex {
     fn action(&self) -> Arc<dyn Action> {
         self.action.clone()
     }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": self.rule_type().as_str(),
+            "url_regex": self.regex.as_ref().map(|regex| regex.as_str()).unwrap_or_default(),
+            "action": self.action.to_json(),
+        })
+    }
 }

@@ -135,4 +135,15 @@ impl Action for ReplaceRegex {
     fn direction(&self) -> Direction {
         self.direction
     }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": self.action_type().as_str(),
+            "header": self.replace_header,
+            "regex": self.replace_regex.as_str(),
+            "value": self.replace_value,
+            "continue": self.contine,
+            "direction": self.direction.as_str(),
+        })
+    }
 }
