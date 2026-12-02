@@ -21,7 +21,7 @@ use ua3f_mitm::mitm::MiddleMan;
 use ua3f_netfilter::{
     interface_addrs, Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner,
     SystemRunner, IPT_RULE_IGNORE_BR_LAN, IPT_RULE_IGNORE_IP, IPT_RULE_IGNORE_LAN,
-    IPT_RULE_IGNORE_PORTS, IPT_RULE_IGNORE_REPLY, LANSET, LAN_CIDRS, SKIP_IPSET,
+    IPT_RULE_IGNORE_PORTS, IPT_RULE_IGNORE_REPLY, LANSET, SKIP_IPSET,
 };
 use ua3f_rewrite::rewrite::new_rewriter;
 
@@ -335,7 +335,7 @@ impl FirewallHooks for RedirectServer {
             });
         }
         ipt.ipset_create(LANSET, "hash:net", "inet", None, false)?;
-        for cidr in LAN_CIDRS {
+        for cidr in ua3f_netfilter::lan_cidrs() {
             ipt.ipset_add(LANSET, cidr, false)?;
         }
         ipt.ipset_create(SKIP_IPSET, "hash:ip", "inet", Some(3600), false)?;
@@ -401,6 +401,11 @@ impl Server for RedirectServer {
         let new_middle_man = MiddleMan::new(cfg)
             .map_err(|error| ServerError::Message(format!("mitm.NewMiddleMan: {error}")))?
             .map(Arc::new);
+        // Go `Restart` hands the bound listener to the replacement, then
+        // closes the old server (firewall cleanup, accept loop stopped) and
+        // starts the new one.
+        let inherited_listener = self.listener.take();
+        Server::close(self)?;
         let mut new_server = Self::with_runner(
             Arc::new(cfg.clone()),
             new_rewriter,
@@ -408,15 +413,8 @@ impl Server for RedirectServer {
             new_middle_man,
             self.firewall.runner().clone(),
         );
-        new_server.listener = self.listener.take();
+        new_server.listener = inherited_listener;
         new_server.start()?;
-        if let Some(task) = self.watch_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.accept_task.take() {
-            task.abort();
-        }
-        self.done = None;
         Ok(Box::new(new_server))
     }
 

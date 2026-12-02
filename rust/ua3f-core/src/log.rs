@@ -390,11 +390,41 @@ pub fn broadcaster() -> Arc<Broadcaster> {
 }
 
 /// Logs the startup header (`LogHeader`).
+/// Replaces secret-looking config values before they are logged
+/// (Go's `config.LogValue` redacts `api-server-secret` and `ca-passphrase`).
+fn redact_secrets(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                let lower = key.to_ascii_lowercase();
+                if lower.contains("secret")
+                    || lower.contains("passphrase")
+                    || lower.contains("password")
+                {
+                    if !item.is_null() {
+                        *item = serde_json::Value::String("<redacted>".to_string());
+                    }
+                } else {
+                    redact_secrets(item);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_secrets(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn log_header(version: &str, cfg: &Config) {
+    let mut value = serde_json::to_value(cfg).unwrap_or(serde_json::Value::Null);
+    redact_secrets(&mut value);
     log::info!(
-        "UA3F: Advanced HTTP Header Rewriting Tool version={} cfg={:?}",
+        "UA3F: Advanced HTTP Header Rewriting Tool version={} cfg={}",
         version,
-        cfg
+        value
     );
     let info = get_os_info();
     let rendered = info

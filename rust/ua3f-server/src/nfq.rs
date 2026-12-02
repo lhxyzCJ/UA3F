@@ -20,6 +20,14 @@ use ua3f_nfq::{Message, Queue, Verdict};
 const CTA_ID: u32 = 12;
 /// CTA_MARK (conntrack mark).
 const CTA_MARK: u32 = 8;
+/// `MaxQueueLen` from the Go nfqueue server.
+const MAX_QUEUE_LEN: u32 = 4000;
+/// `MaxPacketLen` from the Go nfqueue server (copy range).
+const MAX_PACKET_LEN: u16 = 1600;
+/// Initial netlink read buffer (2 MiB, like Go's `SetReadBuffer`).
+const INITIAL_READ_BUFFER: usize = 2 * 1024 * 1024;
+/// Read buffer used after the kernel reports `ENOBUFS` (5 MiB, like Go).
+const GROWN_READ_BUFFER: usize = 5 * 1024 * 1024;
 
 /// What the handler wants done with the packet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -80,6 +88,10 @@ impl NfqueueServer {
     }
 
     /// Open the queue and start the receive thread.
+    ///
+    /// `nfq.Open`/`bind` failures are reported synchronously (the Go server
+    /// returns them from `Start`), so a caller never ends up with firewall
+    /// rules installed but no queue reader.
     pub fn start(&mut self) -> io::Result<()> {
         if self.queue_num == 0 {
             return Err(io::Error::new(
@@ -93,13 +105,21 @@ impl NfqueueServer {
                 "NfqueueServer.Handler is nil",
             ));
         };
+        let mut queue = Queue::open()?;
+        queue.bind(self.queue_num)?;
+        let _ = queue.set_copy_range(self.queue_num, MAX_PACKET_LEN);
+        let _ = queue.set_recv_conntrack(self.queue_num, true);
+        let _ = queue.set_queue_max_len(self.queue_num, MAX_QUEUE_LEN);
+        let _ = queue.set_read_buffer(INITIAL_READ_BUFFER);
+        queue.set_nonblocking(true);
+
         self.stop.store(false, Ordering::SeqCst);
         let stop = self.stop.clone();
         let queue_num = self.queue_num;
         self.thread = Some(
             std::thread::Builder::new()
                 .name(format!("nfqueue-{queue_num}"))
-                .spawn(move || run_queue(queue_num, handler, stop))?,
+                .spawn(move || run_queue(queue, queue_num, handler, stop))?,
         );
         Ok(())
     }
@@ -113,34 +133,32 @@ impl NfqueueServer {
     }
 }
 
-fn run_queue(queue_num: u16, handler: PacketHandler, stop: Arc<AtomicBool>) {
-    let mut queue = match Queue::open() {
-        Ok(queue) => queue,
-        Err(error) => {
-            log::error!("nfq.Open error={error}");
-            return;
-        }
-    };
-    if let Err(error) = queue.bind(queue_num) {
-        log::error!("nfq.Bind queue={queue_num} error={error}");
-        return;
-    }
-    let _ = queue.set_copy_range(queue_num, 0xffff);
-    let _ = queue.set_recv_conntrack(queue_num, true);
-    let _ = queue.set_queue_max_len(queue_num, 4000);
-    let _ = queue.set_fail_open(queue_num, true);
-    queue.set_nonblocking(true);
+fn run_queue(
+    mut queue: Queue,
+    queue_num: u16,
+    handler: PacketHandler,
+    stop: Arc<AtomicBool>,
+) {
     log::debug!("nfqueue started queue={queue_num}");
+    let mut grown = false;
 
     while !stop.load(Ordering::SeqCst) {
         match queue.recv() {
-            Ok(msg) => {
-                process_message(&mut queue, &handler, msg);
-            }
+            Ok(msg) => process_message(&mut queue, &handler, msg),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
+            Err(error) if is_no_buffer_space(&error) => {
+                if !grown {
+                    grown = true;
+                    log::warn!(
+                        "No buffer space available, growing the netlink read buffer to prevent packet drops"
+                    );
+                    let _ = queue.set_read_buffer(GROWN_READ_BUFFER);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
             Err(error) => {
                 log::warn!("nfqueue recv error={error}");
                 std::thread::sleep(Duration::from_millis(10));
@@ -148,6 +166,11 @@ fn run_queue(queue_num: u16, handler: PacketHandler, stop: Arc<AtomicBool>) {
         }
     }
     log::debug!("nfqueue stopped queue={queue_num}");
+}
+
+fn is_no_buffer_space(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOBUFS) | Some(libc::ENOSPC))
+        || error.to_string().contains("No buffer space")
 }
 
 fn process_message(queue: &mut Queue, handler: &PacketHandler, mut msg: Message) {

@@ -8,7 +8,8 @@ use http::{Method, StatusCode, Version};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use ua3f_core::common::http1::{
-    read_request, read_response, write_request, write_response, Http1Error, Http1Reader,
+    read_request, read_response, serialize_request, serialize_response, write_request,
+    write_response, Http1Error, Http1Reader,
 };
 
 // ---------------------------------------------------------------------------
@@ -154,7 +155,7 @@ async fn read_request_incomplete_head_errors() {
 async fn read_response_content_length() {
     let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
     let mut reader = reader(raw);
-    let response = read_response(&mut reader).await.expect("read");
+    let response = read_response(&mut reader, false).await.expect("read");
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.version, Version::HTTP_11);
     assert_eq!(response.body.as_deref(), Some(b"hello".as_slice()));
@@ -164,7 +165,7 @@ async fn read_response_content_length() {
 async fn read_response_chunked() {
     let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
     let mut reader = reader(raw);
-    let response = read_response(&mut reader).await.expect("read");
+    let response = read_response(&mut reader, false).await.expect("read");
     assert_eq!(response.body.as_deref(), Some(b"abcde".as_slice()));
 }
 
@@ -172,10 +173,10 @@ async fn read_response_chunked() {
 async fn read_response_204_has_no_body() {
     let raw = b"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     let mut reader = reader(raw);
-    let no_content = read_response(&mut reader).await.expect("read");
+    let no_content = read_response(&mut reader, false).await.expect("read");
     assert_eq!(no_content.status, StatusCode::NO_CONTENT);
     assert!(no_content.body.is_none());
-    let ok = read_response(&mut reader).await.expect("read");
+    let ok = read_response(&mut reader, false).await.expect("read");
     assert_eq!(ok.body.as_deref(), Some(b"ok".as_slice()));
 }
 
@@ -183,7 +184,7 @@ async fn read_response_204_has_no_body() {
 async fn read_response_close_delimited() {
     let raw = b"HTTP/1.0 200 OK\r\n\r\nuntil-eof";
     let mut reader = reader(raw);
-    let response = read_response(&mut reader).await.expect("read");
+    let response = read_response(&mut reader, false).await.expect("read");
     assert_eq!(response.body.as_deref(), Some(b"until-eof".as_slice()));
 }
 
@@ -235,7 +236,7 @@ async fn write_response_roundtrip() {
     assert!(text.contains("Content-Length: 5\r\n"));
 
     let mut reader = reader(&writer.0);
-    let parsed = read_response(&mut reader).await.expect("read");
+    let parsed = read_response(&mut reader, false).await.expect("read");
     assert_eq!(parsed.status, StatusCode::OK);
     assert_eq!(parsed.body.as_deref(), Some(b"hello".as_slice()));
 }
@@ -278,4 +279,78 @@ async fn oversized_headers_error() {
     let mut reader = reader(&raw);
     let error = read_request(&mut reader).await.expect_err("too large");
     assert!(matches!(error, Http1Error::HeadersTooLarge(_)));
+}
+
+#[tokio::test]
+async fn read_request_chunked_keeps_framing_and_trailers() {
+    let raw = b"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTrailer: X-T\r\n\r\n5\r\nhello\r\n0\r\nX-T: v\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let request = read_request(&mut reader).await.expect("read").expect("request");
+    assert!(request.chunked);
+    assert_eq!(request.body.as_deref(), Some(&b"hello"[..]));
+    assert_eq!(
+        request.trailers.get("x-t").and_then(|value| value.to_str().ok()),
+        Some("v")
+    );
+    let serialized = String::from_utf8_lossy(&serialize_request(&request)).to_string();
+    assert!(serialized.contains("Transfer-Encoding: chunked"), "{serialized}");
+    assert!(serialized.contains("x-t: v"), "{serialized}");
+    assert!(!serialized.contains("Content-Length"), "{serialized}");
+}
+
+#[tokio::test]
+async fn read_request_absolute_form_uses_target_authority() {
+    let raw = b"GET http://a.example/x HTTP/1.1\r\nHost: b.example\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let request = read_request(&mut reader).await.expect("read").expect("request");
+    assert_eq!(request.host, "a.example");
+}
+
+#[tokio::test]
+async fn duplicate_host_header_is_rejected() {
+    let raw = b"GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let error = read_request(&mut reader).await.expect_err("duplicate host");
+    assert!(matches!(error, Http1Error::Parse(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn duplicate_content_length_is_rejected() {
+    let raw = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let error = read_request(&mut reader).await.expect_err("duplicate CL");
+    assert!(matches!(error, Http1Error::Parse(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn connect_request_serializes_authority_form() {
+    let raw = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let request = read_request(&mut reader).await.expect("read").expect("request");
+    let serialized = serialize_request(&request);
+    assert!(
+        serialized.starts_with(b"CONNECT example.com:443 HTTP/1.1\r\n"),
+        "serialized: {:?}",
+        String::from_utf8_lossy(&serialized)
+    );
+}
+
+#[tokio::test]
+async fn oversized_content_length_is_rejected() {
+    let raw = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 999999999999\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let error = read_request(&mut reader).await.expect_err("oversized CL");
+    assert!(matches!(error, Http1Error::BodyTooLarge), "{error:?}");
+}
+
+#[tokio::test]
+async fn read_response_chunked_keeps_trailers() {
+    let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-T: v\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let response = read_response(&mut reader, false).await.expect("read");
+    assert!(response.chunked);
+    assert_eq!(response.body.as_deref(), Some(&b"ok"[..]));
+    let serialized = String::from_utf8_lossy(&serialize_response(&response)).to_string();
+    assert!(serialized.contains("Transfer-Encoding: chunked"), "{serialized}");
+    assert!(serialized.contains("x-t: v"), "{serialized}");
 }

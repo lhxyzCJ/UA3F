@@ -64,7 +64,13 @@ impl PacketRewriter {
     fn build_user_agent(&self, origin_ua: &str) -> String {
         if self.partial_replace {
             if let Some(regex) = &self.ua_regex {
-                return replace_all(regex, origin_ua, &self.user_agent);
+                return match replace_all(regex, origin_ua, &self.user_agent) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        log::error!("r.uaRegex.Replace error={error}");
+                        self.user_agent.clone()
+                    }
+                };
             }
         }
         self.user_agent.clone()

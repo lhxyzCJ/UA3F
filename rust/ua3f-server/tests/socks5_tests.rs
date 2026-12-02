@@ -116,7 +116,63 @@ async fn socks5_udp_associate_relays_datagrams() {
         .await
         .expect("timeout")
         .expect("recv");
+    // SOCKS5 UDP response header: RSV(2) | FRAG(1) | ATYP(1) | ADDR | PORT | DATA.
+    assert!(read >= 4 + 4 + 2 + 4, "datagram: {:?}", &buffer[..read]);
+    assert_eq!(&buffer[..3], &[0, 0, 0], "RSV/FRAG: {:?}", &buffer[..4]);
+    assert_eq!(buffer[3], 1, "ATYP should be IPv4");
     assert!(buffer[..read].ends_with(b"ping"), "datagram: {:?}", &buffer[..read]);
+    let _ = echo_task.await;
+    server.close().expect("close");
+}
+
+#[tokio::test]
+async fn socks5_udp_association_ignores_control_connection_bytes() {
+    let echo = UdpSocket::bind("127.0.0.2:0").await.expect("udp echo");
+    let echo_addr = echo.local_addr().expect("addr");
+    let echo_task = tokio::spawn(async move {
+        let mut buffer = [0u8; 1024];
+        let (read, peer) = echo.recv_from(&mut buffer).await.expect("recv");
+        echo.send_to(&buffer[..read], peer).await.expect("send");
+    });
+
+    let (mut server, port) = start_server();
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    handshake(&mut client).await;
+    client
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .expect("udp associate");
+    let mut reply = [0u8; 10];
+    client.read_exact(&mut reply).await.expect("reply");
+    let udp_proxy_addr = std::net::SocketAddr::from((
+        [reply[4], reply[5], reply[6], reply[7]],
+        u16::from_be_bytes([reply[8], reply[9]]),
+    ));
+
+    // A stray byte on the TCP control connection must not tear the relay
+    // down (Go only stops on EOF/error).
+    client.write_all(b"x").await.expect("stray byte");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let client_udp = UdpSocket::bind("127.0.0.1:0").await.expect("client udp");
+    let mut datagram = vec![0, 0, 0, 1];
+    match echo_addr.ip() {
+        std::net::IpAddr::V4(ip) => datagram.extend_from_slice(&ip.octets()),
+        std::net::IpAddr::V6(_) => panic!("expected ipv4"),
+    }
+    datagram.extend_from_slice(&echo_addr.port().to_be_bytes());
+    datagram.extend_from_slice(b"pong");
+    client_udp
+        .send_to(&datagram, udp_proxy_addr)
+        .await
+        .expect("send datagram");
+
+    let mut buffer = [0u8; 1024];
+    let (read, _) = tokio::time::timeout(Duration::from_secs(5), client_udp.recv_from(&mut buffer))
+        .await
+        .expect("timeout")
+        .expect("recv");
+    assert!(buffer[..read].ends_with(b"pong"), "datagram: {:?}", &buffer[..read]);
     let _ = echo_task.await;
     server.close().expect("close");
 }

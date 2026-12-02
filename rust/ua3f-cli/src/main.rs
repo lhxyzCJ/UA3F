@@ -26,6 +26,9 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    // Go's `initConfig` runs before the version/generate-config handling, so a
+    // configured-but-unreadable file fails even for `-v`.
+    let cfg = cli.config().map_err(|error| error.to_string())?;
     if cli.version {
         println!("UA3F version {APP_VERSION}");
         return Ok(());
@@ -34,7 +37,6 @@ async fn run(cli: Cli) -> Result<(), String> {
         return generate_template().map_err(|error| error.to_string());
     }
 
-    let cfg = cli.config().map_err(|error| error.to_string())?;
     let broadcaster = set_log_conf(&cfg.log_level);
     log_header(APP_VERSION, &cfg);
     daemon_setup(&cfg).map_err(|error| error.to_string())?;
@@ -45,10 +47,20 @@ async fn run(cli: Cli) -> Result<(), String> {
         api.state().set_config_loader(Arc::new(move || loader_cli.config()));
     }
 
+    // Go `runRoot` starts the API first, then the helper/desync/server, and
+    // calls `api.CloseSystem()` on every startup failure so no netfilter rules
+    // are leaked.
+    if let Err(error) = api.start().await {
+        api.close_system().await;
+        return Err(error.to_string());
+    }
+
     // L3 helper (netlink mode) — no-op unless l3-rewrite features are enabled.
     let mut helper = new_netlink_server(Arc::new(cfg.clone()));
     if let Err(error) = helper.start() {
-        log::warn!("netlink helper start failed error={error}");
+        log::error!("helper.Start error={error}");
+        api.close_system().await;
+        return Err(format!("helper.Start: {error}"));
     }
     let helper: SharedRestartable = Arc::new(AsyncMutex::new(Box::new(helper)));
     api.state().set_helper(helper);
@@ -56,25 +68,38 @@ async fn run(cli: Cli) -> Result<(), String> {
     // Desync (reorder / inject) — no-op unless enabled.
     let mut desync = new_desync_server(Arc::new(cfg.clone()));
     if let Err(error) = desync.start() {
-        log::warn!("desync start failed error={error}");
+        log::error!("desync.Start error={error}");
+        api.close_system().await;
+        return Err(format!("desync.Start: {error}"));
     }
     let desync: SharedRestartable = Arc::new(AsyncMutex::new(Box::new(desync)));
     api.state().set_desync(desync);
 
-    let server = new_server(Arc::new(cfg.clone()))?;
+    let server = match new_server(Arc::new(cfg.clone())) {
+        Ok(server) => server,
+        Err(error) => {
+            api.close_system().await;
+            return Err(error);
+        }
+    };
     let server: SharedServer = Arc::new(AsyncMutex::new(server));
     {
         let mut guard = server.lock().await;
-        guard.start().map_err(|error| error.to_string())?;
+        if let Err(error) = guard.start() {
+            drop(guard);
+            api.close_system().await;
+            return Err(error.to_string());
+        }
     }
     api.state().set_server(server);
-    api.start().await.map_err(|error| error.to_string())?;
 
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .map_err(|error| error.to_string())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|error| error.to_string())?;
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|error| error.to_string())?;
+    let mut sigquit = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())
         .map_err(|error| error.to_string())?;
 
     loop {
@@ -85,6 +110,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             _ = sigterm.recv() => {
                 log::info!("Received SIGTERM, shutting down");
+                break;
+            }
+            _ = sigquit.recv() => {
+                log::info!("Received SIGQUIT, shutting down");
                 break;
             }
             _ = sighup.recv() => {

@@ -86,7 +86,14 @@ impl Action for ReplaceRegex {
             return Ok(self.contine);
         }
 
-        let replace_value = replace_all(&self.replace_regex, &header, &self.replace_value);
+        // Go falls back to the literal replacement when expansion fails.
+        let replace_value = match replace_all(&self.replace_regex, &header, &self.replace_value) {
+            Ok(value) => value,
+            Err(error) => {
+                log::error!("r.replaceRegex.Replace error={error}");
+                self.replace_value.clone()
+            }
+        };
 
         match self.direction {
             Direction::Request => {

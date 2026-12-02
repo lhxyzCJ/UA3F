@@ -7,11 +7,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 
-use ua3f_core::common::ConnStream;
+use ua3f_core::common::{ConnStream, TcpConn};
 use ua3f_core::config::{Config, RewriteMode, Rule};
 use ua3f_core::sniff::Protocol;
 use ua3f_core::statistics::Recorder;
+use ua3f_mitm::mitm::{Ca, CertManager, MiddleMan};
 use ua3f_server::base::BaseServer;
 use ua3f_rewrite::rewrite::new_rewriter;
 
@@ -359,4 +361,172 @@ async fn chunked_request_body_is_forwarded() {
     )
     .await;
     assert!(String::from_utf8_lossy(&upstream_request).contains("hello"));
+}
+
+#[tokio::test]
+async fn global_mode_need_skip_reports_the_destination_ip() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let upstream_addr = upstream.local_addr().expect("addr");
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream.accept().await.expect("accept");
+        let mut buffer = [0u8; 4096];
+        let _ = stream.read(&mut buffer).await.expect("read request");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .expect("write response");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+
+    let cfg = Config {
+        rewrite_mode: RewriteMode::Global,
+        ..Default::default()
+    };
+    let recorder = Arc::new(Recorder::new());
+    let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+    let (skip_tx, mut skip_rx) = tokio::sync::mpsc::channel(4);
+    let mut server = BaseServer::new(Arc::new(cfg), rewriter, recorder, None);
+    server.skip_ip_tx = Some(skip_tx);
+    let server = Arc::new(server);
+
+    let (mut client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let upstream_conn = TcpStream::connect(upstream_addr).await.expect("connect");
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TcpConn::new(upstream_conn).expect("tcp")),
+                "127.0.0.1:1111".to_string(),
+                upstream_addr.to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    client_side
+        .write_all(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Valve/Steam HTTP Client 1.0\r\n\r\n",
+        )
+        .await
+        .expect("write request");
+    let ip = tokio::time::timeout(Duration::from_secs(5), skip_rx.recv())
+        .await
+        .expect("skip timeout")
+        .expect("skip ip");
+    assert_eq!(
+        ip,
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        "NEED-SKIP must report the upstream IP (ConnLink must be attached)"
+    );
+    drop(client_side);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn mitm_intercepts_tls_and_forwards_plaintext_http() {
+    let ca = Arc::new(Ca::generate().expect("ca"));
+    let p12 = ca.encode_p12("ua3f").expect("p12");
+    let mut cfg = Config {
+        rewrite_mode: RewriteMode::Direct,
+        ..Default::default()
+    };
+    cfg.mitm.enabled = true;
+    cfg.mitm.ca_p12_base64 = p12;
+    cfg.mitm.ca_passphrase = "ua3f".to_string();
+    cfg.mitm.hostname = "example.com".to_string();
+    cfg.mitm.insecure_skip_verify = true;
+    let middle_man = MiddleMan::new(&cfg).expect("middle man").expect("enabled");
+
+    let recorder = Arc::new(Recorder::new());
+    let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+    let server = Arc::new(BaseServer::new(
+        Arc::new(cfg),
+        rewriter,
+        recorder,
+        Some(Arc::new(middle_man)),
+    ));
+
+    // Upstream TLS server presenting a certificate minted from the same CA.
+    let cert_manager = CertManager::new(ca.clone());
+    let upstream_config = cert_manager
+        .get_certificate_for_host("example.com")
+        .expect("certificate");
+    let acceptor = tokio_rustls::TlsAcceptor::from(upstream_config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = listener.local_addr().expect("addr");
+    let upstream = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut tls = acceptor.accept(stream).await.expect("tls accept");
+        let mut buffer = [0u8; 4096];
+        let read = tls.read(&mut buffer).await.expect("read request");
+        let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .expect("write response");
+        request
+    });
+
+    // Client trusts the generated CA.
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            ca.cert_der().expect("ca der"),
+        ))
+        .expect("trust root");
+    let client_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+
+    let (client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let upstream_conn = TcpStream::connect(upstream_addr).await.expect("connect");
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TcpConn::new(upstream_conn).expect("tcp")),
+                "127.0.0.1:1111".to_string(),
+                upstream_addr.to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    let domain = rustls::pki_types::ServerName::try_from("example.com").expect("server name");
+    let mut tls_client = connector
+        .connect(domain, client_side)
+        .await
+        .expect("client tls");
+    tls_client
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await
+        .expect("write request");
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(10), tls_client.read(&mut buffer))
+            .await
+            .expect("response timeout")
+            .expect("read response");
+        if read == 0 {
+            break;
+        }
+        response.extend_from_slice(&buffer[..read]);
+        if response.windows(2).any(|window| window == b"ok") {
+            break;
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK"),
+        "response: {:?}",
+        String::from_utf8_lossy(&response)
+    );
+    let upstream_request = upstream.await.expect("upstream");
+    assert!(
+        upstream_request.starts_with("GET / HTTP/1.1"),
+        "MitM must forward decrypted HTTP, got {upstream_request:?}"
+    );
+    drop(tls_client);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
 }

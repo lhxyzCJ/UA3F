@@ -233,3 +233,15 @@ fn new_rule_builds_every_supported_matcher() {
     let rule = make_rule("UNKNOWN", "", "");
     assert!(matcher::new_rule(&rule, None, ActionTarget::Header).is_none());
 }
+
+#[test]
+fn cidr_string_is_canonicalized_and_mapped_ipv6_matches_ipv4() {
+    let network = ua3f_rule::matcher::ip_network::IpNetwork::parse_with_default_prefix("192.168.1.5/24")
+        .expect("cidr");
+    assert_eq!(network.to_cidr_string(), "192.168.1.0/24");
+
+    let network = ua3f_rule::matcher::ip_network::IpNetwork::parse_with_default_prefix("10.0.0.0/8")
+        .expect("cidr");
+    let mapped: std::net::IpAddr = "::ffff:10.1.2.3".parse().expect("mapped");
+    assert!(network.contains(mapped), "IPv4-mapped IPv6 must match IPv4 CIDR");
+}

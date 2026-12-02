@@ -36,6 +36,8 @@ pub enum ConfigError {
     Marshal(String),
     #[error("failed to write template config to file: {0}")]
     Write(String),
+    #[error("failed to read config file {path}: {reason}")]
+    Read { path: String, reason: String },
 }
 
 // ---------------------------------------------------------------------------

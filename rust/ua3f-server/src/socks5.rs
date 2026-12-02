@@ -304,6 +304,10 @@ impl Server for Socks5Server {
     }
 
     fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Server>, ServerError> {
+        // Go `Restart` hands the bound listener to the replacement, then
+        // closes the old server and starts the new one.
+        let inherited_listener = self.listener.take();
+        self.close()?;
         let rewriter = new_rewriter(cfg, Some(self.base.recorder.clone()))
             .map_err(|error| ServerError::Message(format!("rewrite.New: {error}")))?;
         let middle_man = MiddleMan::new(cfg)
@@ -315,14 +319,8 @@ impl Server for Socks5Server {
             self.base.recorder.clone(),
             middle_man,
         );
-        // Inherit the listener for a graceful restart (`newServer.listener = s.listener`).
-        if let Some(listener) = self.listener.as_ref() {
-            if let Ok(cloned) = listener.try_clone() {
-                server.listener = Some(cloned);
-            }
-        }
+        server.listener = inherited_listener;
         server.start()?;
-        let _ = self.close();
         Ok(Box::new(server))
     }
 
@@ -477,19 +475,28 @@ impl Socks5ServerInner {
     }
 
     async fn tunnel_udp(&self, mut conn: TcpStream, udp: UdpSocket, src_addr: &str) {
+        // Mirrors Go `tunnelUDP`: the UDP relay loop runs with a 30 s read
+        // deadline, while the TCP control connection is monitored with a
+        // one-minute read deadline; EOF/error (or the deadline) stops the
+        // whole association. Stray bytes on the TCP connection are ignored.
         let tcp_remote_ip = conn.peer_addr().ok().map(|peer| peer.ip());
         let mut client_udp_addr: Option<SocketAddr> = None;
         let mut buffer = vec![0u8; 64 * 1024];
         let mut monitor = [0u8; 1];
         loop {
-            let read = tokio::select! {
-                _ = conn.read(&mut monitor) => {
-                    log::info!("TCP connection closed, stopping UDP relay srcAddr={src_addr}");
-                    return;
+            let received = tokio::select! {
+                read = tokio::time::timeout(Duration::from_secs(60), conn.read(&mut monitor)) => {
+                    match read {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                            log::info!("TCP connection closed, stopping UDP relay srcAddr={src_addr}");
+                            return;
+                        }
+                        Ok(Ok(_)) => continue,
+                    }
                 }
                 received = tokio::time::timeout(Duration::from_secs(30), udp.recv_from(&mut buffer)) => {
                     match received {
-                        Ok(Ok((read, addr))) => (read, addr),
+                        Ok(Ok(pair)) => pair,
                         Ok(Err(error)) => {
                             log::error!("udp.ReadFrom srcAddr={src_addr} error={error}");
                             continue;
@@ -498,7 +505,7 @@ impl Socks5ServerInner {
                     }
                 }
             };
-            let (length, addr) = read;
+            let (length, addr) = received;
             let is_from_client = tcp_remote_ip == Some(addr.ip());
             if is_from_client {
                 client_udp_addr = Some(addr);
@@ -594,23 +601,24 @@ fn parse_udp_datagram(bytes: &[u8]) -> io::Result<(Address, &[u8])> {
 /// Serializes a SOCKS5 UDP datagram (`socks.NewUDPDatagram`).
 fn build_udp_datagram(source: &Address, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 32);
-    out.extend_from_slice(&[0, 0, 0]); // RSV, RSV, FRAG
+    // `RSV(2) | FRAG(1) | ATYP(1) | ADDR | PORT` (subsocks `UDPHeader.Write`).
+    out.extend_from_slice(&[0, 0, 0, 0]); // RSV, RSV, FRAG, ATYP placeholder
     match (&source.ip, &source.domain) {
         (Some(IpAddr::V4(ip)), _) => {
-            out[2] = ATYP_IPV4;
+            out[3] = ATYP_IPV4;
             out.extend_from_slice(&ip.octets());
         }
         (Some(IpAddr::V6(ip)), _) => {
-            out[2] = ATYP_IPV6;
+            out[3] = ATYP_IPV6;
             out.extend_from_slice(&ip.octets());
         }
         (None, Some(domain)) => {
-            out[2] = ATYP_DOMAIN;
+            out[3] = ATYP_DOMAIN;
             out.push(domain.len() as u8);
             out.extend_from_slice(domain.as_bytes());
         }
         (None, None) => {
-            out[2] = ATYP_IPV4;
+            out[3] = ATYP_IPV4;
             out.extend_from_slice(&[0, 0, 0, 0]);
         }
     }

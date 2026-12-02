@@ -327,3 +327,36 @@ fn new_url_action_builds_direct_and_redirect_actions() {
 fn rule_with(action: &str) -> Rule {
     make_rule(action)
 }
+
+#[test]
+fn delete_action_removes_empty_valued_headers() {
+    let action = ua3f_rule::action::HeaderDelete::new(
+        None,
+        "X-Empty".to_string(),
+        true,
+        ua3f_core::common::Direction::Request,
+    );
+    let mut metadata = ua3f_core::common::Metadata::new();
+    let mut request = ua3f_core::common::HttpRequest::new(
+        http::Method::GET,
+        http::Uri::from_static("/"),
+    );
+    request
+        .headers
+        .insert("x-empty", http::HeaderValue::from_static(""));
+    metadata.request = Some(request);
+    let result = action
+        .execute(&mut metadata)
+        .expect("delete empty header");
+    assert!(result, "continue flag preserved");
+    assert!(
+        metadata
+            .request
+            .as_ref()
+            .expect("request")
+            .headers
+            .get("x-empty")
+            .is_none(),
+        "empty-valued header must be removed"
+    );
+}

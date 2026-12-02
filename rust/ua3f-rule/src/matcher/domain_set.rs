@@ -113,11 +113,12 @@ fn load_from_url(url: &str) -> Result<Vec<u8>, String> {
         builder = builder.proxy(proxy);
     }
 
-    let response = builder
-        .build()
-        .get(url)
-        .call()
-        .map_err(|error| error.to_string())?;
+    // Go reads the response body regardless of the status code.
+    let response = match builder.build().get(url).call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => return Err(error.to_string()),
+    };
     let mut data = Vec::new();
     response
         .into_reader()

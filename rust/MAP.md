@@ -50,13 +50,13 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 1 | `internal/log/` | 261 | `ua3f-core::log` | [x] |
 | 2 | `internal/mitm/` | 356 | `ua3f-mitm::mitm` | [x] CA/cert cache/hostname filter/TLS middleman (`openssl` PKCS#12 + `rustls`); prelude replay (DECISIONS A18) |
 | 2 | `internal/netfilter/` | 758 | `ua3f-netfilter::{firewall,nftables,iptables}` | [x] shell-out to `nft`/`iptables`/`ipset`/`ip`/`sysctl` through a `Runner` trait (mockable), auto backend detection, LAN/nexthop/GID discovery, tproxy route + skip-IP/domain sets (DECISIONS A20) |
-| 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [x] raw HTTP response written through `ConnLink::write_l`; cross-host `REDIRECT-HEADER` deferred (DECISIONS A15) |
+| 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [x] raw HTTP response written through `ConnLink::write_l`; cross-host `REDIRECT-HEADER` deferred (DECISIONS A15/A21) |
 | 2 | `internal/statistics/` | 432 | `ua3f-core::statistics` | [x] |
 | 3 | `internal/rule/action/body/` | 95 | `ua3f-rule::action::body` | [x] |
 | 3 | `internal/rule/action/header/` | 343 | `ua3f-rule::action::header` | [x] |
 | 4 | `internal/rule/action/` | 231 | `ua3f-rule::action` | [x] |
 | 5 | `internal/rule/match/` | 778 | `ua3f-rule::matcher` | [x] (`match` is a Rust keyword) |
-| 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [x] per-direction ordered writer tasks, TLS/HTTP sniffing, request/response rule loop, drop/reject, cache, WebSocket fallback, `SO_MARK` connect + `SO_ORIGINAL_DST`; MitM wiring and BPF sockmap offload deferred (DECISIONS A19) |
+| 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [x] per-direction ordered writer tasks, TLS/HTTP sniffing, request/response rule loop, drop/reject, cache, WebSocket fallback, `SO_MARK` connect + `SO_ORIGINAL_DST`; MitM interception wired before stream split (DECISIONS A21); BPF sockmap offload deferred (DECISIONS A19) |
 | 6 | `internal/rule/` | 108 | `ua3f-rule::engine` | [x] |
 | 6 | `internal/server/desync/` | 620 | `ua3f-server::desync` | [x] reorder via NFQUEUE 10901 (`serialize_with_desync`), inject via raw sockets (SYN-ACK+data, TTL check, SO_MARK 0xc91), mangle chains/nft chains (DECISIONS A20) |
 | 6 | `internal/server/netlink/` | 534 | `ua3f-server::netlink` | [x] L3 helper: TTL (`TTL` target / nft `ip ttl set`, ingress variant when flow offload is on), TCP timestamp strip, initial window, IPv4 ID zeroing, QUIC block, helper NFQUEUE 10301; tc-BPF offload deliberately errors (`bpf-offload` requires the deferred BPF wave) |
@@ -156,3 +156,22 @@ dependencies as part of the port) does not see the process-spawning code in
 Next bridgeable units: `internal/daemon/` (blocked at unit level: `SetOOMScoreAdj`
 and `GetOSInfo` are defined twice in build-tag files, so bridge one file at a
 time), `internal/netfilter/` (3 bridgeable), `internal/server/netlink/` (1).
+
+## Review status (module-by-module review agents)
+
+Five read-only review agents compared the Rust port against the Go original and
+reported findings in `/tmp/ua3f-review/` (not committed; regenerate with the
+same prompts if needed). The findings were fixed in place; this section records
+the outcome so the next reviewer does not re-open settled deviations.
+
+| Report | Findings | Status |
+| --- | --- | --- |
+| `netfilter.md` | 15 (8 bug) | all fixed; documented deviations: single nfq reader thread (Go has one queue reader too), BPF deferral now errors instead of silently downgrading |
+| `server.md` | 30 (9 bug) | bugs fixed: MitM wiring, ConnLink attach (NEED-SKIP/IP/port rules), SOCKS5 UDP header, UDP relay lifecycle/idle deadline, HEAD responses, API shutdown, request-target routing, bounded writer queues, Expect: 100-continue, restart listener handover, upstream keep-alive/error responses, dial-all-addresses. Documented deviations: pprof 501, https absolute-form 502, API timeouts |
+| `core.md` | 19 (2 bug) | bugs fixed: absolute-form host authority + duplicate Host, chunked framing/trailers, CONNECT authority-form, duplicate Content-Length, body-size cap; documented deviations: leading-CRLF tolerance, `$`/lookbehind regex dialect, dest_port packet-mode nuance, log format |
+| `cli.md` | 21 (2 bug) | bugs fixed: startup cleanup on errors, secret redaction, `UA3F_CONFIG`, config-file errors fatal, SIGQUIT, helper/desync failures fatal, version injection; documented deviations: bool `--flag=false` |
+| `rule.md` | 14 (3 bug) | bugs fixed: DELETE empty header, .NET/regexp2 replacement expansion, replace runtime errors returned (not panicked), canonical CIDR, IPv4-mapped IPv6, domain-set non-2xx body; documented deviations: cross-host REDIRECT-HEADER, Go regex dialect (trailing-newline `$`, variable-length lookbehind, `\cA`), header name/value validation |
+
+Every fix carries a regression test in the owning crate (`cargo test` covers the
+behaviours the reviewers reproduced). `cargo clippy --workspace --all-targets`
+is clean.

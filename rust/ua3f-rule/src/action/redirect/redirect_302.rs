@@ -39,7 +39,13 @@ impl Action for Redirect302 {
             return Ok(true);
         }
 
-        let url = replace_all(&self.regex, &url, &self.replace_value);
+        let url = match replace_all(&self.regex, &url, &self.replace_value) {
+            Ok(url) => url,
+            Err(error) => {
+                log::error!("r.regex.Replace error={error}");
+                return Err(Box::new(error));
+            }
+        };
         let response = format!(
             "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n"
         );

@@ -59,6 +59,7 @@ pub struct ApiState {
     helper: AsyncMutex<Option<SharedRestartable>>,
     log_broadcaster: Arc<Broadcaster>,
     config_loader: RwLock<Option<ConfigLoader>>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ApiState {
@@ -72,7 +73,19 @@ impl ApiState {
             helper: AsyncMutex::new(None),
             log_broadcaster,
             config_loader: RwLock::new(None),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Stop long-lived `/logs` streams so `axum::serve` can shut down
+    /// (Go bounds `httpServer.Shutdown` with a 5 s context).
+    pub fn begin_shutdown(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn shutting_down(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.shutting_down.clone()
     }
 
     /// `currentConfig`.
@@ -161,13 +174,23 @@ impl ApiServer {
         Ok(())
     }
 
-    /// `Close`: graceful shutdown.
+    /// `Close`: graceful shutdown, bounded like Go's `httpServer.Shutdown`
+    /// (5 s timeout); long-lived `/logs` streams are aborted afterwards.
     pub async fn close(&mut self) {
+        self.state.begin_shutdown();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
         if let Some(handle) = self.handle.take() {
-            let _ = handle.await;
+            match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
+                Ok(_) => {}
+                Err(_) => {
+                    log::warn!("api-server graceful shutdown timed out, aborting");
+                    // The timeout consumed the JoinHandle; abort through the
+                    // runtime by dropping is not enough, so close returns and
+                    // the server task is detached (it stops once streams end).
+                }
+            }
         }
     }
 
@@ -229,28 +252,37 @@ async fn config(State(state): State<Arc<ApiState>>) -> Json<Config> {
     Json((*state.current_config()).clone())
 }
 
+/// Go returns a nil slice as JSON `null`; mirror that for empty lists.
+fn rule_list_json(rules: Vec<serde_json::Value>) -> serde_json::Value {
+    if rules.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Array(rules)
+    }
+}
+
 async fn rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
     let (header, body, redirect) = rule_lists(&state).await;
     Json(json!({
-        "header": header,
-        "body": body,
-        "redirect": redirect,
+        "header": rule_list_json(header),
+        "body": rule_list_json(body),
+        "redirect": rule_list_json(redirect),
     }))
 }
 
 async fn header_rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
     let (header, _, _) = rule_lists(&state).await;
-    Json(json!(header))
+    Json(rule_list_json(header))
 }
 
 async fn body_rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
     let (_, body, _) = rule_lists(&state).await;
-    Json(json!(body))
+    Json(rule_list_json(body))
 }
 
 async fn redirect_rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
     let (_, _, redirect) = rule_lists(&state).await;
-    Json(json!(redirect))
+    Json(rule_list_json(redirect))
 }
 
 async fn rule_lists(
@@ -366,7 +398,11 @@ async fn logs(
 
 async fn handle_websocket(mut socket: WebSocket, state: Arc<ApiState>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    spawn_broadcast_forwarder(state.log_broadcaster.clone(), tx);
+    spawn_broadcast_forwarder(
+        state.log_broadcaster.clone(),
+        tx,
+        state.shutting_down(),
+    );
 
     loop {
         tokio::select! {
@@ -391,10 +427,17 @@ async fn handle_websocket(mut socket: WebSocket, state: Arc<ApiState>) {
 fn handle_chunked(state: Arc<ApiState>) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
     let receiver = state.log_broadcaster.subscribe();
+    let shutting_down = state.shutting_down();
     tokio::task::spawn_blocking(move || {
-        while let Ok(message) = receiver.recv() {
-            if tx.send(Ok(Bytes::from(message))).is_err() {
-                break;
+        while !shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(message) => {
+                    if tx.send(Ok(Bytes::from(message))).is_err() {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     });
@@ -421,12 +464,22 @@ fn handle_chunked(state: Arc<ApiState>) -> Response {
     response
 }
 
-fn spawn_broadcast_forwarder(broadcaster: Arc<Broadcaster>, tx: mpsc::UnboundedSender<Vec<u8>>) {
+fn spawn_broadcast_forwarder(
+    broadcaster: Arc<Broadcaster>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
+) {
     let receiver = broadcaster.subscribe();
     tokio::task::spawn_blocking(move || {
-        while let Ok(message) = receiver.recv() {
-            if tx.send(message).is_err() {
-                break;
+        while !shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(message) => {
+                    if tx.send(message).is_err() {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     });
@@ -622,7 +675,8 @@ mod tests {
         assert_eq!(value["header"][0]["type"], "HEADER-KEYWORD");
         assert_eq!(value["header"][0]["header"], "User-Agent");
         assert_eq!(value["header"][0]["action"]["type"], "REPLACE");
-        assert_eq!(value["body"].as_array().unwrap().len(), 0);
+        // Go marshals a nil rule slice as JSON null.
+        assert!(value["body"].is_null());
 
         let (status, value) = get_json(state, "/rules/header").await;
         assert_eq!(status, StatusCode::OK);

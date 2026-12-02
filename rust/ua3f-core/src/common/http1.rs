@@ -23,6 +23,10 @@ use super::metadata::{HttpRequest, HttpResponse};
 
 /// Maximum size of a message head (start line + headers).
 pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
+/// Cap on a buffered message body (the Go implementation streams bodies; the
+/// Rust port buffers them, so an attacker-supplied Content-Length must not be
+/// able to allocate without bound).
+pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Errors raised while reading or writing HTTP/1.1 messages.
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +43,8 @@ pub enum Http1Error {
     UnsupportedTransferEncoding(String),
     #[error("invalid chunked body: {0}")]
     InvalidChunked(String),
+    #[error("message body is too large")]
+    BodyTooLarge,
 }
 
 /// A buffered reader with `bufio.Reader`-like `Peek` semantics.
@@ -173,6 +179,9 @@ impl<S: AsyncRead + Unpin> Http1Reader<S> {
 
     /// Reads exactly `n` bytes.
     pub async fn read_exact_bytes(&mut self, n: usize) -> Result<Vec<u8>, Http1Error> {
+        if n > MAX_BODY_BYTES {
+            return Err(Http1Error::BodyTooLarge);
+        }
         let mut out = Vec::with_capacity(n);
         while out.len() < n {
             let buffered = self.buffered();
@@ -189,9 +198,10 @@ impl<S: AsyncRead + Unpin> Http1Reader<S> {
         Ok(out)
     }
 
-    /// Reads a chunked transfer-encoded body.
-    pub async fn read_chunked(&mut self) -> Result<Vec<u8>, Http1Error> {
+    /// Reads a chunked transfer-encoded body and its trailing headers.
+    pub async fn read_chunked(&mut self) -> Result<(Vec<u8>, HeaderMap), Http1Error> {
         let mut out = Vec::new();
+        let mut trailers = HeaderMap::new();
         loop {
             let line = self.read_line(8 * 1024).await?;
             let size_part = line.split(';').next().unwrap_or("").trim();
@@ -202,9 +212,19 @@ impl<S: AsyncRead + Unpin> Http1Reader<S> {
                 loop {
                     let trailer = self.read_line(8 * 1024).await?;
                     if trailer.is_empty() {
-                        return Ok(out);
+                        return Ok((out, trailers));
+                    }
+                    if let Some((name, value)) = trailer.split_once(':') {
+                        let name = HeaderName::from_bytes(name.trim().as_bytes())
+                            .map_err(|error| Http1Error::Parse(format!("invalid trailer name: {error}")))?;
+                        let value = HeaderValue::from_bytes(value.trim().as_bytes())
+                            .map_err(|error| Http1Error::Parse(format!("invalid trailer value: {error}")))?;
+                        trailers.append(name, value);
                     }
                 }
+            }
+            if out.len().saturating_add(size) > MAX_BODY_BYTES {
+                return Err(Http1Error::BodyTooLarge);
             }
             out.extend_from_slice(&self.read_exact_bytes(size).await?);
             let terminator = self.read_line(2).await?;
@@ -232,10 +252,10 @@ impl<S: AsyncRead + Unpin> Http1Reader<S> {
     }
 }
 
-/// Reads one HTTP request (or `None` when the connection ended cleanly).
-pub async fn read_request<S: AsyncRead + Unpin>(
+/// Reads one request head (or `None` when the connection ended cleanly).
+async fn read_request_head_parts<S: AsyncRead + Unpin>(
     reader: &mut Http1Reader<S>,
-) -> Result<Option<HttpRequest>, Http1Error> {
+) -> Result<Option<(Method, Uri, Version, String, HeaderMap)>, Http1Error> {
     // Tolerate stray CRLFs between pipelined requests.
     loop {
         if reader.buffered_len() == 0 && reader.fill().await? == 0 {
@@ -250,26 +270,100 @@ pub async fn read_request<S: AsyncRead + Unpin>(
 
     let head = reader.read_head().await?;
     let (method, uri, version, host, headers) = parse_request_head(&head)?;
+    Ok(Some((method, uri, version, host, headers)))
+}
+
+async fn request_from_parts<S: AsyncRead + Unpin>(
+    reader: &mut Http1Reader<S>,
+    method: Method,
+    uri: Uri,
+    version: Version,
+    host: String,
+    headers: HeaderMap,
+) -> Result<HttpRequest, Http1Error> {
     let body = read_body(reader, &headers, None).await?;
     let mut request = HttpRequest::new(method, uri);
     request.version = version;
     request.headers = headers;
     request.host = host;
-    request.body = body;
-    Ok(Some(request))
+    request.body = body.body;
+    request.chunked = body.chunked;
+    request.trailers = body.trailers;
+    Ok(request)
+}
+
+/// Reads one HTTP request (or `None` when the connection ended cleanly).
+pub async fn read_request<S: AsyncRead + Unpin>(
+    reader: &mut Http1Reader<S>,
+) -> Result<Option<HttpRequest>, Http1Error> {
+    let Some((method, uri, version, host, headers)) = read_request_head_parts(reader).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        request_from_parts(reader, method, uri, version, host, headers).await?,
+    ))
+}
+
+/// Reads one HTTP request, answering `Expect: 100-continue` before reading the
+/// body (Go's `http.Server`/`Transport` do this; without it a client that
+/// waits for the interim response would deadlock the proxy).
+pub async fn read_request_with_continue<S, W>(
+    reader: &mut Http1Reader<S>,
+    writer: &mut W,
+) -> Result<Option<HttpRequest>, Http1Error>
+where
+    S: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let Some((method, uri, version, host, headers)) = read_request_head_parts(reader).await? else {
+        return Ok(None);
+    };
+    let expect_continue = headers
+        .get(http::header::EXPECT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("100-continue"))
+        })
+        .unwrap_or(false);
+    let has_body = headers.contains_key(http::header::CONTENT_LENGTH)
+        || headers.contains_key(http::header::TRANSFER_ENCODING);
+    let mut headers = headers;
+    if expect_continue && has_body {
+        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        writer.flush().await?;
+        headers.remove(http::header::EXPECT);
+    }
+    Ok(Some(
+        request_from_parts(reader, method, uri, version, host, headers).await?,
+    ))
 }
 
 /// Reads one HTTP response.
 pub async fn read_response<S: AsyncRead + Unpin>(
     reader: &mut Http1Reader<S>,
+    is_head: bool,
 ) -> Result<HttpResponse, Http1Error> {
     let head = reader.read_head().await?;
     let (status, version, headers) = parse_response_head(&head)?;
-    let body = read_body(reader, &headers, Some(status)).await?;
+    // A response to HEAD carries headers (including Content-Length) but no
+    // body; reading it would block until the peer closes.
+    let body = if is_head {
+        BodyRead {
+            body: None,
+            chunked: false,
+            trailers: HeaderMap::new(),
+        }
+    } else {
+        read_body(reader, &headers, Some(status)).await?
+    };
     let mut response = HttpResponse::new(status);
     response.version = version;
     response.headers = headers;
-    response.body = body;
+    response.body = body.body;
+    response.chunked = body.chunked;
+    response.trailers = body.trailers;
     Ok(response)
 }
 
@@ -288,16 +382,22 @@ pub fn serialize_request(request: &HttpRequest) -> Vec<u8> {
     let mut head = Vec::with_capacity(256);
     head.extend_from_slice(request.method.as_str().as_bytes());
     head.push(b' ');
-    head.extend_from_slice(request.request_uri().as_bytes());
+    // CONNECT uses the authority-form target (`CONNECT host:port HTTP/1.1`).
+    if request.method == Method::CONNECT && !request.host.is_empty() {
+        head.extend_from_slice(request.host.as_bytes());
+    } else {
+        head.extend_from_slice(request.request_uri().as_bytes());
+    }
     head.push(b' ');
     head.extend_from_slice(version_str(request.version).as_bytes());
     head.extend_from_slice(b"\r\n");
 
-    let has_body = request.body.is_some();
+    let chunked = request.chunked || !request.trailers.is_empty();
     for (name, value) in request.headers.iter() {
         if *name == http::header::HOST
             || *name == http::header::CONTENT_LENGTH
-            || (has_body && *name == http::header::TRANSFER_ENCODING)
+            || *name == http::header::TRANSFER_ENCODING
+            || *name == http::header::TRAILER
         {
             continue;
         }
@@ -311,16 +411,49 @@ pub fn serialize_request(request: &HttpRequest) -> Vec<u8> {
         head.extend_from_slice(request.host.as_bytes());
         head.extend_from_slice(b"\r\n");
     }
-    if let Some(body) = &request.body {
+    if chunked {
+        head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        append_trailer_names(&mut head, &request.trailers);
+    } else if let Some(body) = &request.body {
         head.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     } else if request.headers.contains_key(http::header::CONTENT_LENGTH) {
         head.extend_from_slice(b"Content-Length: 0\r\n");
     }
     head.extend_from_slice(b"\r\n");
-    if let Some(body) = &request.body {
+    if chunked {
+        append_chunked_body(&mut head, request.body.as_deref(), &request.trailers);
+    } else if let Some(body) = &request.body {
         head.extend_from_slice(body);
     }
     head
+}
+
+/// Writes one or more `Trailer:` header lines naming the trailing headers.
+fn append_trailer_names(out: &mut Vec<u8>, trailers: &HeaderMap) {
+    for name in trailers.keys() {
+        out.extend_from_slice(b"Trailer: ");
+        out.extend_from_slice(name.as_str().as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+/// Writes a chunked body (including the final chunk and trailing headers).
+fn append_chunked_body(out: &mut Vec<u8>, body: Option<&[u8]>, trailers: &HeaderMap) {
+    if let Some(body) = body {
+        if !body.is_empty() {
+            out.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b"0\r\n");
+    for (name, value) in trailers.iter() {
+        out.extend_from_slice(name.as_str().as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
 }
 
 /// Writes one HTTP response.
@@ -345,10 +478,12 @@ pub fn serialize_response(response: &HttpResponse) -> Vec<u8> {
     }
     head.extend_from_slice(b"\r\n");
 
-    let has_body = response.body.is_some();
+    let body_allowed = response_body_allowed(response.status);
+    let chunked = (response.chunked || !response.trailers.is_empty()) && body_allowed;
     for (name, value) in response.headers.iter() {
         if *name == http::header::CONTENT_LENGTH
-            || (has_body && *name == http::header::TRANSFER_ENCODING)
+            || *name == http::header::TRANSFER_ENCODING
+            || *name == http::header::TRAILER
         {
             continue;
         }
@@ -357,14 +492,18 @@ pub fn serialize_response(response: &HttpResponse) -> Vec<u8> {
         head.extend_from_slice(value.as_bytes());
         head.extend_from_slice(b"\r\n");
     }
-    let body_allowed = response_body_allowed(response.status);
-    if let Some(body) = &response.body {
+    if chunked {
+        head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        append_trailer_names(&mut head, &response.trailers);
+    } else if let Some(body) = &response.body {
         head.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     } else if body_allowed {
         head.extend_from_slice(b"Content-Length: 0\r\n");
     }
     head.extend_from_slice(b"\r\n");
-    if let Some(body) = &response.body {
+    if chunked {
+        append_chunked_body(&mut head, response.body.as_deref(), &response.trailers);
+    } else if let Some(body) = &response.body {
         head.extend_from_slice(body);
     }
     head
@@ -390,7 +529,7 @@ fn parse_version(version: Option<u8>) -> Version {
 fn parse_request_head(
     head: &[u8],
 ) -> Result<(Method, Uri, Version, String, HeaderMap), Http1Error> {
-    let mut headers = [httparse::EMPTY_HEADER; 128];
+    let mut headers = [httparse::EMPTY_HEADER; 256];
     let mut parsed = httparse::Request::new(&mut headers);
     match parsed.parse(head) {
         Ok(httparse::Status::Complete(_)) => {}
@@ -419,7 +558,22 @@ fn parse_request_head(
         header_map.append(name, value);
     }
 
-    let mut host = header_map
+    // RFC 7230: duplicate Host or Content-Length headers are invalid.
+    if header_map.get_all(http::header::HOST).iter().count() > 1 {
+        return Err(Http1Error::Parse("duplicate Host header".to_string()));
+    }
+    if header_map
+        .get_all(http::header::CONTENT_LENGTH)
+        .iter()
+        .count()
+        > 1
+    {
+        return Err(Http1Error::Parse(
+            "multiple Content-Length headers".to_string(),
+        ));
+    }
+
+    let header_host = header_map
         .get(http::header::HOST)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
@@ -437,15 +591,19 @@ fn parse_request_head(
             .unwrap_or_default();
         (uri, authority)
     };
-    if host.is_empty() {
-        host = authority;
-    }
+    // Go uses the request-target authority for absolute-form requests and the
+    // Host header only for origin-form requests.
+    let host = if !authority.is_empty() {
+        authority
+    } else {
+        header_host
+    };
 
     Ok((method, uri, version, host, header_map))
 }
 
 fn parse_response_head(head: &[u8]) -> Result<(StatusCode, Version, HeaderMap), Http1Error> {
-    let mut headers = [httparse::EMPTY_HEADER; 128];
+    let mut headers = [httparse::EMPTY_HEADER; 256];
     let mut parsed = httparse::Response::new(&mut headers);
     match parsed.parse(head) {
         Ok(httparse::Status::Complete(_)) => {}
@@ -470,25 +628,54 @@ fn parse_response_head(head: &[u8]) -> Result<(StatusCode, Version, HeaderMap), 
             .map_err(|error| Http1Error::Parse(format!("invalid header value: {error}")))?;
         header_map.append(name, value);
     }
+    if header_map
+        .get_all(http::header::CONTENT_LENGTH)
+        .iter()
+        .count()
+        > 1
+    {
+        return Err(Http1Error::Parse(
+            "multiple Content-Length headers".to_string(),
+        ));
+    }
 
     Ok((status, version, header_map))
+}
+
+/// One parsed message body plus its framing information.
+struct BodyRead {
+    body: Option<Vec<u8>>,
+    chunked: bool,
+    trailers: HeaderMap,
 }
 
 async fn read_body<S: AsyncRead + Unpin>(
     reader: &mut Http1Reader<S>,
     headers: &HeaderMap,
     status: Option<StatusCode>,
-) -> Result<Option<Vec<u8>>, Http1Error> {
+) -> Result<BodyRead, Http1Error> {
+    let mut result = BodyRead {
+        body: None,
+        chunked: false,
+        trailers: HeaderMap::new(),
+    };
     if let Some(status) = status {
         if !response_body_allowed(status) {
-            return Ok(None);
+            return Ok(result);
         }
     }
 
     if let Some(encoding) = headers.get(http::header::TRANSFER_ENCODING) {
         let encoding = encoding.to_str().unwrap_or("").to_ascii_lowercase();
-        if encoding.contains("chunked") {
-            return Ok(Some(reader.read_chunked().await?));
+        if encoding
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+        {
+            let (body, trailers) = reader.read_chunked().await?;
+            result.body = Some(body);
+            result.chunked = true;
+            result.trailers = trailers;
+            return Ok(result);
         }
         return Err(Http1Error::UnsupportedTransferEncoding(encoding));
     }
@@ -499,17 +686,28 @@ async fn read_body<S: AsyncRead + Unpin>(
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .ok_or_else(|| Http1Error::Parse("invalid Content-Length".to_string()))?;
-        if length == 0 {
-            return Ok(None);
+        if length > MAX_BODY_BYTES {
+            return Err(Http1Error::BodyTooLarge);
         }
-        return Ok(Some(reader.read_exact_bytes(length).await?));
+        if length == 0 {
+            return Ok(result);
+        }
+        result.body = Some(reader.read_exact_bytes(length).await?);
+        return Ok(result);
     }
 
     match status {
         // Requests without framing have no body.
-        None => Ok(None),
+        None => Ok(result),
         // Responses without framing are delimited by the connection close.
-        Some(_) => Ok(Some(reader.read_to_end().await?)),
+        Some(_) => {
+            let body = reader.read_to_end().await?;
+            if body.len() > MAX_BODY_BYTES {
+                return Err(Http1Error::BodyTooLarge);
+            }
+            result.body = Some(body);
+            Ok(result)
+        }
     }
 }
 

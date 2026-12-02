@@ -12,7 +12,26 @@ pub struct IpNetwork {
 impl IpNetwork {
     /// The canonical CIDR string (`ipNet.String()` in Go).
     pub fn to_cidr_string(&self) -> String {
-        format!("{}/{}", self.addr, self.prefix)
+        // Go `net.IPNet.String()` prints the masked network address.
+        let masked = match self.addr {
+            IpAddr::V4(address) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.prefix)
+                };
+                IpAddr::V4(std::net::Ipv4Addr::from(u32::from(address) & mask))
+            }
+            IpAddr::V6(address) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - self.prefix)
+                };
+                IpAddr::V6(std::net::Ipv6Addr::from(u128::from(address) & mask))
+            }
+        };
+        format!("{}/{}", masked, self.prefix)
     }
 
     /// Parses a CIDR string; a bare address gets `/32` before parsing, exactly
@@ -38,6 +57,14 @@ impl IpNetwork {
 
     /// `net.IPNet.Contains`.
     pub fn contains(&self, ip: IpAddr) -> bool {
+        // Go `net.IPNet.Contains` treats IPv4-mapped IPv6 addresses as IPv4.
+        let ip = match ip {
+            IpAddr::V6(address) => match address.to_ipv4_mapped() {
+                Some(mapped) => IpAddr::V4(mapped),
+                None => ip,
+            },
+            other => other,
+        };
         match (self.addr, ip) {
             (IpAddr::V4(network), IpAddr::V4(address)) => {
                 let mask = if self.prefix == 0 {

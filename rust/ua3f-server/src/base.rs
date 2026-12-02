@@ -11,12 +11,14 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -33,7 +35,7 @@ use ua3f_core::sniff::{self, PeekEof, Protocol, SniffResult};
 use ua3f_core::statistics::{
     ConnectionRecord, PassThroughRecord, Record, Recorder, RemoveRecord,
 };
-use ua3f_mitm::mitm::MiddleMan;
+use ua3f_mitm::mitm::{MiddleMan, MitmError, MitmOutcome};
 
 /// `base.SO_MARK`.
 pub const SO_MARK: i32 = 0xc9;
@@ -49,24 +51,176 @@ pub const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 /// Cache capacity used by the Go servers.
 pub const CACHE_CAPACITY: u64 = 512;
 
+/// Capacity of each direction's ordered writer queue. Go writes directly to
+/// the socket, so a bounded queue keeps a slow peer from growing memory
+/// without bound.
+const WRITE_QUEUE_CAPACITY: usize = 256;
+
 /// A message queued for a connection writer task.
 enum Msg {
     Data(Vec<u8>),
     Close,
 }
 
+/// A stream that replays bytes already consumed while sniffing (Go's
+/// `bufio.Reader` equivalent for the MitM path).
+struct ReplayedStream {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: Box<dyn ConnStream>,
+}
+
+impl ReplayedStream {
+    fn new(prefix: Vec<u8>, inner: Box<dyn ConnStream>) -> Self {
+        Self {
+            prefix,
+            offset: 0,
+            inner,
+        }
+    }
+}
+
+impl AsyncRead for ReplayedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.prefix.len() {
+            let remaining = &self.prefix[self.offset..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            self.offset += take;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ReplayedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl ConnStream for ReplayedStream {
+    fn shutdown_read(&self) -> io::Result<()> {
+        self.inner.shutdown_read()
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        self.inner.shutdown_write()
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        self.inner.peer_addr()
+    }
+
+    fn raw_fd(&self) -> Option<RawFd> {
+        self.inner.raw_fd()
+    }
+}
+
+/// Outcome of the TLS-interception attempt.
+enum Intercept {
+    /// Not a TLS ClientHello (or no SNI / hostname filter): forward raw.
+    NotTls {
+        l_conn: Box<dyn ConnStream>,
+        r_conn: Box<dyn ConnStream>,
+    },
+    /// TLS was terminated on both sides.
+    Intercepted {
+        l_conn: Box<dyn ConnStream>,
+        r_conn: Box<dyn ConnStream>,
+        protocol: Protocol,
+    },
+}
+
+fn replay(stream: Box<dyn ConnStream>, prelude: Vec<u8>) -> Box<dyn ConnStream> {
+    if prelude.is_empty() {
+        stream
+    } else {
+        Box::new(ReplayedStream::new(prelude, stream))
+    }
+}
+
+fn port_of(addr: &str) -> Option<String> {
+    let port = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split_once("]:").map(|(_, port)| port)
+    } else {
+        addr.rsplit_once(':').map(|(_, port)| port)
+    }?;
+    if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+        Some(port.to_string())
+    } else {
+        None
+    }
+}
+
+/// Reads from `stream` until the first bytes are classified as a TLS
+/// ClientHello (returns the consumed prelude and its SNI info), as plain
+/// non-TLS data, or as EOF.
+async fn read_tls_prelude(
+    stream: &mut Box<dyn ConnStream>,
+) -> io::Result<(Vec<u8>, Option<sniff::TlsInfo>)> {
+    let mut prelude: Vec<u8> = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    loop {
+        if prelude.len() >= 5 {
+            match sniff::sniff_tls_client_hello(&prelude) {
+                Ok(Some(info)) => return Ok((prelude, Some(info))),
+                Ok(None) => return Ok((prelude, None)),
+                Err(_) => {}
+            }
+        } else if prelude.len() >= 3 {
+            match sniff::sniff_tls(&prelude) {
+                Ok(false) => return Ok((prelude, None)),
+                Ok(true) => {}
+                Err(_) => {}
+            }
+        }
+        let read = stream.read(&mut buf).await?;
+        if read == 0 {
+            return Ok((prelude, None));
+        }
+        prelude.extend_from_slice(&buf[..read]);
+        if prelude.len() > 16389 {
+            return Ok((prelude, None));
+        }
+    }
+}
+
 /// `ConnWriter` adapter that pushes bytes into the ordered writer channel.
-struct ChannelWriter(mpsc::UnboundedSender<Msg>);
+struct ChannelWriter(mpsc::Sender<Msg>);
 
 impl ConnWriter for ChannelWriter {
     fn write(&self, bytes: &[u8]) -> io::Result<()> {
         self.0
-            .send(Msg::Data(bytes.to_vec()))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection writer closed"))
+            .try_send(Msg::Data(bytes.to_vec()))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "connection writer is full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "connection writer is closed")
+                }
+            })
     }
 }
 
-async fn run_writer<W: AsyncWrite + Unpin>(mut writer: W, mut receiver: mpsc::UnboundedReceiver<Msg>) {
+async fn run_writer<W: AsyncWrite + Unpin>(mut writer: W, mut receiver: mpsc::Receiver<Msg>) {
     while let Some(message) = receiver.recv().await {
         match message {
             Msg::Data(bytes) => {
@@ -82,13 +236,14 @@ async fn run_writer<W: AsyncWrite + Unpin>(mut writer: W, mut receiver: mpsc::Un
     let _ = writer.shutdown().await;
 }
 
-async fn send(tx: &mpsc::UnboundedSender<Msg>, bytes: Vec<u8>) -> io::Result<()> {
+async fn send(tx: &mpsc::Sender<Msg>, bytes: Vec<u8>) -> io::Result<()> {
     tx.send(Msg::Data(bytes))
+        .await
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection writer closed"))
 }
 
 /// Reads `read` and forwards every chunk to the writer channel, then closes it.
-async fn copy_reader(mut read: ReadHalf<Box<dyn ConnStream>>, tx: mpsc::UnboundedSender<Msg>) {
+async fn copy_reader(mut read: ReadHalf<Box<dyn ConnStream>>, tx: mpsc::Sender<Msg>) {
     let mut buffer = vec![0u8; 32 * 1024];
     loop {
         match read.read(&mut buffer).await {
@@ -104,13 +259,13 @@ async fn copy_reader(mut read: ReadHalf<Box<dyn ConnStream>>, tx: mpsc::Unbounde
             }
         }
     }
-    let _ = tx.send(Msg::Close);
+    let _ = tx.send(Msg::Close).await;
 }
 
 /// Forwards the reader's buffered bytes and then everything until EOF.
 async fn forward_reader(
     reader: &mut Http1Reader<ReadHalf<Box<dyn ConnStream>>>,
-    tx: &mpsc::UnboundedSender<Msg>,
+    tx: &mpsc::Sender<Msg>,
 ) -> io::Result<()> {
     let buffered = reader.take_buffered();
     if !buffered.is_empty() {
@@ -209,23 +364,63 @@ impl BaseServer {
     /// `Server.ServeConnLink`: serves one established connection link.
     pub async fn serve_conn_link(
         &self,
-        l_conn: Box<dyn ConnStream>,
-        r_conn: Box<dyn ConnStream>,
+        mut l_conn: Box<dyn ConnStream>,
+        mut r_conn: Box<dyn ConnStream>,
         l_addr: String,
         r_addr: String,
-        protocol: Protocol,
+        mut protocol: Protocol,
     ) {
+        // Capture socket metadata before the streams are split: ConnLink
+        // exposes LIP/RIP/LPort/RPort to rule matchers and TrySkip.
+        let l_remote = l_conn.peer_addr();
+        let r_remote = r_conn.peer_addr();
+        let l_fd = l_conn.raw_fd();
+        let r_fd = r_conn.raw_fd();
+
+        // TLS interception (Go `ProcessLR`): cached hosts skip MitM.
+        if self.middle_man.is_some()
+            && protocol == Protocol::Tcp
+            && !self.cache.contains_key(&r_addr)
+        {
+            match self.intercept_tls(l_conn, r_conn, &r_addr).await {
+                Ok(Intercept::Intercepted {
+                    l_conn: new_l,
+                    r_conn: new_r,
+                    protocol: new_protocol,
+                }) => {
+                    l_conn = new_l;
+                    r_conn = new_r;
+                    protocol = new_protocol;
+                }
+                Ok(Intercept::NotTls {
+                    l_conn: new_l,
+                    r_conn: new_r,
+                }) => {
+                    l_conn = new_l;
+                    r_conn = new_r;
+                }
+                Err(error) => {
+                    log::warn!("MitM handle TLS error={error}");
+                    return;
+                }
+            }
+        }
+
         let (l_read, l_write) = tokio::io::split(l_conn);
         let (r_read, r_write) = tokio::io::split(r_conn);
 
-        let (client_tx, client_rx) = mpsc::unbounded_channel();
-        let (server_tx, server_rx) = mpsc::unbounded_channel();
+        let (client_tx, client_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
+        let (server_tx, server_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
         let client_writer = tokio::spawn(run_writer(l_write, client_rx));
         let server_writer = tokio::spawn(run_writer(r_write, server_rx));
 
         let mut link = ConnLink::with_sniff();
         link.l_addr = l_addr.clone();
         link.r_addr = r_addr.clone();
+        link.l_remote = l_remote;
+        link.r_remote = r_remote;
+        link.l_fd = l_fd;
+        link.r_fd = r_fd;
         link.set_protocol(protocol);
         link.l_writer = Some(Arc::new(ChannelWriter(client_tx.clone())));
         link.r_writer = Some(Arc::new(ChannelWriter(server_tx.clone())));
@@ -290,9 +485,9 @@ impl BaseServer {
         };
 
         // The request side is done; make sure the response side can finish.
-        let _ = server_tx.send(Msg::Close);
+        let _ = server_tx.send(Msg::Close).await;
         let _ = response_task.await;
-        let _ = client_tx.send(Msg::Close);
+        let _ = client_tx.send(Msg::Close).await;
         let _ = client_writer.await;
         let _ = server_writer.await;
 
@@ -301,11 +496,70 @@ impl BaseServer {
         log::info!("Connection link closed l_addr={l_addr} r_addr={r_addr}");
     }
 
+    /// `MitM.HandleTLS` wiring: sniff the ClientHello and terminate TLS when
+    /// the hostname filter allows it (Go `ProcessLR` lines 150-181).
+    async fn intercept_tls(
+        &self,
+        mut l_conn: Box<dyn ConnStream>,
+        r_conn: Box<dyn ConnStream>,
+        r_addr: &str,
+    ) -> Result<Intercept, MitmError> {
+        let middle_man = self
+            .middle_man
+            .as_ref()
+            .expect("intercept_tls is only called with a middle man");
+        let (prelude, info) = match read_tls_prelude(&mut l_conn).await {
+            Ok(value) => value,
+            Err(error) => {
+                log::debug!("TLS sniff error error={error}");
+                return Ok(Intercept::NotTls { l_conn, r_conn });
+            }
+        };
+        let Some(info) = info else {
+            return Ok(Intercept::NotTls {
+                l_conn: replay(l_conn, prelude),
+                r_conn,
+            });
+        };
+        if info.server_name.is_empty() {
+            // No SNI: Go falls back to raw forwarding.
+            return Ok(Intercept::NotTls {
+                l_conn: replay(l_conn, prelude),
+                r_conn,
+            });
+        }
+        let dest_port = r_conn
+            .peer_addr()
+            .map(|addr| addr.port().to_string())
+            .or_else(|| port_of(r_addr))
+            .unwrap_or_default();
+        let outcome = middle_man
+            .handle_tls(
+                l_conn,
+                prelude.clone(),
+                r_conn,
+                &info.server_name,
+                &dest_port,
+            )
+            .await?;
+        Ok(match outcome {
+            MitmOutcome::Intercepted { l_conn, r_conn } => Intercept::Intercepted {
+                l_conn,
+                r_conn,
+                protocol: Protocol::Https,
+            },
+            MitmOutcome::Skipped { l_conn, r_conn } => Intercept::NotTls {
+                l_conn: replay(l_conn, prelude),
+                r_conn,
+            },
+        })
+    }
+
     /// `Server.ProcessLR`: sniffs and rewrites the client → server direction.
     async fn process_lr(
         &self,
         mut reader: Http1Reader<ReadHalf<Box<dyn ConnStream>>>,
-        server_tx: mpsc::UnboundedSender<Msg>,
+        server_tx: mpsc::Sender<Msg>,
         metadata: Arc<Mutex<Metadata>>,
         link: Arc<ConnLink>,
         skipped: Arc<AtomicBool>,
@@ -322,13 +576,13 @@ impl BaseServer {
                 log::debug!("ProcessLR forward error error={error}");
             }
         }
-        let _ = server_tx.send(Msg::Close);
+        let _ = server_tx.send(Msg::Close).await;
     }
 
     async fn process_lr_inner(
         &self,
         reader: &mut Http1Reader<ReadHalf<Box<dyn ConnStream>>>,
-        server_tx: &mpsc::UnboundedSender<Msg>,
+        server_tx: &mpsc::Sender<Msg>,
         metadata: &Arc<Mutex<Metadata>>,
         link: &Arc<ConnLink>,
         skipped: &Arc<AtomicBool>,
@@ -339,11 +593,9 @@ impl BaseServer {
             log::info!("TLS client hello detected");
             link.set_protocol(Protocol::Tls);
             self.record_connection(Protocol::Tls, link);
-            if self.middle_man.is_some() {
-                // MitM interception is wired into the server loop in a later
-                // step; forward TLS bytes untouched for now.
-                log::debug!("MitM enabled but not wired into the server loop, forwarding TLS");
-            }
+            // MitM interception happens in `serve_conn_link` before the
+            // streams are split; a TLS ClientHello here means the host was
+            // cached or the handshake was skipped, so forward it untouched.
         }
 
         let is_http = match sniff_required(reader, sniff::sniff_http_request).await {
@@ -468,7 +720,7 @@ async fn process_rl_owned(
     rewriter: Arc<dyn Rewriter>,
     recorder: Arc<Recorder>,
     mut reader: Http1Reader<ReadHalf<Box<dyn ConnStream>>>,
-    client_tx: mpsc::UnboundedSender<Msg>,
+    client_tx: mpsc::Sender<Msg>,
     metadata: Arc<Mutex<Metadata>>,
     link: Arc<ConnLink>,
     skipped: Arc<AtomicBool>,
@@ -491,14 +743,14 @@ async fn process_rl_owned(
             log::debug!("ProcessRL forward error error={error}");
         }
     }
-    let _ = client_tx.send(Msg::Close);
+    let _ = client_tx.send(Msg::Close).await;
 }
 
 async fn process_rl_inner(
     rewriter: Arc<dyn Rewriter>,
     _recorder: Arc<Recorder>,
     reader: &mut Http1Reader<ReadHalf<Box<dyn ConnStream>>>,
-    client_tx: &mpsc::UnboundedSender<Msg>,
+    client_tx: &mpsc::Sender<Msg>,
     metadata: &Arc<Mutex<Metadata>>,
     link: &Arc<ConnLink>,
     skipped: &Arc<AtomicBool>,
@@ -521,7 +773,7 @@ async fn process_rl_inner(
             return Ok(());
         }
 
-        let response = match read_response(reader).await {
+        let response = match read_response(reader, false).await {
             Ok(response) => response,
             Err(error) => {
                 log::warn!("http.ReadResponse error={error}");
@@ -629,21 +881,31 @@ fn is_websocket_upgrade(request: &ua3f_core::common::HttpRequest) -> bool {
 
 /// `base.Connect`: dials `addr` with `SO_MARK` set.
 pub fn connect(addr: &str, mark: i32) -> io::Result<TcpStream> {
-    let socket_addr: SocketAddr = addr
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty address"))?;
-    let domain = if socket_addr.is_ipv4() {
-        socket2::Domain::IPV4
-    } else {
-        socket2::Domain::IPV6
-    };
-    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-    socket.set_mark(mark as u32)?;
-    socket.connect(&socket_addr.into())?;
-    socket.set_nonblocking(true)?;
-    let std_stream: std::net::TcpStream = socket.into();
-    TcpStream::from_std(std_stream)
+    // Go `net.Dial` tries every resolved address in order.
+    let mut last_error: Option<io::Error> = None;
+    for socket_addr in addr.to_socket_addrs()? {
+        let domain = if socket_addr.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        };
+        let result = (|| -> io::Result<TcpStream> {
+            let socket =
+                socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+            socket.set_mark(mark as u32)?;
+            socket.connect(&socket_addr.into())?;
+            socket.set_nonblocking(true)?;
+            let std_stream: std::net::TcpStream = socket.into();
+            TcpStream::from_std(std_stream)
+        })();
+        match result {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "empty address")
+    }))
 }
 
 /// Async wrapper around [`connect`] (the blocking dial runs on a worker).

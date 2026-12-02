@@ -8,7 +8,10 @@ use std::path::Path;
 use clap::Parser;
 use ua3f_core::config::{Config, ConfigError, Settings};
 
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = match option_env!("UA3F_VERSION") {
+    Some(version) => version,
+    None => "Development",
+};
 
 #[derive(Parser, Debug, Clone, Default)]
 #[command(
@@ -185,16 +188,22 @@ const ENV_KEYS: &[(&str, &str)] = &[
 ];
 
 impl Cli {
-    /// Read the config file (when `-c` is given), then environment, then flags.
+    /// Read the config file (when `-c` or `UA3F_CONFIG` is given), then
+    /// environment, then flags. A configured-but-unreadable file is fatal,
+    /// matching Go's `initConfig` (`os.Exit(1)`).
     pub fn settings(&self) -> Result<Settings, ConfigError> {
         let mut settings = Settings::new();
-        if let Some(path) = &self.config {
-            match std::fs::read_to_string(path) {
-                Ok(contents) => settings.merge_yaml_str(&contents)?,
-                Err(error) => {
-                    log::error!("Failed to read config file error={error}");
-                }
-            }
+        let config_path = self
+            .config
+            .clone()
+            .or_else(|| std::env::var("UA3F_CONFIG").ok())
+            .filter(|path| !path.is_empty());
+        if let Some(path) = config_path {
+            let contents = std::fs::read_to_string(&path).map_err(|error| ConfigError::Read {
+                path: path.clone(),
+                reason: error.to_string(),
+            })?;
+            settings.merge_yaml_str(&contents)?;
         }
         for (env_key, config_key) in ENV_KEYS {
             if let Ok(value) = std::env::var(env_key) {

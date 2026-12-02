@@ -67,6 +67,19 @@ pub trait ConnStream: AsyncRead + AsyncWrite + Unpin + Send {
     fn shutdown_write(&self) -> io::Result<()> {
         Ok(())
     }
+
+    /// Remote address of the peer, when the stream is backed by a socket.
+    ///
+    /// `ConnLink` uses this to fill `LIP`/`RIP`/`LPort`/`RPort`, which the
+    /// `SRC-IP`/`IP-CIDR`/`DEST-PORT` rules and `TrySkip` depend on.
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    /// Raw file descriptor, when the stream is backed by a socket.
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
 }
 
 /// A plain TCP connection (`*net.TCPConn`).
@@ -145,6 +158,14 @@ impl ConnStream for TcpConn {
 
     fn shutdown_write(&self) -> io::Result<()> {
         shutdown_fd(self.fd, libc::SHUT_WR)
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        self.stream.peer_addr().ok()
+    }
+
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        Some(self.fd)
     }
 }
 

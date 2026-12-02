@@ -40,7 +40,7 @@ use libc::{
     NFQA_SECCTX, NFQA_SKB_CSUMNOTREADY, NFQA_SKB_GSO, NFQA_SKB_INFO, NFQA_TIMESTAMP, NFQA_UID,
     NFQA_VERDICT_HDR, NFQNL_CFG_CMD_BIND, NFQNL_CFG_CMD_UNBIND, NFQNL_COPY_META, NFQNL_COPY_PACKET,
     NFQNL_MSG_CONFIG, NFQNL_MSG_VERDICT, NLM_F_ACK, NLM_F_DUMP_INTR, NLM_F_REQUEST, NLMSG_DONE,
-    NLMSG_ERROR, NLMSG_MIN_TYPE, SOL_NETLINK, c_int, setsockopt,
+    NLMSG_ERROR, NLMSG_MIN_TYPE, SO_RCVBUF, SOL_SOCKET, SOL_NETLINK, c_int, setsockopt,
 };
 use rustix::net::RecvFlags;
 use std::collections::VecDeque;
@@ -509,7 +509,7 @@ impl Queue {
         rustix::net::bind(&fd, &rustix::net::netlink::SocketAddrNetlink::new(0, 0))?;
 
         let metadata_size = *METADATA_SIZE;
-        let mut queue = Queue {
+        let queue = Queue {
             fd,
             recv_flag: RecvFlags::empty(),
             bufsize: metadata_size,
@@ -517,8 +517,28 @@ impl Queue {
             verdict_buffer: BytesMut::with_capacity(metadata_size + 65536),
         };
 
-        queue.set_recv_enobufs(false)?;
+        // Keep NETLINK_NO_ENOBUFS disabled (default kernel behaviour) so the
+        // caller can observe queue overflows and grow its socket buffer, which
+        // mirrors the Go nfq configuration used by UA3F.
         Ok(queue)
+    }
+
+    /// Set the netlink socket receive buffer (`SO_RCVBUF`).
+    pub fn set_read_buffer(&mut self, size: usize) -> std::io::Result<()> {
+        let value = size as c_int;
+        if unsafe {
+            setsockopt(
+                self.fd.as_raw_fd(),
+                SOL_SOCKET,
+                SO_RCVBUF,
+                &value as *const c_int as _,
+                std::mem::size_of_val(&value) as _,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Change whether ENOBUFS should be received by the application if the kernel queue is full.

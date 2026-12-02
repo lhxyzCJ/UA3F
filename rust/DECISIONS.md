@@ -281,10 +281,9 @@ instead of the Go standard library; it preserves Go's header canonicalization
 on write and its framing rules (chunked, Content-Length, close-delimited
 bodies, `CONNECT` targets).
 
-Two pieces are deliberately deferred: (a) `TryOffload`/`DeleteOffload` into
-the BPF sockmap (needs the `bpf` wave), and (b) MitM interception wiring inside
-`ProcessLR` (the sniffed TLS bytes are currently forwarded untouched when a
-`MiddleMan` exists; the middleman itself is ported in `ua3f-mitm`).
+`TryOffload`/`DeleteOffload` into the BPF sockmap are deferred (needs the `bpf`
+wave). MitM interception is wired in `serve_conn_link` before the streams are
+split (see A21).
 
 ## A20. Netfilter via system binaries, vendored nfqueue, and the remaining modes
 
@@ -310,3 +309,37 @@ Two Go features are explicitly not ported: the tc/sockmap eBPF programs (the
 `bpf` wave stays `[!]`; enabling `l3-rewrite.bpf-offload` returns a clear
 error) and the `ua3f cert` helper subcommand (the Rust MitM generates its CA
 in-process through `openssl`; `-g` template generation remains).
+
+## A21. Review fixes and documented deviations
+
+A module-by-module review (five read-only agents, reports under
+`/tmp/ua3f-review/`) found real bugs in the first port. The fixes and the
+deviations that remain deliberate:
+
+* **MitM wiring** — `serve_conn_link` now sniffs the ClientHello, calls
+  `MiddleMan::handle_tls`, replaces both streams on success and replays the
+  sniffed bytes on skip/no-SNI; `ConnLink` is filled with the live socket
+  addresses/fds before the split, so `SRC-IP`/`IP-CIDR`/`DEST-PORT` rules and
+  `NEED-SKIP` work.
+* **HTTP** — `read_response` knows HEAD; chunked bodies keep their framing and
+  trailers (new `chunked`/`trailers` fields); duplicate Host/Content-Length
+  are rejected; absolute-form requests route by the request-target authority;
+  CONNECT serializes authority-form; bodies are capped at 64 MiB; Expect:
+  100-continue is answered before the body is read.
+* **Regexp replacements** — `ua3f-rule::regex` expands replacements itself to
+  match .NET/regexp2 (`$&`, `$$`, `$+`, `$``, `$'`, `${name}`, multi-digit
+  group numbers, invalid references kept literal) and returns runtime errors
+  instead of panicking; every caller uses the Go fallback (literal replacement
+  / original body / error).
+* **Deliberate deviations**: cross-host `REDIRECT-HEADER` (needs a new async
+  outbound request; in-place same-host redirect is implemented and returns the
+  documented `CrossHost` error otherwise); Go regexp dialect differences that
+  fancy-regex cannot express (trailing-newline `$`, variable-length lookbehind,
+  `\cA` control escapes) — affected rules compile to no match and are logged;
+  header name/value validation (Go accepts arbitrary strings, the port uses
+  `http` types and returns an action error); pprof endpoints answer 501 (Go
+  runtime profiles have no Rust equivalent); `https://` absolute-form requests
+  answer 502 (Go's Transport supports them; clients normally use CONNECT);
+  bool flags cannot be negated with `--flag=false` (clap limitation);
+  SOCKS5 replies use the RFC spelling where Go is loose (`0xFF` no-acceptable-
+  methods, reply for unsupported CMD).

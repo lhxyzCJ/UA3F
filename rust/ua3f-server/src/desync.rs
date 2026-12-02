@@ -9,6 +9,7 @@
 //! with `SO_INJECT_MARK` so the firewall rules skip it.
 
 use std::io;
+use std::io::Read;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -118,7 +119,7 @@ impl DesyncServer {
                 -1
             }
         };
-        self.random_data = read_random();
+        self.random_data = read_random()?;
         Ok(())
     }
 
@@ -175,18 +176,11 @@ fn open_raw_socket(domain: i32, mark: i32) -> io::Result<RawFd> {
     Ok(fd)
 }
 
-fn read_random() -> [u8; 64] {
+fn read_random() -> io::Result<[u8; 64]> {
     let mut data = [0u8; 64];
-    if let Ok(bytes) = std::fs::read("/dev/urandom") {
-        let take = bytes.len().min(64);
-        data[..take].copy_from_slice(&bytes[..take]);
-    } else {
-        // Deterministic fallback so a missing /dev/urandom cannot panic.
-        for (index, byte) in data.iter_mut().enumerate() {
-            *byte = (index as u8).wrapping_mul(37).wrapping_add(11);
-        }
-    }
-    data
+    let mut file = std::fs::File::open("/dev/urandom")?;
+    file.read_exact(&mut data)?;
+    Ok(data)
 }
 
 /// `ReorderPacket`.
@@ -225,7 +219,10 @@ pub fn check_ttl(packet: &Packet, inject_ttl: u8) -> bool {
 }
 
 struct InjectState {
+    /// TTL written into the injected header (effective value, default 3).
     inject_ttl: u8,
+    /// Raw `desync.inject-ttl` value; `0` disables the TTL-distance check.
+    check_ttl: u8,
     raw_fd4: RawFd,
     raw_fd6: RawFd,
     random_data: [u8; 64],
@@ -233,7 +230,7 @@ struct InjectState {
 
 /// `InjectPacket`.
 fn handle_inject(packet: &mut Packet, state: &InjectState) -> NfqVerdict {
-    if !check_ttl(packet, state.inject_ttl) {
+    if !check_ttl(packet, state.check_ttl) {
         log::debug!(
             "Packet TTL too high, skipping injection src={} dst={}",
             packet.src_addr,
@@ -508,6 +505,7 @@ impl Server for DesyncServer {
             self.open_raw_sockets()?;
             let state = Arc::new(InjectState {
                 inject_ttl: self.inject_ttl,
+                check_ttl: self.cfg.desync.inject_ttl,
                 raw_fd4: self.raw_fd4,
                 raw_fd6: self.raw_fd6,
                 random_data: self.random_data,
@@ -554,9 +552,11 @@ impl Server for DesyncServer {
 
 impl Restartable for DesyncServer {
     fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Restartable>, ServerError> {
+        // Go closes the old server first: its firewall cleanup must run before
+        // the replacement installs rules under the same table/chain names.
+        Server::close(self)?;
         let mut new_server = Self::with_runner(Arc::new(cfg.clone()), self.firewall.runner().clone());
         new_server.start()?;
-        Server::close(self)?;
         Ok(Box::new(new_server))
     }
 
@@ -597,6 +597,26 @@ mod tests {
         assert!(lines.contains(&"iptables -t mangle -N UA3F_INJECT_DESYNC".to_string()));
         assert!(lines.iter().any(|line| line.contains("--queue-num 10901 --queue-bypass")));
         assert!(lines.iter().any(|line| line.contains("--queue-num 10902 --queue-bypass")));
+    }
+
+    #[test]
+    fn read_random_reads_a_bounded_amount() {
+        let data = read_random().expect("urandom");
+        assert_eq!(data.len(), 64);
+        assert!(data.iter().any(|byte| *byte != 0));
+    }
+
+    #[test]
+    fn raw_inject_ttl_zero_disables_the_distance_check() {
+        let mut payload = vec![0u8; 40];
+        payload[0] = 0x45;
+        payload[2..4].copy_from_slice(&40u16.to_be_bytes());
+        payload[8] = 64; // distance 0 to the next boundary
+        payload[9] = 6;
+        payload[32] = 0x50;
+        let packet = Packet::new(ua3f_core::common::NfAttribute::new(payload)).expect("packet");
+        assert!(!check_ttl(&packet, 3));
+        assert!(check_ttl(&packet, 0));
     }
 
     #[test]

@@ -21,3 +21,5 @@ libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

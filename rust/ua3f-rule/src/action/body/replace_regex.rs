@@ -72,7 +72,14 @@ impl Action for ReplaceRegex {
             None => String::new(),
         };
 
-        let replace_value = replace_all(&self.replace_regex, &body_str, &self.replace_value);
+        // Go falls back to the original body when the replacement fails.
+        let replace_value = match replace_all(&self.replace_regex, &body_str, &self.replace_value) {
+            Ok(value) => value,
+            Err(error) => {
+                log::error!("r.replaceRegex.Replace error={error}");
+                body_str.clone()
+            }
+        };
 
         match self.direction {
             Direction::Request => {

@@ -270,7 +270,7 @@ impl FirewallHooks for NetlinkServer {
                 ],
             )?;
             if ua3f_netfilter::flow_offload_enabled() {
-                self.nft_setup(fw, cfg)?;
+                self.nft_setup_ttl_ingress(fw, cfg)?;
             }
         }
         if (l3.tcpts || l3.tcpwin) && !l3.ipid {
@@ -320,10 +320,41 @@ impl FirewallHooks for NetlinkServer {
     }
 }
 
+impl NetlinkServer {
+    /// Go `IptSetTTLIngress`/`NftSetTTLIngress`: on the iptables backend only the
+    /// ingress TTL compensation chain is installed through nft, because the
+    /// packet-modification/queue rules already exist as iptables rules.
+    fn nft_setup_ttl_ingress(&self, fw: &Firewall, cfg: &Config) -> Result<(), NetfilterError> {
+        let l3 = &cfg.l3_rewrite;
+        let mut table = fw.table().clone();
+        table.name = NFT_TABLE.to_string();
+        let nft = Nft::new(fw.runner(), table.clone());
+        let family = &table.family;
+        let name = &table.name;
+        let mut lines: Vec<String> = vec![format!("add table {family} {name}")];
+        if l3.ttl {
+            match ua3f_netfilter::get_lan_device() {
+                Ok(device) => {
+                    lines.push(format!(
+                        "add chain {family} {name} TTL_INGRESS {{ type filter hook ingress device \"{device}\" priority mangle; }}"
+                    ));
+                    lines.push(format!(
+                        "add rule {family} {name} TTL_INGRESS ip ttl set {}",
+                        ingress_ttl(l3.ttl_value)
+                    ));
+                }
+                Err(error) => {
+                    log::warn!("NftSetTTLIngress netfilter.GetLanDevice error={error}");
+                }
+            }
+        }
+        nft.run_script(&lines)
+    }
+}
+
 /// nft rule for `NftRuleIgnorePorts` (the Go constant is reused by the helper
 /// chains).
-const IPT_RULE_IGNORE_PORTS_NFT: &str =
-    "tcp sport { 22, 51080, 51090 } counter return";
+const IPT_RULE_IGNORE_PORTS_NFT: &str = "tcp dport { 22, 51080, 51090 } counter return";
 
 impl NetlinkServer {
     fn tcp_syn_queue_rule(&self) -> Vec<String> {
@@ -395,10 +426,10 @@ impl Server for NetlinkServer {
     }
 
     fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Server>, ServerError> {
+        Server::close(self)?;
         let mut new_server =
             Self::with_runner(Arc::new(cfg.clone()), self.firewall.runner().clone());
         new_server.start()?;
-        self.nfq.close();
         Ok(Box::new(new_server))
     }
 
@@ -409,9 +440,11 @@ impl Server for NetlinkServer {
 
 impl Restartable for NetlinkServer {
     fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Restartable>, ServerError> {
+        // Go `Restart` closes first (firewall cleanup + queue unbind) so the
+        // replacement can install its rules and bind its queue cleanly.
+        Server::close(self)?;
         let mut new_server = Self::with_runner(Arc::new(cfg.clone()), self.firewall.runner().clone());
         new_server.start()?;
-        Server::close(self)?;
         Ok(Box::new(new_server))
     }
 
@@ -511,6 +544,32 @@ mod tests {
     fn ingress_ttl_saturates() {
         assert_eq!(ingress_ttl(64), 65);
         assert_eq!(ingress_ttl(255), 255);
+    }
+
+    #[test]
+    fn nft_syn_hook_ignores_destination_ports() {
+        let mock = Arc::new(MockRunner::new());
+        let runner: Arc<dyn Runner> = mock.clone();
+        let mut cfg = Config::default();
+        cfg.l3_rewrite.ttl = true;
+        cfg.l3_rewrite.tcpts = true;
+        let server =
+            NetlinkServer::with_runner_and_backend(Arc::new(cfg), runner, Some(Backend::Nft));
+        server
+            .firewall()
+            .setup(&server.base_config(), &server)
+            .expect("setup");
+        let scripts: Vec<String> = mock
+            .invocations()
+            .into_iter()
+            .filter_map(|invocation| invocation.stdin)
+            .collect();
+        assert!(
+            scripts
+                .iter()
+                .any(|script| script.contains("tcp dport { 22, 51080, 51090 } counter return")),
+            "scripts={scripts:?}"
+        );
     }
 
     #[test]

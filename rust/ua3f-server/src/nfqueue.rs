@@ -17,7 +17,7 @@ use ua3f_core::statistics::Recorder;
 use ua3f_netfilter::{
     Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner, SystemRunner,
     IPT_RULE_IGNORE_IP, IPT_RULE_IGNORE_LAN, IPT_RULE_IGNORE_PORTS, IPT_RULE_IGNORE_REPLY,
-    LANSET, LAN_CIDRS, SKIP_IPSET,
+    LANSET, SKIP_IPSET,
 };
 use ua3f_rewrite::rewrite::new_rewriter;
 
@@ -129,6 +129,9 @@ impl NfqueueServer {
 }
 
 fn handle_packet(base: &BaseServer, marks: &Marks, packet: &mut Packet) -> NfqVerdict {
+    // Go also accepts when `packet.TCP == nil`; `Packet::new` rejects non-TCP
+    // payloads and `nfq.rs` accepts those unparsable packets, so this handler
+    // only ever sees TCP segments (the queue rules match TCP only).
     if base.cfg.rewrite_mode == RewriteMode::Direct {
         return NfqVerdict::accept();
     }
@@ -274,7 +277,7 @@ impl FirewallHooks for NfqueueServer {
             });
         }
         ipt.ipset_create(LANSET, "hash:net", "inet", None, false)?;
-        for cidr in LAN_CIDRS {
+        for cidr in ua3f_netfilter::lan_cidrs() {
             ipt.ipset_add(LANSET, cidr, false)?;
         }
         ipt.ipset_create(SKIP_IPSET, "hash:ip", "inet", Some(3600), false)?;
@@ -337,10 +340,15 @@ fn detect_nfqueue_position(fw: &Firewall) -> Option<i32> {
     if !output.success() {
         return None;
     }
+    // `iptables -S` starts with the `-P` policy line at 0-based index 0, so
+    // the 0-based index of a rule equals its 1-based `-I` position. Go returns
+    // `lastIndex+1` and calls `Insert(pos-1)`, i.e. inserts the UA3F chain
+    // immediately before the last NFQUEUE/DESYNC rule so the rewriter runs
+    // ahead of the helper/desync rules.
     let mut last = None;
     for (index, line) in output.stdout.lines().enumerate() {
         if line.contains("NFQUEUE") || line.contains("DESYNC") {
-            last = Some(index as i32 + 1);
+            last = Some(index as i32);
         }
     }
     last
@@ -372,6 +380,9 @@ impl Server for NfqueueServer {
     }
 
     fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Server>, ServerError> {
+        // Go closes the old server first so its firewall cleanup and queue
+        // unbind happen before the replacement binds the same queue number.
+        Server::close(self)?;
         let new_rewriter = new_rewriter(cfg, Some(self.base.recorder.clone()))
             .map_err(|error| ServerError::Message(error.to_string()))?;
         let mut new_server = Self::with_runner(
@@ -381,10 +392,6 @@ impl Server for NfqueueServer {
             self.firewall.runner().clone(),
         );
         new_server.start()?;
-        if let Some(task) = self.watch_task.take() {
-            task.abort();
-        }
-        self.nfq.close();
         Ok(Box::new(new_server))
     }
 
@@ -440,6 +447,36 @@ mod tests {
         assert!(lines.contains(
             &"iptables -t mangle -A UA3F -m conntrack --ctdir ORIGINAL --ctstate ESTABLISHED -m length --length 41:0xffff -j NFQUEUE --queue-num 10201 --queue-bypass".to_string()
         ));
+    }
+
+    #[test]
+    fn jump_is_inserted_before_existing_helper_rules() {
+        let mock = Arc::new(MockRunner::new().with_stdout(
+            "-P POSTROUTING ACCEPT\n-A POSTROUTING -p tcp -j NFQUEUE --queue-num 10301 --queue-bypass\n",
+        ));
+        let runner: Arc<dyn Runner> = mock.clone();
+        let cfg = Config {
+            port: 1127,
+            ..Default::default()
+        };
+        let recorder = Arc::new(Recorder::new());
+        let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+        let server = NfqueueServer::with_runner_and_backend(
+            Arc::new(cfg),
+            rewriter,
+            recorder,
+            runner,
+            Some(Backend::Ipt),
+        );
+        server
+            .firewall()
+            .setup(&server.base_config(), &server)
+            .expect("setup");
+        let lines = mock.command_lines();
+        assert!(
+            lines.contains(&"iptables -t mangle -I POSTROUTING 1 -p tcp -j UA3F".to_string()),
+            "lines={lines:?}"
+        );
     }
 
     #[test]

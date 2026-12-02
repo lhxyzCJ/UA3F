@@ -44,7 +44,13 @@ impl Action for RedirectHeader {
             return Ok(true);
         }
 
-        let request_url = replace_all(&self.regex, &request_url, &self.replace_value);
+        let request_url = match replace_all(&self.regex, &request_url, &self.replace_value) {
+            Ok(url) => url,
+            Err(error) => {
+                log::error!("r.regex.Replace error={error}");
+                return Err(Box::new(error));
+            }
+        };
         let uri: http::Uri = request_url
             .parse()
             .map_err(|error: http::uri::InvalidUri| RedirectError::Url(error.to_string()))?;

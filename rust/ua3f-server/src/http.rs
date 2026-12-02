@@ -17,13 +17,15 @@ use http::{Method, StatusCode, Version};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Join, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
-use ua3f_core::common::http1::{serialize_request, serialize_response};
+use ua3f_core::common::http1::{
+    read_request_with_continue, serialize_request, serialize_response,
+};
 use ua3f_core::common::{
-    read_request, read_response, ConnLink, ConnStream, HttpRequest, Metadata, Rewriter, Server,
-    ServerError, TcpConn,
+    read_response, ConnLink, ConnStream, HttpRequest, Metadata, Rewriter, Server, ServerError,
+    TcpConn,
 };
 use ua3f_core::config::Config;
 use ua3f_core::log::log_info_with_addr;
@@ -95,6 +97,7 @@ impl ConnStream for PrefixedJoin {}
 struct HttpServerInner {
     base: BaseServer,
     so_mark: i32,
+    shutdown: watch::Receiver<bool>,
 }
 
 /// `http.Server`.
@@ -102,6 +105,7 @@ pub struct HttpServer {
     base: BaseServer,
     listener: Option<TcpListener>,
     shutdown: Option<oneshot::Sender<()>>,
+    connections: Option<watch::Sender<bool>>,
     task: Option<JoinHandle<()>>,
     so_mark: i32,
 }
@@ -118,6 +122,7 @@ impl HttpServer {
             base: BaseServer::new(cfg, rewriter, recorder, middle_man),
             listener: None,
             shutdown: None,
+            connections: None,
             task: None,
             so_mark: SO_MARK,
         }
@@ -132,6 +137,7 @@ impl HttpServer {
     }
 
     fn start_with_listener(&mut self, listener: TcpListener) -> Result<(), ServerError> {
+        let (connections_tx, connections_rx) = watch::channel(false);
         let inner = Arc::new(HttpServerInner {
             base: BaseServer::new(
                 self.base.cfg.clone(),
@@ -140,7 +146,9 @@ impl HttpServer {
                 self.base.middle_man.clone(),
             ),
             so_mark: self.so_mark,
+            shutdown: connections_rx,
         });
+        self.connections = Some(connections_tx);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         self.listener = Some(listener.try_clone()?);
         self.shutdown = Some(shutdown_tx);
@@ -178,10 +186,11 @@ impl HttpServer {
 
 impl Server for HttpServer {
     fn start(&mut self) -> Result<(), ServerError> {
-        if self.listener.is_none() {
-            let listener = self.bind()?;
-            self.start_with_listener(listener)?;
-        }
+        let listener = match self.listener.take() {
+            Some(listener) => listener,
+            None => self.bind()?,
+        };
+        self.start_with_listener(listener)?;
         self.base.recorder.start();
         Ok(())
     }
@@ -189,6 +198,10 @@ impl Server for HttpServer {
     fn close(&mut self) -> Result<(), ServerError> {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
+        }
+        // Signal accepted (possibly idle keep-alive) connections to stop.
+        if let Some(connections) = self.connections.take() {
+            let _ = connections.send(true);
         }
         if let Some(task) = self.task.take() {
             task.abort();
@@ -198,6 +211,10 @@ impl Server for HttpServer {
     }
 
     fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Server>, ServerError> {
+        // Go `Restart` hands the bound listener to the replacement, then
+        // closes the old server and starts the new one.
+        let inherited_listener = self.listener.take();
+        self.close()?;
         let rewriter = new_rewriter(cfg, Some(self.base.recorder.clone()))
             .map_err(|error| ServerError::Message(format!("rewrite.New: {error}")))?;
         let middle_man = MiddleMan::new(cfg)
@@ -209,7 +226,7 @@ impl Server for HttpServer {
             self.base.recorder.clone(),
             middle_man,
         );
-        let _ = self.close();
+        server.listener = inherited_listener;
         server.start()?;
         Ok(Box::new(server))
     }
@@ -221,6 +238,7 @@ impl Server for HttpServer {
 
 impl HttpServerInner {
     async fn handle_connection(&self, stream: TcpStream) {
+        let mut shutdown = self.shutdown.clone();
         let peer = stream.peer_addr().ok();
         let src_addr = peer.map(|peer| peer.to_string()).unwrap_or_default();
         let (read_half, write_half) = stream.into_split();
@@ -232,7 +250,14 @@ impl HttpServerInner {
                 break;
             }
             let current_reader = reader.as_mut().expect("reader");
-            let request = match read_request(current_reader).await {
+            let request = tokio::select! {
+                changed = shutdown.changed() => {
+                    let _ = changed;
+                    break;
+                }
+                request = read_request_with_continue(current_reader, writer.as_mut().expect("writer")) => request,
+            };
+            let request = match request {
                 Ok(Some(request)) => request,
                 Ok(None) => break,
                 Err(error) => {
@@ -271,7 +296,8 @@ impl HttpServerInner {
     ) -> bool {
         let keep_alive = !request_wants_close(&request);
         let mut metadata = Metadata::new();
-        metadata.update_request(request);
+        let is_head = request.method == http::Method::HEAD;
+    metadata.update_request(request);
         let record = ConnectionRecord::new(
             Protocol::Http,
             metadata.src_addr(),
@@ -321,12 +347,9 @@ impl HttpServerInner {
         )));
 
         let Some(dest_addr) = connect_addr(&metadata) else {
-            write_error(
-                writer,
-                StatusCode::BAD_GATEWAY,
-                "unsupported request URI (https absolute-form is not supported, use CONNECT)",
-            )
-            .await;
+            // Go's handler returns without writing; net/http then emits an
+            // implicit empty 200.
+            write_empty_ok(writer).await;
             self.base
                 .recorder
                 .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
@@ -337,7 +360,7 @@ impl HttpServerInner {
             Ok(dest) => dest,
             Err(error) => {
                 log::warn!("base.Connect error={error} dest={dest_addr}");
-                write_error(writer, StatusCode::BAD_GATEWAY, &format!("{error}")).await;
+                write_empty_ok(writer).await;
                 self.base
                     .recorder
                     .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
@@ -353,7 +376,7 @@ impl HttpServerInner {
         };
         if let Err(error) = dest.write_all(&request_bytes).await {
             log::warn!("write request error={error}");
-            write_error(writer, StatusCode::BAD_GATEWAY, &format!("{error}")).await;
+            write_empty_ok(writer).await;
             self.base
                 .recorder
                 .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
@@ -362,17 +385,34 @@ impl HttpServerInner {
         let _ = dest.flush().await;
 
         let mut dest_reader = ua3f_core::common::Http1Reader::new(dest);
-        let response = match read_response(&mut dest_reader).await {
+        let mut response = match read_response(&mut dest_reader, is_head).await {
             Ok(response) => response,
             Err(error) => {
                 log::warn!("http.ReadResponse error={error}");
-                write_error(writer, StatusCode::BAD_GATEWAY, &format!("{error}")).await;
+                write_empty_ok(writer).await;
                 self.base
                     .recorder
                     .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
                 return keep_alive;
             }
         };
+        // Skip interim 1xx responses (the proxy already answered 100-continue
+        // itself); 101 Switching Protocols is passed through.
+        while response.status.is_informational()
+            && response.status != StatusCode::SWITCHING_PROTOCOLS
+        {
+            response = match read_response(&mut dest_reader, is_head).await {
+                Ok(response) => response,
+                Err(error) => {
+                    log::warn!("http.ReadResponse interim error={error}");
+                    write_empty_ok(writer).await;
+                    self.base
+                        .recorder
+                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                    return keep_alive;
+                }
+            };
+        }
         metadata.update_response(response);
         let decision = self.base.rewriter.rewrite_response(&mut metadata);
         if let Some(action) = decision.action.as_ref() {
@@ -392,6 +432,14 @@ impl HttpServerInner {
                     return keep_alive;
                 }
                 _ => {}
+            }
+        }
+        let keep_alive = keep_alive && !response_wants_close(&metadata);
+        if !keep_alive {
+            if let Some(response) = metadata.response.as_mut() {
+                response
+                    .headers
+                    .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
             }
         }
         let response_bytes = {
@@ -468,6 +516,40 @@ fn request_wants_close(request: &HttpRequest) -> bool {
     header_has_token(request, http::header::CONNECTION, "close")
 }
 
+/// Whether the upstream response requires the client connection to close.
+fn response_wants_close(metadata: &Metadata) -> bool {
+    let Some(response) = metadata.response.as_ref() else {
+        return false;
+    };
+    let connection_close = response
+        .headers
+        .get(http::header::CONNECTION)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("close"))
+        })
+        .unwrap_or(false);
+    if connection_close {
+        return true;
+    }
+    if response.version == Version::HTTP_10 {
+        let keep_alive = response
+            .headers
+            .get(http::header::CONNECTION)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("keep-alive"))
+            })
+            .unwrap_or(false);
+        return !keep_alive;
+    }
+    false
+}
+
 fn header_has_token(request: &HttpRequest, name: http::header::HeaderName, token: &str) -> bool {
     request
         .headers
@@ -483,7 +565,15 @@ fn header_has_token(request: &HttpRequest, name: http::header::HeaderName, token
 
 fn connect_addr(metadata: &Metadata) -> Option<String> {
     let request = metadata.request.as_ref()?;
-    let dest = metadata.dest_addr();
+    // Go's `http.DefaultTransport` routes by the request-target authority
+    // (`req.URL.Host` for absolute-form); the Host header only supplies the
+    // Host header. Fall back to the Host header for origin-form requests.
+    let target = request
+        .uri
+        .authority()
+        .map(|authority| authority.as_str().to_string())
+        .filter(|authority| !authority.is_empty());
+    let dest = target.unwrap_or_else(|| metadata.dest_addr());
     if dest.is_empty() {
         return None;
     }
@@ -514,7 +604,7 @@ async fn write_empty_ok(writer: &mut OwnedWriteHalf) {
 async fn write_error(writer: &mut OwnedWriteHalf, status: StatusCode, message: &str) {
     let body = format!("{message}\n");
     let response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
         status.as_u16(),
         status.canonical_reason().unwrap_or(""),
         body.len(),

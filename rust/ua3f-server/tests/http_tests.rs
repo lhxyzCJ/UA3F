@@ -162,3 +162,38 @@ async fn connect_request_is_tunneled() {
     let _ = echo_task.await;
     server.close().expect("close");
 }
+
+#[tokio::test]
+async fn head_response_is_forwarded_without_waiting_for_a_body() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let upstream_port = upstream.local_addr().expect("addr").port();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream.accept().await.expect("accept");
+        let mut buffer = [0u8; 4096];
+        let _ = stream.read(&mut buffer).await.expect("read request");
+        // A HEAD response carries Content-Length but no body, and the origin
+        // may keep the connection open.
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+            .await
+            .expect("write response");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let port = free_port();
+    let mut server = start_server(base_config(port));
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    let request = format!(
+        "HEAD http://127.0.0.1:{upstream_port}/hello HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.expect("write request");
+    let response = read_until(&mut client, b"\r\n\r\n").await;
+    assert!(
+        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK"),
+        "response: {:?}",
+        String::from_utf8_lossy(&response)
+    );
+    drop(client);
+    server.close().expect("close");
+    let _ = upstream_task.await;
+}

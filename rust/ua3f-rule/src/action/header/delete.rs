@@ -62,10 +62,8 @@ impl Action for Delete {
             Direction::Dual => String::new(),
         };
 
-        if header.is_empty() {
-            return Ok(self.contine);
-        }
-
+        // Go removes the header before the empty-value check (`Del` runs
+        // unconditionally), so an empty-valued header is still deleted.
         match self.direction {
             Direction::Request => {
                 metadata
@@ -84,6 +82,10 @@ impl Action for Delete {
                     .remove(&name);
             }
             Direction::Dual => {}
+        }
+
+        if header.is_empty() {
+            return Ok(self.contine);
         }
 
         if let Some(recorder) = &self.recorder {

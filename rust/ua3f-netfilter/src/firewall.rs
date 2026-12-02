@@ -200,7 +200,7 @@ impl Firewall {
         let _ = self.cleanup(hooks);
         let backend = match self.backend() {
             Some(backend) => backend,
-            None => detect_backend(cfg),
+            None => detect_backend(cfg)?,
         };
         *self.backend.lock().expect("backend") = Some(backend);
         log::info!("Setup firewall backend={}", backend.as_str());
@@ -377,7 +377,7 @@ impl Firewall {
 }
 
 /// Detect the preferred firewall backend (mirrors `detectFirewallBackend`).
-pub fn detect_backend(cfg: &Config) -> Backend {
+pub fn detect_backend(cfg: &Config) -> Result<Backend, NetfilterError> {
     let is_openwrt = daemon::is_open_wrt();
     if is_openwrt {
         log::info!("Detected OpenWrt environment");
@@ -410,13 +410,12 @@ pub fn detect_backend(cfg: &Config) -> Backend {
         true
     };
     if select_nft() {
-        return Backend::Nft;
+        return Ok(Backend::Nft);
     }
     if ipt_available {
-        return Backend::Ipt;
+        return Ok(Backend::Ipt);
     }
-    log::warn!("No firewall backend detected");
-    Backend::Nft
+    Err(NetfilterError::NoBackend("unsupported or no firewall backend".to_string()))
 }
 
 /// Resolve domains to IPv4/IPv6 string addresses (deduplicated, in order).
@@ -495,43 +494,47 @@ pub fn lan_cidrs() -> &'static [String] {
     })
 }
 
+/// `(SKIP_GIDS, SIDECAR)` from one ordered branch chain (Go `initSkipGids`).
+///
+/// The Go code sets both values in the same `if/else if` chain, so they can
+/// never disagree; keeping them in one `OnceLock` preserves that invariant.
+fn sidecar_and_gids() -> &'static (String, String) {
+    static STATE: OnceLock<(String, String)> = OnceLock::new();
+    STATE.get_or_init(|| {
+        let (gids, sidecar) = if daemon::is_command_running("openclash") {
+            ("453,7890".to_string(), OC)
+        } else if daemon::is_command_running("ShellCrash") {
+            ("453,65534".to_string(), SC)
+        } else if daemon::is_package_installed("luci-app-openclash") {
+            ("453,7890".to_string(), OC)
+        } else if shellclash_exists() {
+            ("453,65534".to_string(), SC)
+        } else {
+            ("453,7890".to_string(), OC)
+        };
+        (gids, sidecar.to_string())
+    })
+}
+
 /// Skip GIDs string, with the sidecar specific GID appended (Go `initSkipGids`).
 pub fn skip_gids() -> &'static str {
-    static GIDS: OnceLock<String> = OnceLock::new();
-    GIDS.get_or_init(|| {
-        let mut gids = "453".to_string();
-        if daemon::is_command_running("openclash") {
-            gids.push_str(",7890");
-        } else if daemon::is_command_running("ShellCrash") {
-            gids.push_str(",65534");
-        } else if daemon::is_package_installed("luci-app-openclash") {
-            gids.push_str(",7890");
-        } else if shellclash_exists() {
-            gids.push_str(",65534");
-        } else {
-            gids.push_str(",7890");
-        }
-        gids
-    })
+    sidecar_and_gids().0.as_str()
 }
 
 /// Sidecar type (OpenClash or ShellCrash), mirroring the Go package variable.
 pub fn sidecar() -> &'static str {
-    static SIDECAR: OnceLock<String> = OnceLock::new();
-    SIDECAR.get_or_init(|| {
-        if daemon::is_command_running("openclash")
-            || daemon::is_package_installed("luci-app-openclash")
-            || !shellclash_exists()
-        {
-            OC.to_string()
-        } else {
-            SC.to_string()
-        }
-    })
+    sidecar_and_gids().1.as_str()
 }
 
+/// `shellclashExists`: the `shellclash`/`shellcrash` OS user exists (Go
+/// `user.Lookup`), regardless of whether the daemon is currently running.
 fn shellclash_exists() -> bool {
-    daemon::is_command_running("shellclash") || daemon::is_command_running("shellcrash")
+    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+        return false;
+    };
+    passwd.lines().any(|line| {
+        line.starts_with("shellclash:") || line.starts_with("shellcrash:")
+    })
 }
 
 /// WAN nexthops from `ubus call network.interface.wan status`.

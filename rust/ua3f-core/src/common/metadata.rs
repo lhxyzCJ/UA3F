@@ -28,6 +28,10 @@ pub struct HttpRequest {
     pub remote_addr: String,
     /// Whether the request arrived over TLS (`http.Request.TLS != nil`).
     pub tls: bool,
+    /// Whether the body used chunked transfer encoding (`Request.TransferEncoding`).
+    pub chunked: bool,
+    /// Trailing headers from a chunked body.
+    pub trailers: http::HeaderMap,
 }
 
 impl HttpRequest {
@@ -41,6 +45,8 @@ impl HttpRequest {
             body: None,
             remote_addr: String::new(),
             tls: false,
+            chunked: false,
+            trailers: http::HeaderMap::new(),
         }
     }
 
@@ -61,6 +67,10 @@ pub struct HttpResponse {
     pub headers: HeaderMap,
     /// Response body; `None` means `http.NoBody`.
     pub body: Option<Vec<u8>>,
+    /// Whether the body used chunked transfer encoding.
+    pub chunked: bool,
+    /// Trailing headers from a chunked body.
+    pub trailers: http::HeaderMap,
 }
 
 impl HttpResponse {
@@ -70,6 +80,8 @@ impl HttpResponse {
             version: Version::HTTP_11,
             headers: HeaderMap::new(),
             body: None,
+            chunked: false,
+            trailers: http::HeaderMap::new(),
         }
     }
 }
@@ -132,7 +144,10 @@ impl Metadata {
     /// `Metadata.DestPort`.
     pub fn dest_port(&self) -> String {
         if let Some(conn_link) = &self.conn_link {
-            return conn_link.r_port();
+            let port = conn_link.r_port();
+            if !port.is_empty() {
+                return port;
+            }
         }
         if let Some(request) = &self.request {
             if let Some(port) = request.uri.port_u16() {

@@ -25,7 +25,12 @@ pub fn new_server(cfg: Arc<Config>) -> Result<Box<dyn Server>, String> {
         .map_err(|error| format!("mitm.NewMiddleMan: {error}"))?
         .map(Arc::new);
     if cfg.bpf_offload {
-        log::warn!("BPF sockmap offload is not ported yet, running without it");
+        // Go `sockmap.NewSockmap` returns an error when the BPF program cannot
+        // be loaded and `server.NewServer` aborts; the Rust port has no loader
+        // yet, so refuse to start instead of silently degrading.
+        return Err(
+            "BPF sockmap offload is not ported yet, please disable bpf-offload".to_string(),
+        );
     }
 
     match cfg.server_mode {

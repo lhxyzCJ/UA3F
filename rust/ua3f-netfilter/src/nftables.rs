@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use crate::firewall::{
-    NetfilterError, NftTable, FAKEIP_RANGE, LANSET, LAN6_CIDRS, LAN_CIDRS, SKIP_IPSET, SKIP_PORTS,
+    lan_cidrs, NetfilterError, NftTable, FAKEIP_RANGE, LANSET, LAN6_CIDRS, SKIP_IPSET, SKIP_PORTS,
 };
 use crate::runner::Runner;
 
@@ -94,7 +94,7 @@ impl<'a> Nft<'a> {
             "add set {} {} {} {{ type ipv4_addr; flags interval; auto-merge; }}",
             table.family, table.name, LANSET
         ));
-        for cidr in LAN_CIDRS {
+        for cidr in lan_cidrs() {
             lines.push(format!(
                 "add element {} {} {} {{ {} }}",
                 table.family, table.name, LANSET, cidr
@@ -192,6 +192,23 @@ impl<'a> Nft<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_lan_ip_uses_the_resolved_cidrs() {
+        let table = NftTable::default();
+        let runner: Arc<dyn Runner> = Arc::new(crate::runner::SystemRunner);
+        let nft = Nft::new(&runner, table);
+        let mut lines = Vec::new();
+        nft.add_lan_ip(&mut lines);
+        assert!(
+            lines.iter().any(|line| line.contains("192.168.0.0/16")),
+            "lines={lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("add set inet UA3F UA3F_LAN")),
+            "lines={lines:?}"
+        );
+    }
 
     #[test]
     fn rule_strings_match_go() {
