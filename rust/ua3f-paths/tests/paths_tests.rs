@@ -7,7 +7,7 @@ use ua3f_paths::{
 #[test]
 fn test_filepath_join_matches_go() {
     // Cases checked against Go's filepath.Join.
-    assert_eq!(filepath_join(&["", ""]), ".");
+    assert_eq!(filepath_join(&["", ""]), "");
     assert_eq!(filepath_join(&["/var/log/ua3f", ""]), "/var/log/ua3f");
     assert_eq!(
         filepath_join(&["/var/log/ua3f", "./x/**/*.json"]),

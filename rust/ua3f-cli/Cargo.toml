@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "ua3f_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "ua3f"
 path = "src/main.rs"
@@ -16,3 +20,6 @@ ua3f-server = { path = "../ua3f-server" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync", "io-util"] }
 clap.workspace = true
 log.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

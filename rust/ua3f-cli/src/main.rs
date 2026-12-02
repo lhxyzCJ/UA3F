@@ -1,7 +1,5 @@
 //! UA3F entry point (port of `main.go` and `cmd/root.go`).
 
-mod cli;
-
 use std::sync::Arc;
 
 use clap::Parser;
@@ -13,7 +11,7 @@ use ua3f_core::daemon::daemon_setup;
 use ua3f_core::log::{log_header, set_log_conf};
 use ua3f_server::server::{new_desync_server, new_netlink_server, new_server};
 
-use crate::cli::{generate_template, Cli, APP_VERSION};
+use ua3f_cli::cli::{generate_template, Cli, APP_VERSION};
 
 #[tokio::main]
 async fn main() {

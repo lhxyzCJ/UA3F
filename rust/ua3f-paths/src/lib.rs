@@ -58,6 +58,11 @@ pub fn get_stats_file_path(name: &str) -> PathBuf {
 /// `Path::join` in Rust does not clean the result (`/dir` + `./x` stays `/dir/./x` and
 /// `/dir` + `""` keeps a trailing slash), while Go's `filepath.Join` always calls `Clean`.
 pub fn filepath_join(parts: &[&str]) -> String {
+    // Go `filepath.Join` returns "" when every element is empty (it only
+    // cleans once a non-empty element is found).
+    if parts.iter().all(|part| part.is_empty()) {
+        return String::new();
+    }
     let joined = parts
         .iter()
         .filter(|part| !part.is_empty())
