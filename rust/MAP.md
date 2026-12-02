@@ -56,7 +56,7 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 3 | `internal/rule/action/header/` | 343 | `ua3f-rule::action::header` | [x] |
 | 4 | `internal/rule/action/` | 231 | `ua3f-rule::action` | [x] |
 | 5 | `internal/rule/match/` | 778 | `ua3f-rule::matcher` | [x] (`match` is a Rust keyword) |
-| 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [ ] |
+| 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [x] per-direction ordered writer tasks, TLS/HTTP sniffing, request/response rule loop, drop/reject, cache, WebSocket fallback, `SO_MARK` connect + `SO_ORIGINAL_DST`; MitM wiring and BPF sockmap offload deferred (DECISIONS A19) |
 | 6 | `internal/rule/` | 108 | `ua3f-rule::engine` | [x] |
 | 6 | `internal/server/desync/` | 620 | `ua3f-server::desync` | [ ] |
 | 6 | `internal/server/netlink/` | 534 | `ua3f-netfilter::netlink` | [ ] |

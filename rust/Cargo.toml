@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["ua3f-api", "ua3f-core", "ua3f-mitm", "ua3f-paths", "ua3f-rule", "ua3f-rewrite"]
+members = ["ua3f-api", "ua3f-core", "ua3f-mitm", "ua3f-paths", "ua3f-rule", "ua3f-rewrite", "ua3f-server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -26,3 +26,5 @@ httparse = "1"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros", "rt-multi-thread"] }
 tempfile = "3"
 ureq = "2"
+moka = { version = "0.12", features = ["sync"] }
+socket2 = { version = "0.5", features = ["all"] }

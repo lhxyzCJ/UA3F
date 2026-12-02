@@ -11,6 +11,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -167,13 +168,13 @@ impl<W: std::io::Write + Send> ConnWriter for std::sync::Mutex<W> {
 
 /// A pair of connections (`common.ConnLink`).
 pub struct ConnLink {
-    pub l_conn: Option<Box<dyn ConnStream>>,
-    pub r_conn: Option<Box<dyn ConnStream>>,
+    pub l_conn: Option<Arc<tokio::sync::Mutex<Box<dyn ConnStream>>>>,
+    pub r_conn: Option<Arc<tokio::sync::Mutex<Box<dyn ConnStream>>>>,
 
     sniff_tx: Option<watch::Sender<bool>>,
     sniff_rx: Option<watch::Receiver<bool>>,
 
-    pub protocol: Protocol,
+    protocol: AtomicU8,
 
     pub l_addr: String,
     pub r_addr: String,
@@ -213,7 +214,7 @@ impl ConnLink {
             r_conn: None,
             sniff_tx: None,
             sniff_rx: None,
-            protocol: Protocol::Tcp,
+            protocol: AtomicU8::new(protocol_to_u8(Protocol::Tcp)),
             l_addr: String::new(),
             r_addr: String::new(),
             l_remote: None,
@@ -227,6 +228,16 @@ impl ConnLink {
             skipped: false,
             offloaded: false,
         }
+    }
+
+    /// The currently detected protocol (`ConnLink.Protocol`).
+    pub fn protocol(&self) -> Protocol {
+        protocol_from_u8(self.protocol.load(Ordering::Relaxed))
+    }
+
+    /// Updates the detected protocol (called while sniffing).
+    pub fn set_protocol(&self, protocol: Protocol) {
+        self.protocol.store(protocol_to_u8(protocol), Ordering::Relaxed);
     }
 
     /// Creates a link whose first sniff is awaited by other tasks.
@@ -247,7 +258,7 @@ impl ConnLink {
         }
         self.l_fd = Some(conn.fd());
         self.l_cookie = 0;
-        self.l_conn = Some(Box::new(conn));
+        self.l_conn = Some(Arc::new(tokio::sync::Mutex::new(Box::new(conn))));
         Ok(())
     }
 
@@ -260,18 +271,18 @@ impl ConnLink {
         }
         self.r_fd = Some(conn.fd());
         self.r_cookie = 0;
-        self.r_conn = Some(Box::new(conn));
+        self.r_conn = Some(Arc::new(tokio::sync::Mutex::new(Box::new(conn))));
         Ok(())
     }
 
     /// Replaces the client stream in place (MitM).
     pub fn replace_l(&mut self, stream: Box<dyn ConnStream>) {
-        self.l_conn = Some(stream);
+        self.l_conn = Some(Arc::new(tokio::sync::Mutex::new(stream)));
     }
 
     /// Replaces the server stream in place (MitM).
     pub fn replace_r(&mut self, stream: Box<dyn ConnStream>) {
-        self.r_conn = Some(stream);
+        self.r_conn = Some(Arc::new(tokio::sync::Mutex::new(stream)));
     }
 
     /// Writes bytes to the client side (`ConnLink.LConn.Write`).
@@ -387,10 +398,12 @@ impl ConnLink {
     /// Copies client → server until EOF, then half-closes both directions
     /// (`CopyLR`).
     pub async fn copy_lr(&mut self) -> io::Result<u64> {
-        let (Some(l), Some(r)) = (self.l_conn.as_mut(), self.r_conn.as_mut()) else {
+        let (Some(l), Some(r)) = (self.l_conn.clone(), self.r_conn.clone()) else {
             return Ok(0);
         };
-        let result = tokio::io::copy(l, r).await;
+        let mut l = l.lock().await;
+        let mut r = r.lock().await;
+        let result = tokio::io::copy(&mut *l, &mut *r).await;
         let _ = r.shutdown_write();
         let _ = l.shutdown_read();
         match &result {
@@ -403,10 +416,12 @@ impl ConnLink {
     /// Copies server → client until EOF, then half-closes both directions
     /// (`CopyRL`).
     pub async fn copy_rl(&mut self) -> io::Result<u64> {
-        let (Some(l), Some(r)) = (self.l_conn.as_mut(), self.r_conn.as_mut()) else {
+        let (Some(l), Some(r)) = (self.l_conn.clone(), self.r_conn.clone()) else {
             return Ok(0);
         };
-        let result = tokio::io::copy(r, l).await;
+        let mut l = l.lock().await;
+        let mut r = r.lock().await;
+        let result = tokio::io::copy(&mut *r, &mut *l).await;
         let _ = l.shutdown_write();
         let _ = r.shutdown_read();
         match &result {
@@ -419,10 +434,14 @@ impl ConnLink {
     /// Closes the client→server half (`CloseLR`).
     pub fn close_lr(&self) -> io::Result<()> {
         if let Some(l) = &self.l_conn {
-            let _ = l.shutdown_read();
+            if let Ok(l) = l.try_lock() {
+                let _ = l.shutdown_read();
+            }
         }
         if let Some(r) = &self.r_conn {
-            let _ = r.shutdown_write();
+            if let Ok(r) = r.try_lock() {
+                let _ = r.shutdown_write();
+            }
         }
         Ok(())
     }
@@ -430,10 +449,14 @@ impl ConnLink {
     /// Closes the server→client half (`CloseRL`).
     pub fn close_rl(&self) -> io::Result<()> {
         if let Some(r) = &self.r_conn {
-            let _ = r.shutdown_read();
+            if let Ok(r) = r.try_lock() {
+                let _ = r.shutdown_read();
+            }
         }
         if let Some(l) = &self.l_conn {
-            let _ = l.shutdown_write();
+            if let Ok(l) = l.try_lock() {
+                let _ = l.shutdown_write();
+            }
         }
         Ok(())
     }
@@ -451,5 +474,28 @@ impl fmt::Debug for ConnLink {
             .field("LAddr", &self.l_addr)
             .field("RAddr", &self.r_addr)
             .finish_non_exhaustive()
+    }
+}
+
+
+fn protocol_to_u8(protocol: Protocol) -> u8 {
+    match protocol {
+        Protocol::Tcp => 0,
+        Protocol::Http => 1,
+        Protocol::Https => 2,
+        Protocol::Tls => 3,
+        Protocol::WebSocket => 4,
+        Protocol::Ssh => 5,
+    }
+}
+
+fn protocol_from_u8(value: u8) -> Protocol {
+    match value {
+        1 => Protocol::Http,
+        2 => Protocol::Https,
+        3 => Protocol::Tls,
+        4 => Protocol::WebSocket,
+        5 => Protocol::Ssh,
+        _ => Protocol::Tcp,
     }
 }

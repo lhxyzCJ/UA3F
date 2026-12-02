@@ -278,6 +278,13 @@ pub async fn write_request<W: AsyncWrite + Unpin>(
     writer: &mut W,
     request: &HttpRequest,
 ) -> io::Result<()> {
+    writer.write_all(&serialize_request(request)).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Serializes one HTTP request (synchronous variant of [`write_request`]).
+pub fn serialize_request(request: &HttpRequest) -> Vec<u8> {
     let mut head = Vec::with_capacity(256);
     head.extend_from_slice(request.method.as_str().as_bytes());
     head.push(b' ');
@@ -310,13 +317,10 @@ pub async fn write_request<W: AsyncWrite + Unpin>(
         head.extend_from_slice(b"Content-Length: 0\r\n");
     }
     head.extend_from_slice(b"\r\n");
-
-    writer.write_all(&head).await?;
     if let Some(body) = &request.body {
-        writer.write_all(body).await?;
+        head.extend_from_slice(body);
     }
-    writer.flush().await?;
-    Ok(())
+    head
 }
 
 /// Writes one HTTP response.
@@ -324,6 +328,13 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     response: &HttpResponse,
 ) -> io::Result<()> {
+    writer.write_all(&serialize_response(response)).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Serializes one HTTP response (synchronous variant of [`write_response`]).
+pub fn serialize_response(response: &HttpResponse) -> Vec<u8> {
     let mut head = Vec::with_capacity(256);
     head.extend_from_slice(version_str(response.version).as_bytes());
     head.push(b' ');
@@ -353,13 +364,10 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
         head.extend_from_slice(b"Content-Length: 0\r\n");
     }
     head.extend_from_slice(b"\r\n");
-
-    writer.write_all(&head).await?;
     if let Some(body) = &response.body {
-        writer.write_all(body).await?;
+        head.extend_from_slice(body);
     }
-    writer.flush().await?;
-    Ok(())
+    head
 }
 
 fn version_str(version: Version) -> &'static str {

@@ -1,0 +1,21 @@
+[package]
+name = "ua3f-server"
+description = "UA3F server layer: connection handling and server modes (port of internal/server)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ua3f-core = { path = "../ua3f-core" }
+ua3f-mitm = { path = "../ua3f-mitm" }
+tokio.workspace = true
+log.workspace = true
+thiserror.workspace = true
+http.workspace = true
+moka.workspace = true
+socket2.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+ua3f-rewrite = { path = "../ua3f-rewrite" }
+tempfile.workspace = true

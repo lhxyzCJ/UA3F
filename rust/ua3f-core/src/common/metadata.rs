@@ -203,7 +203,7 @@ impl Metadata {
             || self
                 .conn_link
                 .as_ref()
-                .map(|conn_link| conn_link.protocol == Protocol::Https)
+                .map(|conn_link| conn_link.protocol() == Protocol::Https)
                 .unwrap_or(false);
         let scheme = if https { "https" } else { "http" };
         format!("{}://{}{}", scheme, request.host, request.request_uri())

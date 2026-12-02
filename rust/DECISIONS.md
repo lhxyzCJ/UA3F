@@ -256,3 +256,32 @@ through `PrefixedStream` before handing the stream to the TLS acceptor, which
 mirrors Go's `bufio.Reader` prelude handling. The intercepted streams are
 `Box<dyn ConnStream>` so the server layer can replace the connection's
 plaintext sides exactly like Go replaces `ConnLink.LConn`/`RConn`.
+
+## A19. Server base loop: per-direction tasks with ordered writer channels
+
+Go's `Server.ServeConnLink` runs `ProcessLR` in the serving goroutine and
+`ProcessRL` in a second goroutine; both write directly to their destination
+connection. The Rust port splits each connection into a read half and a write
+half and serializes all writes through an unbounded channel drained by a
+dedicated writer task (`ChannelWriter`), which keeps byte order per direction
+while allowing the read/rewrite loop to write to the other side. The link
+metadata is shared as `Arc<Mutex<Metadata>>`; every lock is scoped inside a
+helper that returns owned bytes/decisions so a `std::sync::MutexGuard` never
+crosses an await point (required for `tokio::spawn`'s `Send` bound).
+
+`ConnLink` stores its plaintext streams as `Arc<tokio::sync::Mutex<Box<dyn
+ConnStream>>>` so the type is `Sync` (a `Box<dyn ConnStream>` alone is only
+`Send`); the MitM layer will swap the client-side stream for a TLS stream
+through `replace_l`, mirroring Go's `ConnLink.LConn` replacement. The sniff
+gate (`with_sniff`) is always installed so `ProcessRL` can wait for the first
+sniff result before deciding whether to parse HTTP responses.
+
+HTTP/1.1 message parsing/serialization lives in `ua3f-core::common::http1`
+instead of the Go standard library; it preserves Go's header canonicalization
+on write and its framing rules (chunked, Content-Length, close-delimited
+bodies, `CONNECT` targets).
+
+Two pieces are deliberately deferred: (a) `TryOffload`/`DeleteOffload` into
+the BPF sockmap (needs the `bpf` wave), and (b) MitM interception wiring inside
+`ProcessLR` (the sniffed TLS bytes are currently forwarded untouched when a
+`MiddleMan` exists; the middleman itself is ported in `ua3f-mitm`).

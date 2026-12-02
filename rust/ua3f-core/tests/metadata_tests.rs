@@ -116,8 +116,8 @@ fn test_metadata_dest_addr_from_conn_link() {
 
 #[test]
 fn test_metadata_url_uses_conn_link_protocol() {
-    let mut link = conn_link();
-    link.protocol = Protocol::Https;
+    let link = conn_link();
+    link.set_protocol(Protocol::Https);
     let mut metadata = metadata_with_request("http://example.com/path", "example.com");
     metadata.conn_link = Some(Arc::new(link));
 
