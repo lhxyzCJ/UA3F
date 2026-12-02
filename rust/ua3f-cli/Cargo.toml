@@ -16,10 +16,12 @@ path = "src/main.rs"
 [dependencies]
 ua3f-core = { path = "../ua3f-core" }
 ua3f-api = { path = "../ua3f-api" }
+ua3f-mitm = { path = "../ua3f-mitm" }
 ua3f-server = { path = "../ua3f-server" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync", "io-util"] }
 clap.workspace = true
 log.workspace = true
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile.workspace = true

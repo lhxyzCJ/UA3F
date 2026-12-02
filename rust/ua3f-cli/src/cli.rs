@@ -5,13 +5,99 @@
 
 use std::path::Path;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use ua3f_core::config::{Config, ConfigError, Settings};
+use ua3f_mitm::mitm::Ca;
 
 pub const APP_VERSION: &str = match option_env!("UA3F_VERSION") {
     Some(version) => version,
     None => "Development",
 };
+
+/// Subcommands (`ua3f cert ...`), mirroring `cmd/cert.go`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum Commands {
+    /// Manage MitM CA certificates
+    Cert {
+        #[command(subcommand)]
+        command: CertCommand,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum CertCommand {
+    /// Generate a new CA certificate and output as base64-encoded PKCS#12
+    Generate {
+        /// Passphrase for the PKCS#12 file
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Optional output file path for the PEM certificate
+        #[arg(long)]
+        output: Option<String>,
+    },
+    /// Export the CA certificate in PEM format from base64-encoded PKCS#12
+    Export {
+        /// Base64-encoded PKCS#12 data
+        #[arg(long = "p12-base64")]
+        p12_base64: Option<String>,
+        /// Passphrase for the PKCS#12
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Optional output file path for the PEM certificate
+        #[arg(long)]
+        output: Option<String>,
+    },
+}
+
+/// Run a `cert` subcommand (`cmd/cert.go`). Returns the error text Go's
+/// `Execute` would print through its `RunE`.
+pub fn run_cert_command(command: &CertCommand) -> Result<(), String> {
+    match command {
+        CertCommand::Generate { passphrase, output } => {
+            let ca = Ca::generate().map_err(|error| format!("failed to generate CA: {error}"))?;
+            let p12_base64 = ca
+                .encode_p12(passphrase.as_deref().unwrap_or(""))
+                .map_err(|error| format!("failed to encode CA as PKCS#12: {error}"))?;
+            println!("{p12_base64}");
+            if let Some(path) = output {
+                let pem = ca
+                    .cert_pem()
+                    .map_err(|error| format!("failed to generate CA: {error}"))?;
+                std::fs::write(path, pem)
+                    .map_err(|error| format!("failed to write PEM file: {error}"))?;
+                eprintln!("PEM certificate written to {path}");
+            }
+            Ok(())
+        }
+        CertCommand::Export {
+            p12_base64,
+            passphrase,
+            output,
+        } => {
+            let p12_base64 = p12_base64
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "--p12-base64 is required".to_string())?;
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(p12_base64)
+                .map_err(|error| format!("invalid base64 data: {error}"))?;
+            let ca = Ca::decode_p12(p12_base64, passphrase.as_deref().unwrap_or(""))
+                .map_err(|error| format!("failed to decode PKCS#12: {error}"))?;
+            let pem = ca
+                .cert_pem()
+                .map_err(|error| format!("failed to decode PKCS#12: {error}"))?;
+            if let Some(path) = output {
+                std::fs::write(path, &pem)
+                    .map_err(|error| format!("failed to write PEM file: {error}"))?;
+                eprintln!("PEM certificate written to {path}");
+            } else {
+                print!("{}", String::from_utf8_lossy(&pem));
+            }
+            Ok(())
+        }
+    }
+}
 
 #[derive(Parser, Debug, Clone, Default)]
 #[command(
@@ -20,6 +106,8 @@ pub const APP_VERSION: &str = match option_env!("UA3F_VERSION") {
     disable_version_flag = true
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Commands>,
     /// Config file path
     #[arg(short = 'c', long = "config")]
     pub config: Option<String>,
@@ -42,8 +130,8 @@ pub struct Cli {
     #[arg(short = 'r', long = "ua-regex")]
     pub ua_regex: Option<String>,
     /// Enable regex partial replace
-    #[arg(short = 's', long = "partial")]
-    pub partial: bool,
+    #[arg(short = 's', long = "partial", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub partial: Option<bool>,
     /// Rewrite mode: GLOBAL, DIRECT, RULE
     #[arg(short = 'x', long = "rewrite-mode")]
     pub rewrite_mode: Option<String>,
@@ -54,14 +142,14 @@ pub struct Cli {
     #[arg(long = "api-server-secret")]
     pub api_server_secret: Option<String>,
     /// Show version
-    #[arg(short = 'v', long = "version")]
-    pub version: bool,
+    #[arg(short = 'v', long = "version", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub version: Option<bool>,
     /// Generate template config file
-    #[arg(short = 'g', long = "generate-config")]
-    pub generate_config: bool,
+    #[arg(short = 'g', long = "generate-config", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub generate_config: Option<bool>,
     /// Include LAN routes from proxying
-    #[arg(long = "include-lan-routes")]
-    pub include_lan_routes: bool,
+    #[arg(long = "include-lan-routes", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub include_lan_routes: Option<bool>,
     /// Header rewrite json rules
     #[arg(long = "header-rewrite")]
     pub header_rewrite: Option<String>,
@@ -72,41 +160,41 @@ pub struct Cli {
     #[arg(long = "url-redirect")]
     pub url_redirect: Option<String>,
     /// Set TTL
-    #[arg(long = "ttl")]
-    pub ttl: bool,
+    #[arg(long = "ttl", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub ttl: Option<bool>,
     /// Set IP ID
-    #[arg(long = "ipid")]
-    pub ipid: bool,
+    #[arg(long = "ipid", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub ipid: Option<bool>,
     /// Delete TCP Timestamp
-    #[arg(long = "tcpts")]
-    pub tcpts: bool,
+    #[arg(long = "tcpts", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub tcpts: Option<bool>,
     /// Set TCP Initial Window
-    #[arg(long = "tcpwin")]
-    pub tcpwin: bool,
+    #[arg(long = "tcpwin", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub tcpwin: Option<bool>,
     /// Block QUIC by dropping outbound UDP/443 traffic
-    #[arg(long = "block-quic")]
-    pub block_quic: bool,
+    #[arg(long = "block-quic", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub block_quic: Option<bool>,
     /// Set TTL (legacy flag, same as --ttl)
-    #[arg(long = "l3-rewrite-ttl")]
-    pub l3_rewrite_ttl: bool,
+    #[arg(long = "l3-rewrite-ttl", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub l3_rewrite_ttl: Option<bool>,
     /// Set the target TTL value (1-255)
     #[arg(long = "l3-rewrite-ttl-value")]
     pub l3_rewrite_ttl_value: Option<u8>,
     /// Set IP ID (legacy flag, same as --ipid)
-    #[arg(long = "l3-rewrite-ipid")]
-    pub l3_rewrite_ipid: bool,
+    #[arg(long = "l3-rewrite-ipid", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub l3_rewrite_ipid: Option<bool>,
     /// Delete TCP Timestamp (legacy flag, same as --tcpts)
-    #[arg(long = "l3-rewrite-tcpts")]
-    pub l3_rewrite_tcpts: bool,
+    #[arg(long = "l3-rewrite-tcpts", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub l3_rewrite_tcpts: Option<bool>,
     /// Set TCP Initial Window (legacy flag, same as --tcpwin)
-    #[arg(long = "l3-rewrite-tcpwin")]
-    pub l3_rewrite_tcpwin: bool,
+    #[arg(long = "l3-rewrite-tcpwin", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub l3_rewrite_tcpwin: Option<bool>,
     /// Enable BPF offloading for L3 rewrite (requires kernel support)
-    #[arg(long = "l3-rewrite-bpf-offload")]
-    pub l3_rewrite_bpf_offload: bool,
+    #[arg(long = "l3-rewrite-bpf-offload", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub l3_rewrite_bpf_offload: Option<bool>,
     /// Enable desync reorder
-    #[arg(long = "desync-reorder")]
-    pub desync_reorder: bool,
+    #[arg(long = "desync-reorder", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub desync_reorder: Option<bool>,
     /// Desync reorder bytes
     #[arg(long = "desync-reorder-bytes")]
     pub desync_reorder_bytes: Option<u64>,
@@ -114,8 +202,8 @@ pub struct Cli {
     #[arg(long = "desync-reorder-packets")]
     pub desync_reorder_packets: Option<u64>,
     /// Enable desync inject
-    #[arg(long = "desync-inject")]
-    pub desync_inject: bool,
+    #[arg(long = "desync-inject", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub desync_inject: Option<bool>,
     /// Desync inject TTL
     #[arg(long = "desync-inject-ttl")]
     pub desync_inject_ttl: Option<u8>,
@@ -123,8 +211,8 @@ pub struct Cli {
     #[arg(long = "desync-ports")]
     pub desync_ports: Option<String>,
     /// Enable HTTPS MitM
-    #[arg(long = "mitm")]
-    pub mitm: bool,
+    #[arg(long = "mitm", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub mitm: Option<bool>,
     /// MitM hostname list (comma-separated, supports wildcard * and :port suffix)
     #[arg(long = "mitm-hostname")]
     pub mitm_hostname: Option<String>,
@@ -138,11 +226,11 @@ pub struct Cli {
     #[arg(long = "mitm-ca-passphrase")]
     pub mitm_ca_passphrase: Option<String>,
     /// Skip server certificate verification in MitM
-    #[arg(long = "mitm-insecure-skip-verify")]
-    pub mitm_insecure_skip_verify: bool,
+    #[arg(long = "mitm-insecure-skip-verify", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub mitm_insecure_skip_verify: Option<bool>,
     /// Enable BPF offloading (requires kernel support)
-    #[arg(long = "bpf-offload")]
-    pub bpf_offload: bool,
+    #[arg(long = "bpf-offload", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub bpf_offload: Option<bool>,
 }
 
 const ENV_KEYS: &[(&str, &str)] = &[
@@ -256,7 +344,7 @@ impl Cli {
         if let Some(value) = self.desync_inject_ttl {
             settings.set_i64("desync.inject-ttl", i64::from(value));
         }
-        let bools: &[(&str, bool)] = &[
+        let bools: &[(&str, Option<bool>)] = &[
             ("user-agent-partial-replace", self.partial),
             ("include-lan-routes", self.include_lan_routes),
             ("ttl", self.ttl),
@@ -276,8 +364,8 @@ impl Cli {
             ("bpf-offload", self.bpf_offload),
         ];
         for (key, value) in bools {
-            if *value {
-                settings.set_bool(key, true);
+            if let Some(value) = value {
+                settings.set_bool(key, *value);
             }
         }
     }

@@ -1605,12 +1605,14 @@ dependencies = [
 name = "ua3f-cli"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "clap",
  "log",
  "tempfile",
  "tokio",
  "ua3f-api",
  "ua3f-core",
+ "ua3f-mitm",
  "ua3f-server",
 ]
 

@@ -47,11 +47,28 @@ fn parses_the_go_flag_surface() {
     assert_eq!(cli.ua.as_deref(), Some("MyUA"));
     assert_eq!(cli.rewrite_mode.as_deref(), Some("RULE"));
     assert_eq!(cli.api_server.as_deref(), Some("127.0.0.1:9090"));
-    assert!(cli.mitm);
+    assert_eq!(cli.mitm, Some(true));
     assert_eq!(cli.l3_rewrite_ttl_value, Some(42));
-    assert!(cli.desync_reorder);
-    assert!(cli.desync_inject);
-    assert!(cli.bpf_offload);
+    assert_eq!(cli.desync_reorder, Some(true));
+    assert_eq!(cli.desync_inject, Some(true));
+    assert_eq!(cli.bpf_offload, Some(true));
+}
+
+#[test]
+fn bool_flags_accept_explicit_false_like_cobra() {
+    // Cobra allows `--flag=false`; clap needs `Option<bool>` + Set action.
+    let cli = Cli::try_parse_from([
+        "ua3f",
+        "--mitm=false",
+        "--bpf-offload=false",
+        "--partial=false",
+        "--ttl",
+    ])
+    .expect("parse");
+    assert_eq!(cli.mitm, Some(false));
+    assert_eq!(cli.bpf_offload, Some(false));
+    assert_eq!(cli.partial, Some(false));
+    assert_eq!(cli.ttl, Some(true));
 }
 
 #[test]

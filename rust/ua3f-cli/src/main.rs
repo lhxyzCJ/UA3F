@@ -11,7 +11,7 @@ use ua3f_core::daemon::daemon_setup;
 use ua3f_core::log::{log_header, set_log_conf};
 use ua3f_server::server::{new_desync_server, new_netlink_server, new_server};
 
-use ua3f_cli::cli::{generate_template, Cli, APP_VERSION};
+use ua3f_cli::cli::{generate_template, run_cert_command, Cli, Commands, APP_VERSION};
 
 #[tokio::main]
 async fn main() {
@@ -27,11 +27,18 @@ async fn run(cli: Cli) -> Result<(), String> {
     // Go's `initConfig` runs before the version/generate-config handling, so a
     // configured-but-unreadable file fails even for `-v`.
     let cfg = cli.config().map_err(|error| error.to_string())?;
-    if cli.version {
+    if let Some(command) = &cli.command {
+        match command {
+            Commands::Cert { command } => {
+                return run_cert_command(command);
+            }
+        }
+    }
+    if cli.version.unwrap_or(false) {
         println!("UA3F version {APP_VERSION}");
         return Ok(());
     }
-    if cli.generate_config {
+    if cli.generate_config.unwrap_or(false) {
         return generate_template().map_err(|error| error.to_string());
     }
 

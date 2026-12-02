@@ -783,10 +783,19 @@ mod tests {
 
     #[test]
     fn resolve_domains_deduplicates() {
+        // `localhost` may resolve to 127.0.0.1, ::1, or both depending on
+        // /etc/hosts and nsswitch; the Go original accepts all of them too.
         let (v4, v6) = resolve_domains(&["localhost", "localhost", "invalid.invalid"]);
-        assert!(!v4.is_empty());
-        assert!(v6.is_empty());
-        assert_eq!(v4, vec!["127.0.0.1".to_string()]);
+        assert!(v4.iter().any(|ip| ip == "127.0.0.1"));
+        assert!(v6.iter().all(|ip| ip == "::1"));
+        let mut unique = v4.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(v4, unique);
+        let mut unique = v6.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(v6, unique);
     }
 
     #[test]
