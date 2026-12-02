@@ -48,7 +48,7 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 1 | `internal/common/` | 976 | `ua3f-core::common` | [x] |
 | 1 | `internal/daemon/` | 188 | `ua3f-core::daemon` | [x] |
 | 1 | `internal/log/` | 261 | `ua3f-core::log` | [x] |
-| 2 | `internal/mitm/` | 356 | `ua3f-mitm::mitm` | [ ] |
+| 2 | `internal/mitm/` | 356 | `ua3f-mitm::mitm` | [x] CA/cert cache/hostname filter/TLS middleman (`openssl` PKCS#12 + `rustls`); prelude replay (DECISIONS A18) |
 | 2 | `internal/netfilter/` | 758 | `ua3f-netfilter::netfilter` | [ ] |
 | 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [x] raw HTTP response written through `ConnLink::write_l`; cross-host `REDIRECT-HEADER` deferred (DECISIONS A15) |
 | 2 | `internal/statistics/` | 432 | `ua3f-core::statistics` | [x] |
@@ -79,8 +79,9 @@ sniff, common, log, daemon, statistics, header/body/redirect actions and the
 action factories, all matchers, the rule engine, the Direct/Global/Rule/Packet
 rewriters, and the HTTP API server). The `internal/bpf` units stay deferred
 until a clang/aya toolchain is available; cross-host `REDIRECT-HEADER` is
-deferred (DECISIONS A15). Next: wave 2 `mitm`/`netfilter` and wave 5
-`server/base`.
+deferred (DECISIONS A15). The MitM unit is ported and tested end to end
+(handshake interception over duplex streams). Next: wave 2 `netfilter` and
+wave 5 `server/base`.
 
 ## Go → Rust dependency replacements
 

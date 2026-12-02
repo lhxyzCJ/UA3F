@@ -233,3 +233,26 @@ builds it from the same settings sources), replacing the global viper reload.
 upgrades, otherwise a chunked `text/plain` body (Go's two paths); the blocking
 `std::sync::mpsc` receiver is drained on a `spawn_blocking` thread into a
 tokio channel.
+
+## A18. MitM: `openssl` for certificates, `rustls` for TLS
+
+The Go unit uses `crypto/tls` plus `go-pkcs12` and the standard `crypto/x509`
+builder. The Rust port splits the two concerns:
+
+- `openssl` builds and parses the CA (`GenerateCA`/`LoadCA`/`EncodeP12`/
+  `CertPEM`) and signs per-host leaf certificates, matching the Go extension
+  set (BasicConstraints CA, KeyUsage, SAN DNS/IP, AuthorityKeyIdentifier).
+  `openssl` is already a native dependency of the workspace, and it is the
+  only mature crate that both parses PKCS#12 and signs X.509 certificates.
+- `rustls`/`tokio-rustls` terminate and originate TLS. The CA-signed leaves
+  are fed to `ServerConfig::builder().with_no_client_auth().with_single_cert`
+  and cached as `Arc<ServerConfig>` per hostname. The upstream side uses a
+  `ClientConfig` built from the system trust store, or a custom
+  `ServerCertVerifier` that accepts everything when `insecure-skip-verify` is
+  set (the Go `InsecureSkipVerify` flag).
+
+`MiddleMan::handle_tls` replays the bytes consumed during ClientHello sniffing
+through `PrefixedStream` before handing the stream to the TLS acceptor, which
+mirrors Go's `bufio.Reader` prelude handling. The intercepted streams are
+`Box<dyn ConnStream>` so the server layer can replace the connection's
+plaintext sides exactly like Go replaces `ConnLink.LConn`/`RConn`.
