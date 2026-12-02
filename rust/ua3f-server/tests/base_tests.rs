@@ -989,6 +989,152 @@ impl ua3f_core::common::Rewriter for RecordingRewriter {
     }
 }
 
+async fn read_until_contains(stream: &mut DuplexStream, needle: &[u8]) -> Vec<u8> {
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        if received
+            .windows(needle.len())
+            .any(|window| window == needle)
+        {
+            return received;
+        }
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return received,
+            Ok(Ok(read)) => received.extend_from_slice(&buffer[..read]),
+        }
+    }
+}
+
+#[tokio::test]
+async fn expect_continue_answers_after_rules_and_forwards_the_body() {
+    let cfg = Config {
+        rewrite_mode: RewriteMode::Rule,
+        ..Default::default()
+    };
+    let server = build_server(cfg).await;
+    let (mut client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let (middle_server, mut upstream_side) = tokio::io::duplex(64 * 1024);
+
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TestStream(middle_server)),
+                "127.0.0.1:1111".to_string(),
+                "127.0.0.1:2222".to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    client_side
+        .write_all(
+            b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+        )
+        .await
+        .expect("write headers");
+    let interim = read_until_contains(&mut client_side, b"\r\n\r\n").await;
+    assert_eq!(
+        interim, b"HTTP/1.1 100 Continue\r\n\r\n",
+        "base mode must answer 100-continue before reading the body"
+    );
+
+    client_side.write_all(b"hello").await.expect("write body");
+
+    let head = read_until_contains(&mut upstream_side, b"\r\n\r\n").await;
+    let head_text = String::from_utf8_lossy(&head).to_lowercase();
+    assert!(
+        head_text.starts_with("post /submit http/1.1"),
+        "{head_text}"
+    );
+    assert!(
+        !head_text.contains("expect:"),
+        "Expect must be removed before forwarding: {head_text}"
+    );
+    assert!(
+        head_text.contains("content-length: 5"),
+        "framing must be preserved: {head_text}"
+    );
+    let body = read_until_contains(&mut upstream_side, b"hello").await;
+    assert!(
+        head.windows(5).any(|window| window == b"hello")
+            || body.windows(5).any(|window| window == b"hello"),
+        "upstream did not receive the body: {:?}",
+        String::from_utf8_lossy(&body)
+    );
+
+    upstream_side
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .expect("write response");
+    let response = read_until_contains(&mut client_side, b"ok").await;
+    assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+    drop(client_side);
+    drop(upstream_side);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+}
+
+#[tokio::test]
+async fn expect_continue_reject_gets_no_interim_response() {
+    let cfg = Config {
+        rewrite_mode: RewriteMode::Rule,
+        header_rules: vec![Rule {
+            rewrite_direction: "REQUEST".to_string(),
+            ..rule("HEADER-KEYWORD", "User-Agent", "curl", "REJECT")
+        }],
+        ..Default::default()
+    };
+    let server = build_server(cfg).await;
+    let (mut client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let (middle_server, mut upstream_side) = tokio::io::duplex(64 * 1024);
+
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TestStream(middle_server)),
+                "127.0.0.1:1111".to_string(),
+                "127.0.0.1:2222".to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    client_side
+        .write_all(
+            b"POST /submit HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/8.0\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+        )
+        .await
+        .expect("write headers");
+
+    let mut buffer = [0u8; 128];
+    let first = tokio::time::timeout(Duration::from_millis(400), client_side.read(&mut buffer))
+        .await
+        .expect("Reject must not block behind a body read");
+    match first {
+        Ok(0) | Err(_) => {}
+        Ok(read) => assert!(
+            !buffer[..read].starts_with(b"HTTP/1.1 100"),
+            "Reject must not receive a 100 Continue: {:?}",
+            String::from_utf8_lossy(&buffer[..read])
+        ),
+    }
+
+    let mut upstream_buffer = [0u8; 128];
+    let upstream_read = tokio::time::timeout(
+        Duration::from_millis(300),
+        upstream_side.read(&mut upstream_buffer),
+    )
+    .await;
+    if let Ok(Ok(read)) = upstream_read {
+        assert_eq!(read, 0, "Rejected request must not reach the upstream");
+    }
+    drop(client_side);
+    drop(upstream_side);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+}
+
 #[tokio::test]
 async fn mitm_request_is_https_and_records_https_protocol() {
     let ca = Arc::new(Ca::generate().expect("ca"));

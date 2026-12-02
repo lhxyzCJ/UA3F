@@ -370,15 +370,32 @@ impl<S: AsyncRead + Unpin> Http1Reader<S> {
 
     /// Reads until end of stream.
     pub async fn read_to_end(&mut self) -> Result<Vec<u8>, Http1Error> {
+        self.read_to_end_bounded(usize::MAX).await
+    }
+
+    /// Reads until end of stream, refusing to grow the result beyond `max`
+    /// bytes. The limit is checked **before** each extension, so a malicious
+    /// endless stream fails with [`Http1Error::BodyTooLarge`] without an
+    /// unbounded allocation.
+    pub async fn read_to_end_bounded(&mut self, max: usize) -> Result<Vec<u8>, Http1Error> {
         let mut out = Vec::new();
         loop {
             if self.buffered_len() > 0 {
+                let available = self.buffered_len();
+                let remaining = max.saturating_sub(out.len());
+                if available > remaining {
+                    return Err(Http1Error::BodyTooLarge);
+                }
                 let buffered = self.buffered().to_vec();
                 out.extend_from_slice(&buffered);
                 self.consume(buffered.len());
             }
-            if self.fill().await? == 0 {
+            let read = self.fill().await?;
+            if read == 0 {
                 return Ok(out);
+            }
+            if out.len().saturating_add(read) > max {
+                return Err(Http1Error::BodyTooLarge);
             }
         }
     }
@@ -403,23 +420,287 @@ struct ResponseHead {
     headers: HeaderMap,
 }
 
-/// Body framing derived from the message headers (`net/http/transfer.go`).
-struct BodyPlan {
-    chunked: bool,
-    content_length: i64,
-    body_allowed: bool,
-    is_head: bool,
-    trailers: HeaderMap,
-    close: bool,
-    close_delimited: bool,
+/// How the body of a parsed HTTP/1.x message is delimited on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyFraming {
+    /// No body framing header (no body, or a bodyless status/HEAD response).
+    None,
+    /// Exactly this many bytes follow the head.
+    ContentLength(u64),
+    /// Raw chunked transfer encoding, including the final chunk and trailers.
+    Chunked,
+    /// The body runs until the peer closes the connection.
+    CloseDelimited,
 }
 
-struct BodyRead {
-    body: Option<Vec<u8>>,
-    chunked: bool,
-    trailers: HeaderMap,
-    close: bool,
-    close_delimited: bool,
+/// Body framing derived from the message headers (`net/http/transfer.go`).
+///
+/// A head can be parsed with [`read_request_head`]/[`read_response_head`]
+/// without consuming the body. The plan then drives either the buffered
+/// [`BodyPlan::read_buffered`] path (used when a body rule may modify the
+/// message) or the streaming [`BodyPlan::stream`] path (pass-through).
+#[derive(Debug, Clone)]
+pub struct BodyPlan {
+    /// Wire framing of the body.
+    pub framing: BodyFraming,
+    /// Whether the message may carry a body at all (false for HEAD and
+    /// 1xx/204/304 responses).
+    pub body_allowed: bool,
+    /// The message answers a HEAD request.
+    pub is_head: bool,
+    /// Declared chunked trailer names, seeded with empty values.
+    pub trailers: HeaderMap,
+    /// `http.Request.Close` / `http.Response.Close`.
+    pub close: bool,
+    /// The body is delimited by connection close.
+    pub close_delimited: bool,
+}
+
+impl BodyPlan {
+    /// Whether the body uses chunked framing.
+    pub fn chunked(&self) -> bool {
+        matches!(self.framing, BodyFraming::Chunked)
+    }
+
+    /// Whether a body is framed on the wire (a HEAD/bodyless message has
+    /// none even when the headers advertise a length).
+    pub fn has_body(&self) -> bool {
+        if self.is_head || !self.body_allowed {
+            return false;
+        }
+        match self.framing {
+            BodyFraming::ContentLength(length) => length > 0,
+            BodyFraming::Chunked | BodyFraming::CloseDelimited => true,
+            BodyFraming::None => false,
+        }
+    }
+
+    /// Buffers the whole body (bounded by [`MAX_BODY_BYTES`]). Used by the
+    /// rule paths that may inspect or replace the body.
+    pub async fn read_buffered<S: AsyncRead + Unpin>(
+        self,
+        reader: &mut Http1Reader<S>,
+    ) -> Result<BufferedBody, Http1Error> {
+        let mut result = BufferedBody {
+            body: None,
+            chunked: matches!(self.framing, BodyFraming::Chunked),
+            trailers: self.trailers.clone(),
+            close: self.close,
+            close_delimited: self.close_delimited,
+        };
+        if self.is_head || !self.body_allowed {
+            return Ok(result);
+        }
+        match self.framing {
+            BodyFraming::Chunked => {
+                let (body, trailers) = reader.read_chunked_with_trailers(self.trailers).await?;
+                result.body = Some(body);
+                result.trailers = trailers;
+            }
+            BodyFraming::ContentLength(0) | BodyFraming::None => {}
+            BodyFraming::ContentLength(length) => {
+                let length = usize::try_from(length).map_err(|_| Http1Error::BodyTooLarge)?;
+                if length > MAX_BODY_BYTES {
+                    return Err(Http1Error::BodyTooLarge);
+                }
+                result.body = Some(reader.read_exact_bytes(length).await?);
+            }
+            BodyFraming::CloseDelimited => {
+                result.body = Some(reader.read_to_end_bounded(MAX_BODY_BYTES).await?);
+                result.close = true;
+                result.close_delimited = true;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Streams the body without buffering it. Each call to
+    /// [`BodyReader::next_chunk`] returns the next slice of wire bytes,
+    /// preserving the original framing (chunk-size lines and trailers are
+    /// copied verbatim).
+    pub fn stream<'a, S>(self, reader: &'a mut Http1Reader<S>) -> BodyReader<'a, S> {
+        let state = if self.is_head
+            || !self.body_allowed
+            || matches!(self.framing, BodyFraming::None)
+            || matches!(self.framing, BodyFraming::ContentLength(0))
+        {
+            BodyState::Done
+        } else {
+            match self.framing {
+                BodyFraming::ContentLength(length) => BodyState::Remaining(length),
+                BodyFraming::Chunked => BodyState::ChunkSize,
+                BodyFraming::CloseDelimited => BodyState::UntilEof,
+                BodyFraming::None => BodyState::Done,
+            }
+        };
+        BodyReader {
+            reader,
+            state,
+            excess: 0,
+        }
+    }
+}
+
+/// Body bytes materialised by [`BodyPlan::read_buffered`].
+#[derive(Debug, Clone)]
+pub struct BufferedBody {
+    pub body: Option<Vec<u8>>,
+    pub chunked: bool,
+    pub trailers: HeaderMap,
+    pub close: bool,
+    pub close_delimited: bool,
+}
+
+enum BodyState {
+    Done,
+    Remaining(u64),
+    ChunkSize,
+    ChunkData(u64),
+    ChunkCrlf,
+    Trailers { bytes_read: usize },
+    UntilEof,
+}
+
+/// Incremental body reader that preserves the incoming wire framing.
+///
+/// The returned byte slices can be written to the peer verbatim: a chunked
+/// body keeps its original chunk-size lines and trailers, a Content-Length
+/// body yields exactly that many bytes, and a close-delimited body yields
+/// bytes until EOF.
+pub struct BodyReader<'a, S> {
+    reader: &'a mut Http1Reader<S>,
+    state: BodyState,
+    excess: i64,
+}
+
+impl<S: AsyncRead + Unpin> BodyReader<'_, S> {
+    /// Returns the next slice of body bytes, or `None` when the body is
+    /// complete. `Ok(Some(bytes))` is always non-empty.
+    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, Http1Error> {
+        loop {
+            match self.state {
+                BodyState::Done => return Ok(None),
+                BodyState::Remaining(remaining) => {
+                    if remaining == 0 {
+                        self.state = BodyState::Done;
+                        return Ok(None);
+                    }
+                    let take = remaining.min(16 * 1024) as usize;
+                    let chunk = self.reader.read_exact_bytes(take).await?;
+                    let remaining = remaining - chunk.len() as u64;
+                    if remaining == 0 {
+                        self.state = BodyState::Done;
+                    } else {
+                        self.state = BodyState::Remaining(remaining);
+                    }
+                    return Ok(Some(chunk));
+                }
+                BodyState::ChunkSize => {
+                    let line = self.reader.read_chunk_line(CHUNK_LINE_BYTES - 2).await?;
+                    self.excess = self.excess.saturating_add(line.len() as i64 + 2);
+                    let trimmed = trim_ows_end(&line);
+                    let size_part = match trimmed.iter().position(|&byte| byte == b';') {
+                        Some(index) => &trimmed[..index],
+                        None => trimmed,
+                    };
+                    let size = parse_chunk_size(size_part)?;
+                    let size_i64 = i64::try_from(size).unwrap_or(i64::MAX);
+                    self.excess = self
+                        .excess
+                        .saturating_sub(16 + size_i64.saturating_mul(2))
+                        .max(0);
+                    if self.excess > CHUNK_OVERHEAD_LIMIT {
+                        return Err(Http1Error::InvalidChunked(
+                            "chunked encoding contains too much non-data".to_string(),
+                        ));
+                    }
+                    let mut raw = line;
+                    raw.extend_from_slice(b"\r\n");
+                    if size == 0 {
+                        self.state = BodyState::Trailers { bytes_read: 0 };
+                    } else {
+                        self.state = BodyState::ChunkData(size);
+                    }
+                    return Ok(Some(raw));
+                }
+                BodyState::ChunkData(remaining) => {
+                    let take = remaining.min(16 * 1024) as usize;
+                    let chunk = self.reader.read_exact_bytes(take).await?;
+                    let remaining = remaining - chunk.len() as u64;
+                    if remaining == 0 {
+                        self.state = BodyState::ChunkCrlf;
+                    } else {
+                        self.state = BodyState::ChunkData(remaining);
+                    }
+                    return Ok(Some(chunk));
+                }
+                BodyState::ChunkCrlf => {
+                    let terminator = self.reader.read_exact_bytes(2).await?;
+                    if terminator != b"\r\n" {
+                        return Err(Http1Error::InvalidChunked(
+                            "malformed chunked encoding".to_string(),
+                        ));
+                    }
+                    self.state = BodyState::ChunkSize;
+                    return Ok(Some(terminator));
+                }
+                BodyState::Trailers { mut bytes_read } => {
+                    let line = self.reader.read_chunk_line(CHUNK_LINE_BYTES - 2).await?;
+                    bytes_read = bytes_read.saturating_add(line.len() + 2);
+                    if bytes_read > MAX_TRAILER_BYTES {
+                        return Err(Http1Error::InvalidChunked(
+                            "suspiciously long trailer after chunked body".to_string(),
+                        ));
+                    }
+                    if line.is_empty() {
+                        self.state = BodyState::Done;
+                        return Ok(Some(b"\r\n".to_vec()));
+                    }
+                    if let Some(colon) = line.iter().position(|&byte| byte == b':') {
+                        let name =
+                            HeaderName::from_bytes(trim_ows(&line[..colon])).map_err(|error| {
+                                Http1Error::Parse(format!("invalid trailer name: {error}"))
+                            })?;
+                        if is_forbidden_trailer_name(&name) {
+                            return Err(Http1Error::Parse(format!("bad trailer key: {name}")));
+                        }
+                        HeaderValue::from_bytes(trim_ows(&line[colon + 1..])).map_err(|error| {
+                            Http1Error::Parse(format!("invalid trailer value: {error}"))
+                        })?;
+                    } else {
+                        return Err(Http1Error::Parse("malformed trailer line".to_string()));
+                    }
+                    self.state = BodyState::Trailers { bytes_read };
+                    let mut raw = line;
+                    raw.extend_from_slice(b"\r\n");
+                    return Ok(Some(raw));
+                }
+                BodyState::UntilEof => {
+                    if self.reader.buffered_len() > 0 {
+                        let buffered = self.reader.buffered().to_vec();
+                        self.reader.consume(buffered.len());
+                        return Ok(Some(buffered));
+                    }
+                    if self.reader.fill().await? == 0 {
+                        self.state = BodyState::Done;
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes the whole body to `writer`, flushing after every slice.
+    pub async fn copy_to<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+    ) -> Result<(), Http1Error> {
+        while let Some(chunk) = self.next_chunk().await? {
+            writer.write_all(&chunk).await?;
+            writer.flush().await?;
+        }
+        Ok(())
+    }
 }
 
 /// Reads one request head (or `None` when the connection ended cleanly).
@@ -435,17 +716,32 @@ async fn read_request_head_parts<S: AsyncRead + Unpin>(
     Ok(Some(parse_request_head(&head)?))
 }
 
+fn request_from_head(head: RequestHead, headers: HeaderMap) -> HttpRequest {
+    let RequestHead {
+        method,
+        uri,
+        version,
+        host,
+        ..
+    } = head;
+    let mut request = HttpRequest::new(method, uri);
+    request.version = version;
+    request.headers = headers;
+    request.host = host;
+    request
+}
+
 async fn request_from_parts<S: AsyncRead + Unpin>(
     reader: &mut Http1Reader<S>,
     head: RequestHead,
 ) -> Result<HttpRequest, Http1Error> {
-    let mut headers = head.headers;
-    let plan = prepare_headers(&mut headers, false, None, false, head.major, head.minor)?;
-    let body = read_body(reader, plan).await?;
-    let mut request = HttpRequest::new(head.method, head.uri);
-    request.version = head.version;
-    request.headers = headers;
-    request.host = head.host;
+    let major = head.major;
+    let minor = head.minor;
+    let mut head = head;
+    let mut headers = std::mem::take(&mut head.headers);
+    let plan = prepare_headers(&mut headers, false, None, false, major, minor)?;
+    let mut request = request_from_head(head, headers);
+    let body = plan.clone().read_buffered(reader).await?;
     request.body = body.body;
     request.chunked = body.chunked;
     request.trailers = body.trailers;
@@ -463,6 +759,90 @@ pub async fn read_request<S: AsyncRead + Unpin>(
     Ok(Some(request_from_parts(reader, head).await?))
 }
 
+/// Reads one request head without consuming its body and returns the body
+/// plan. Used for streaming pass-through and `Expect: 100-continue`.
+pub async fn read_request_head<S: AsyncRead + Unpin>(
+    reader: &mut Http1Reader<S>,
+) -> Result<Option<(HttpRequest, BodyPlan)>, Http1Error> {
+    let Some(head) = read_request_head_parts(reader).await? else {
+        return Ok(None);
+    };
+    let major = head.major;
+    let minor = head.minor;
+    let mut head = head;
+    let mut headers = std::mem::take(&mut head.headers);
+    let plan = prepare_headers(&mut headers, false, None, false, major, minor)?;
+    let mut request = request_from_head(head, headers);
+    request.chunked = plan.chunked();
+    request.trailers = plan.trailers.clone();
+    request.close = plan.close;
+    Ok(Some((request, plan)))
+}
+
+/// Reads one response head without consuming its body and returns the body
+/// plan.
+pub async fn read_response_head<S: AsyncRead + Unpin>(
+    reader: &mut Http1Reader<S>,
+    is_head: bool,
+) -> Result<(HttpResponse, BodyPlan), Http1Error> {
+    let head = reader.read_head().await?;
+    let ResponseHead {
+        status,
+        status_text,
+        version,
+        major,
+        minor,
+        mut headers,
+    } = parse_response_head(&head)?;
+    let plan = prepare_headers(&mut headers, true, Some(status), is_head, major, minor)?;
+    let mut response = HttpResponse::new(status);
+    response.status_text = status_text;
+    response.version = version;
+    response.headers = headers;
+    response.chunked = plan.chunked();
+    response.trailers = plan.trailers.clone();
+    response.close = plan.close;
+    response.close_delimited = plan.close_delimited;
+    response.is_head = is_head;
+    Ok((response, plan))
+}
+
+/// Reads one HTTP response, including its buffered body.
+pub async fn read_response<S: AsyncRead + Unpin>(
+    reader: &mut Http1Reader<S>,
+    is_head: bool,
+) -> Result<HttpResponse, Http1Error> {
+    let (mut response, plan) = read_response_head(reader, is_head).await?;
+    let body = plan.read_buffered(reader).await?;
+    response.body = body.body;
+    response.chunked = body.chunked;
+    response.trailers = body.trailers;
+    response.close = body.close;
+    response.close_delimited = body.close_delimited;
+    Ok(response)
+}
+
+/// Answers `Expect: 100-continue` for an already parsed request head. Only
+/// HTTP/1.1 messages with a framed body get an interim response; `Expect` is
+/// removed so the upstream does not perform its own handshake.
+pub fn should_send_continue(request: &HttpRequest, plan: &BodyPlan) -> bool {
+    request.version == Version::HTTP_11
+        && plan.has_body()
+        && request
+            .headers
+            .get(http::header::EXPECT)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("100-continue"))
+            })
+            .unwrap_or(false)
+}
+
+/// Serialized `HTTP/1.1 100 Continue` interim response.
+pub const CONTINUE_RESPONSE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
 /// Reads one HTTP request, answering `Expect: 100-continue` before reading the
 /// body (Go's `http.Server`/`Transport` do this; without it a client that
 /// waits for the interim response would deadlock the proxy).
@@ -474,57 +854,20 @@ where
     S: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let Some(head) = read_request_head_parts(reader).await? else {
+    let Some((mut request, plan)) = read_request_head(reader).await? else {
         return Ok(None);
     };
-    let expect_continue = head
-        .headers
-        .get(http::header::EXPECT)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("100-continue"))
-        })
-        .unwrap_or(false);
-    let has_body = head.headers.contains_key(http::header::CONTENT_LENGTH)
-        || head.headers.contains_key(http::header::TRANSFER_ENCODING);
-    let mut head = head;
-    if expect_continue && has_body {
-        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    if should_send_continue(&request, &plan) {
+        writer.write_all(CONTINUE_RESPONSE).await?;
         writer.flush().await?;
-        head.headers.remove(http::header::EXPECT);
+        request.headers.remove(http::header::EXPECT);
     }
-    Ok(Some(request_from_parts(reader, head).await?))
-}
-
-/// Reads one HTTP response.
-pub async fn read_response<S: AsyncRead + Unpin>(
-    reader: &mut Http1Reader<S>,
-    is_head: bool,
-) -> Result<HttpResponse, Http1Error> {
-    let head = reader.read_head().await?;
-    let ResponseHead {
-        status,
-        status_text,
-        version,
-        major,
-        minor,
-        mut headers,
-    } = parse_response_head(&head)?;
-    let plan = prepare_headers(&mut headers, true, Some(status), is_head, major, minor)?;
-    let body = read_body(reader, plan).await?;
-    let mut response = HttpResponse::new(status);
-    response.status_text = status_text;
-    response.version = version;
-    response.headers = headers;
-    response.body = body.body;
-    response.chunked = body.chunked;
-    response.trailers = body.trailers;
-    response.close = body.close;
-    response.close_delimited = body.close_delimited;
-    response.is_head = is_head;
-    Ok(response)
+    let body = plan.read_buffered(reader).await?;
+    request.body = body.body;
+    request.chunked = body.chunked;
+    request.trailers = body.trailers;
+    request.close = body.close;
+    Ok(Some(request))
 }
 
 /// Writes one HTTP request.
@@ -800,8 +1143,7 @@ fn prepare_headers(
     let chunked = parse_transfer_encoding(headers, at_least_http_11)?;
 
     let mut plan = BodyPlan {
-        chunked,
-        content_length: -1,
+        framing: BodyFraming::None,
         body_allowed: true,
         is_head,
         trailers: HeaderMap::new(),
@@ -812,10 +1154,10 @@ fn prepare_headers(
     if !is_response {
         if chunked {
             headers.remove(http::header::CONTENT_LENGTH);
-            plan.content_length = -1;
+            plan.framing = BodyFraming::Chunked;
             plan.trailers = fix_trailer(headers, true)?;
-        } else {
-            plan.content_length = content_length.map(|value| value as i64).unwrap_or(0);
+        } else if let Some(value) = content_length {
+            plan.framing = BodyFraming::ContentLength(value);
         }
         return Ok(plan);
     }
@@ -825,75 +1167,38 @@ fn prepare_headers(
     if is_head {
         // `readTransfer` special-cases HEAD: Content-Length (if any) is
         // retained, and chunked framing is kept as declared.
-        plan.content_length = content_length.map(|value| value as i64).unwrap_or(-1);
+        if chunked {
+            plan.framing = BodyFraming::Chunked;
+        } else if let Some(value) = content_length {
+            plan.framing = BodyFraming::ContentLength(value);
+        }
         plan.trailers = fix_trailer(headers, chunked)?;
         return Ok(plan);
     }
     if !plan.body_allowed {
         // 1xx/204/304: fixLength returns before the chunked CL deletion, so a
         // Content-Length header stays in the map (but is suppressed on write).
-        plan.content_length = 0;
+        if chunked {
+            plan.framing = BodyFraming::Chunked;
+        }
         plan.trailers = fix_trailer(headers, chunked)?;
         return Ok(plan);
     }
     if chunked {
         headers.remove(http::header::CONTENT_LENGTH);
-        plan.content_length = -1;
+        plan.framing = BodyFraming::Chunked;
         plan.trailers = fix_trailer(headers, true)?;
         return Ok(plan);
     }
     if let Some(value) = content_length {
-        plan.content_length = value as i64;
+        plan.framing = BodyFraming::ContentLength(value);
         return Ok(plan);
     }
     // Response without Content-Length or chunked framing: close-delimited.
-    plan.content_length = -1;
+    plan.framing = BodyFraming::CloseDelimited;
     plan.close = true;
     plan.close_delimited = true;
     Ok(plan)
-}
-
-async fn read_body<S: AsyncRead + Unpin>(
-    reader: &mut Http1Reader<S>,
-    plan: BodyPlan,
-) -> Result<BodyRead, Http1Error> {
-    let mut result = BodyRead {
-        body: None,
-        chunked: plan.chunked,
-        trailers: plan.trailers.clone(),
-        close: plan.close,
-        close_delimited: plan.close_delimited,
-    };
-    if plan.is_head || !plan.body_allowed {
-        // Go installs `NoBody` for HEAD/bodyless statuses without consuming
-        // the wire framing.
-        return Ok(result);
-    }
-    if plan.chunked {
-        let (body, trailers) = reader.read_chunked_with_trailers(plan.trailers).await?;
-        result.body = Some(body);
-        result.trailers = trailers;
-        return Ok(result);
-    }
-    if plan.content_length == 0 {
-        return Ok(result);
-    }
-    if plan.content_length > 0 {
-        result.body = Some(
-            reader
-                .read_exact_bytes(plan.content_length as usize)
-                .await?,
-        );
-        return Ok(result);
-    }
-    // Requests without framing have no body; responses are close-delimited.
-    result.body = Some(reader.read_to_end().await?);
-    if result.body.as_ref().map(Vec::len).unwrap_or(0) > MAX_BODY_BYTES {
-        return Err(Http1Error::BodyTooLarge);
-    }
-    result.close = true;
-    result.close_delimited = true;
-    Ok(result)
 }
 
 /// Serializes one HTTP request (synchronous variant of [`write_request`]).
@@ -903,6 +1208,21 @@ async fn read_body<S: AsyncRead + Unpin>(
 /// remaining headers sorted by canonical name. Requests are always written as
 /// `HTTP/1.1`, regardless of the parsed version.
 pub fn serialize_request(request: &HttpRequest) -> Vec<u8> {
+    serialize_request_with_body(request, None)
+}
+
+/// Serializes only a request head, preserving the incoming body framing
+/// described by `plan`. Used by the streaming pass-through paths; the body
+/// bytes are copied separately by [`BodyPlan::stream`].
+///
+/// Unlike [`serialize_request`], a bodyless `GET` keeps no framing header and
+/// a `Content-Length` from the wire is preserved instead of being recomputed
+/// from a buffered body.
+pub fn serialize_request_head(request: &HttpRequest, plan: &BodyPlan) -> Vec<u8> {
+    serialize_request_with_body(request, Some(plan))
+}
+
+fn serialize_request_with_body(request: &HttpRequest, plan: Option<&BodyPlan>) -> Vec<u8> {
     let mut head = Vec::with_capacity(256);
     head.extend_from_slice(request.method.as_str().as_bytes());
     head.push(b' ');
@@ -929,13 +1249,27 @@ pub fn serialize_request(request: &HttpRequest) -> Vec<u8> {
         }
     }
 
-    let chunked = request.chunked || !request.trailers.is_empty();
+    let (chunked, content_length, trailers) = match plan {
+        None => {
+            let chunked = request.chunked || !request.trailers.is_empty();
+            (
+                chunked,
+                request_content_length(request, chunked),
+                &request.trailers,
+            )
+        }
+        Some(plan) => (
+            plan.chunked(),
+            plan_request_content_length(request, plan),
+            &plan.trailers,
+        ),
+    };
     if request.close && !header_has_token(&request.headers, &http::header::CONNECTION, "close") {
         append_header(&mut head, "Connection", b"close");
     }
     if chunked {
         append_header(&mut head, "Transfer-Encoding", b"chunked");
-    } else if let Some(length) = request_content_length(request, chunked) {
+    } else if let Some(length) = content_length {
         append_header(&mut head, "Content-Length", length.to_string().as_bytes());
     }
 
@@ -950,15 +1284,47 @@ pub fn serialize_request(request: &HttpRequest) -> Vec<u8> {
         append_header(&mut head, &name, &value);
     }
     if chunked {
-        append_trailer_names(&mut head, &request.trailers);
+        append_trailer_names(&mut head, trailers);
     }
     head.extend_from_slice(b"\r\n");
-    if chunked {
-        append_chunked_body(&mut head, request.body.as_deref(), &request.trailers);
-    } else if let Some(body) = &request.body {
-        head.extend_from_slice(body);
+    if plan.is_none() {
+        if chunked {
+            append_chunked_body(&mut head, request.body.as_deref(), &request.trailers);
+        } else if let Some(body) = &request.body {
+            head.extend_from_slice(body);
+        }
     }
     head
+}
+
+/// Go's `shouldSendContentLength` for a pass-through head: a non-zero length
+/// is always forwarded; an explicit zero is only written for POST/PUT/PATCH.
+fn plan_request_content_length(request: &HttpRequest, plan: &BodyPlan) -> Option<usize> {
+    match plan.framing {
+        BodyFraming::ContentLength(length) => {
+            if length > 0 {
+                usize::try_from(length).ok()
+            } else if request.method == Method::POST
+                || request.method == Method::PUT
+                || request.method == Method::PATCH
+            {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        BodyFraming::None => {
+            if request.method == Method::POST
+                || request.method == Method::PUT
+                || request.method == Method::PATCH
+            {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        BodyFraming::Chunked | BodyFraming::CloseDelimited => None,
+    }
 }
 
 /// Go's `shouldSendContentLength` for buffered requests: a body always gets a
@@ -1048,6 +1414,58 @@ pub enum ResponseFraming {
 /// Serializes one HTTP response (synchronous variant of [`write_response`]).
 pub fn serialize_response(response: &HttpResponse) -> Vec<u8> {
     serialize_response_with_framing(response, ResponseFraming::Auto)
+}
+
+/// Serializes only a response head, preserving the incoming body framing
+/// described by `plan`. The caller must copy the body bytes separately with
+/// [`BodyPlan::stream`] (chunked bodies include their final chunk/trailers).
+pub fn serialize_response_head(response: &HttpResponse, plan: &BodyPlan) -> Vec<u8> {
+    let mut head = Vec::with_capacity(256);
+    head.extend_from_slice(version_str(response.version).as_bytes());
+    head.push(b' ');
+    head.extend_from_slice(response.status.as_u16().to_string().as_bytes());
+    head.push(b' ');
+    head.extend_from_slice(response_status_text(response).as_bytes());
+    head.extend_from_slice(b"\r\n");
+
+    let body_allowed = response_body_allowed(response.status);
+    let chunked = plan.chunked();
+    let close = response.close || plan.close || plan.close_delimited;
+    if close && !header_has_token(&response.headers, &http::header::CONNECTION, "close") {
+        append_header(&mut head, "Connection", b"close");
+    }
+
+    if chunked {
+        // Go keeps chunked framing for bodyless statuses and HEAD.
+        append_header(&mut head, "Transfer-Encoding", b"chunked");
+        append_trailer_names(&mut head, &plan.trailers);
+    } else if !plan.close_delimited && !response.is_head && body_allowed {
+        if let BodyFraming::ContentLength(length) = plan.framing {
+            append_header(&mut head, "Content-Length", length.to_string().as_bytes());
+        }
+    } else if response.is_head {
+        // Go preserves an upstream HEAD Content-Length, but never synthesizes
+        // one when the response carried no framing.
+        if let BodyFraming::ContentLength(length) = plan.framing {
+            append_header(&mut head, "Content-Length", length.to_string().as_bytes());
+        }
+    }
+
+    let excluded = [
+        http::header::CONTENT_LENGTH,
+        http::header::TRANSFER_ENCODING,
+        http::header::TRAILER,
+    ];
+    for (name, value) in sorted_header_lines(&response.headers, &excluded) {
+        append_header(&mut head, &name, &value);
+    }
+    head.extend_from_slice(b"\r\n");
+    if chunked && !body_allowed && !response.is_head {
+        // A bodyless status that declared chunked framing still ends with the
+        // zero-length chunk (Go's Response.Write behavior).
+        head.extend_from_slice(b"0\r\n\r\n");
+    }
+    head
 }
 
 /// Serializes one HTTP response with an explicit body framing.

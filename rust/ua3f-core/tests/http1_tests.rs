@@ -8,9 +8,10 @@ use http::{Method, StatusCode, Version};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use ua3f_core::common::http1::{
-    read_request, read_response, serialize_request, serialize_response,
-    serialize_response_with_framing, write_request, write_response, Http1Error, Http1Reader,
-    ResponseFraming,
+    read_request, read_request_head, read_response, read_response_head, serialize_request,
+    serialize_request_head, serialize_response, serialize_response_head,
+    serialize_response_with_framing, write_request, write_response, BodyFraming, Http1Error,
+    Http1Reader, ResponseFraming,
 };
 use ua3f_core::common::HttpResponse;
 use ua3f_core::common::Metadata;
@@ -1158,5 +1159,169 @@ async fn configured_head_limit_rejects_large_heads() {
     assert!(
         matches!(error, Http1Error::HeadersTooLarge(1024)),
         "{error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F8/H-01: head/body separation and streaming pass-through
+// ---------------------------------------------------------------------------
+
+/// A reader that produces an endless close-delimited body after an optional
+/// prefix and never returns EOF.
+struct EndlessReader {
+    prefix: Vec<u8>,
+    pos: usize,
+    produced: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AsyncRead for EndlessReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let remaining = &self.prefix[self.pos..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            self.pos += take;
+            return Poll::Ready(Ok(()));
+        }
+        let take = buf.remaining().min(4096);
+        let data = vec![b'x'; take];
+        buf.put_slice(&data);
+        self.produced
+            .fetch_add(take, std::sync::atomic::Ordering::Relaxed);
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn close_delimited_cap_is_enforced_before_eof() {
+    // F9: a never-ending close-delimited body must fail while reading, not
+    // after `read_to_end` has already allocated everything.
+    let produced = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let endless = EndlessReader {
+        prefix: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+        pos: 0,
+        produced: produced.clone(),
+    };
+    let mut reader = Http1Reader::new(endless);
+    let error = reader
+        .read_to_end_bounded(64 * 1024)
+        .await
+        .expect_err("endless body must hit the cap");
+    assert!(matches!(error, Http1Error::BodyTooLarge), "{error:?}");
+    assert!(
+        produced.load(std::sync::atomic::Ordering::Relaxed) < 1024 * 1024,
+        "reader produced far more than the cap before failing"
+    );
+}
+
+#[tokio::test]
+async fn request_head_is_parsed_without_consuming_the_body() {
+    let raw = b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let (request, plan) = read_request_head(&mut reader)
+        .await
+        .expect("read")
+        .expect("request");
+    assert_eq!(request.body, None);
+    assert_eq!(plan.framing, BodyFraming::ContentLength(5));
+    assert!(
+        reader.buffered().starts_with(b"hello"),
+        "head parsing must not consume the body"
+    );
+
+    let head = String::from_utf8_lossy(&serialize_request_head(&request, &plan)).to_string();
+    assert!(head.contains("Content-Length: 5\r\n"), "{head}");
+    assert!(
+        !head.contains("hello"),
+        "head-only serialization wrote a body"
+    );
+
+    let mut body = plan.stream(&mut reader);
+    let mut copied = Vec::new();
+    while let Some(chunk) = body.next_chunk().await.expect("body chunk") {
+        copied.extend_from_slice(&chunk);
+    }
+    assert_eq!(copied, b"hello");
+}
+
+#[tokio::test]
+async fn chunked_response_body_streams_raw_chunks_and_trailers() {
+    let wire_body = b"3\r\nabc\r\n2\r\nde\r\n0\r\nX-T: v\r\n\r\n";
+    let mut raw = Vec::from(&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..]);
+    raw.extend_from_slice(wire_body);
+    let mut reader = Http1Reader::new(BytesReader::new(&raw));
+    let (response, plan) = read_response_head(&mut reader, false).await.expect("read");
+    assert_eq!(plan.framing, BodyFraming::Chunked);
+    let head = String::from_utf8_lossy(&serialize_response_head(&response, &plan)).to_string();
+    assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
+    assert!(!head.contains("Content-Length"), "{head}");
+
+    let mut body = plan.stream(&mut reader);
+    let mut copied = Vec::new();
+    while let Some(chunk) = body.next_chunk().await.expect("body chunk") {
+        copied.extend_from_slice(&chunk);
+    }
+    assert_eq!(
+        copied.as_slice(),
+        wire_body,
+        "streaming must preserve raw chunk framing and trailers"
+    );
+}
+
+#[tokio::test]
+async fn close_delimited_response_head_streams_until_eof() {
+    let raw = b"HTTP/1.1 200 OK\r\n\r\nuntil-eof";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let (response, plan) = read_response_head(&mut reader, false).await.expect("read");
+    assert_eq!(plan.framing, BodyFraming::CloseDelimited);
+    let head = String::from_utf8_lossy(&serialize_response_head(&response, &plan)).to_string();
+    assert!(head.contains("Connection: close\r\n"), "{head}");
+    assert!(!head.contains("Content-Length"), "{head}");
+    let mut body = plan.stream(&mut reader);
+    let mut copied = Vec::new();
+    while let Some(chunk) = body.next_chunk().await.expect("body chunk") {
+        copied.extend_from_slice(&chunk);
+    }
+    assert_eq!(copied, b"until-eof");
+}
+
+#[tokio::test]
+async fn head_only_serialization_preserves_request_framing() {
+    let raw = b"POST /submit HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let (request, plan) = read_request_head(&mut reader)
+        .await
+        .expect("read")
+        .expect("request");
+    let head = String::from_utf8_lossy(&serialize_request_head(&request, &plan)).to_string();
+    assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
+    assert!(!head.contains("Content-Length: 0"), "{head}");
+
+    let raw = b"POST /submit HTTP/1.1\r\nHost: a\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let (request, plan) = read_request_head(&mut reader)
+        .await
+        .expect("read")
+        .expect("request");
+    let head = String::from_utf8_lossy(&serialize_request_head(&request, &plan)).to_string();
+    assert!(
+        head.contains("Content-Length: 0\r\n"),
+        "bodyless POST needs Go's explicit zero: {head}"
+    );
+
+    let raw = b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n";
+    let mut reader = Http1Reader::new(BytesReader::new(raw));
+    let (request, plan) = read_request_head(&mut reader)
+        .await
+        .expect("read")
+        .expect("request");
+    let head = String::from_utf8_lossy(&serialize_request_head(&request, &plan)).to_string();
+    assert!(
+        !head.contains("Content-Length"),
+        "bodyless GET must not synthesize a length: {head}"
     );
 }

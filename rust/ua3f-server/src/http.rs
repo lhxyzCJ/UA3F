@@ -29,11 +29,13 @@ use rustls::RootCertStore;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::TlsConnector;
 use ua3f_core::common::http1::{
-    read_request_with_continue, serialize_request, serialize_response, Http1Error, MAX_HEADER_BYTES,
+    read_request_head, read_response_head, serialize_request, serialize_request_head,
+    serialize_response, serialize_response_head, should_send_continue, BodyPlan, Http1Error,
+    CONTINUE_RESPONSE, MAX_HEADER_BYTES,
 };
 use ua3f_core::common::ActionType;
 use ua3f_core::common::{
-    decode_body, read_response, ConnStream, HttpRequest, HttpResponse, Metadata, Rewriter, Server,
+    decode_body, ConnStream, Direction, HttpRequest, HttpResponse, Metadata, Rewriter, Server,
     ServerError, TcpConn,
 };
 use ua3f_core::config::Config;
@@ -436,15 +438,15 @@ impl HttpServerInner {
                 break;
             }
             let current_reader = reader.as_mut().expect("reader");
-            let request = tokio::select! {
+            let head = tokio::select! {
                 changed = shutdown.changed() => {
                     let _ = changed;
                     break;
                 }
-                request = read_request_with_continue(current_reader, writer.as_mut().expect("writer")) => request,
+                head = read_request_head(current_reader) => head,
             };
-            let request = match request {
-                Ok(Some(request)) => request,
+            let (request, plan) = match head {
+                Ok(Some(head)) => head,
                 Ok(None) => break,
                 Err(error) => {
                     log::debug!("http.ReadRequest error={error}");
@@ -480,6 +482,7 @@ impl HttpServerInner {
             let keep_alive = self
                 .handle_http(
                     request,
+                    plan,
                     reader.as_mut().expect("reader"),
                     writer.as_mut().expect("writer"),
                     &src_addr,
@@ -498,7 +501,8 @@ impl HttpServerInner {
     async fn handle_http(
         &self,
         mut request: HttpRequest,
-        _reader: &mut ua3f_core::common::Http1Reader<OwnedReadHalf>,
+        plan: BodyPlan,
+        reader: &mut ua3f_core::common::Http1Reader<OwnedReadHalf>,
         writer: &mut OwnedWriteHalf,
         peer_addr: &str,
     ) -> bool {
@@ -511,6 +515,10 @@ impl HttpServerInner {
         if let Some(target) = &target {
             request.host = target.host_header.clone();
         }
+        let expect_continue = should_send_continue(&request, &plan);
+        let request_body_rules = has_body_rules(&self.base.rewriter, Direction::Request);
+        let response_body_rules = has_body_rules(&self.base.rewriter, Direction::Response);
+
         let mut metadata = Metadata::new();
         // `net/http` fills `Request.RemoteAddr` before calling the handler;
         // SRC-IP rules and the connection record depend on it.
@@ -527,55 +535,65 @@ impl HttpServerInner {
             "HTTP proxy request",
         );
 
-        let decision = self.base.rewriter.rewrite_request(&mut metadata);
-        if let Some(action) = decision.action.as_ref() {
-            match action.action_type() {
-                ActionType::Reject => {
-                    write_error(
-                        writer,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "request rejected by rule",
-                        !keep_alive,
-                    )
-                    .await;
+        // A body rule needs the buffered body before the final rewrite. When
+        // the client waits for `100 Continue`, evaluate the head-only rules
+        // first so a Reject/Drop/Redirect never receives an interim response.
+        let mut decision = None;
+        if request_body_rules {
+            if expect_continue {
+                let preflight = preflight_request_rewrite(&self.base.rewriter, &metadata);
+                if let Some(result) = self
+                    .finish_request_decision(&preflight, writer, &record, keep_alive)
+                    .await
+                {
+                    return result;
+                }
+                if target.is_none() {
+                    write_empty_ok(writer).await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
                     return keep_alive;
                 }
-                ActionType::Drop => {
-                    write_error(
-                        writer,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "request dropped by rule",
-                        !keep_alive,
-                    )
-                    .await;
+            } else {
+                if let Err(error) =
+                    read_buffered_request_body(reader, &mut metadata, plan.clone()).await
+                {
+                    log::warn!("http request body error={error}");
+                    write_read_error(writer, &error).await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                    return keep_alive;
+                    return false;
                 }
-                _ => {}
+                decision = Some(self.base.rewriter.rewrite_request(&mut metadata));
             }
+        } else {
+            // No body rule can inspect the body: run the rules on the head and
+            // stream the body to the upstream afterwards.
+            decision = Some(self.base.rewriter.rewrite_request(&mut metadata));
         }
-        if decision.redirect {
-            write_empty_ok(writer).await;
+        let decision_ready = decision.is_some();
+        if let Some(decision) = &decision {
+            if let Some(result) = self
+                .finish_request_decision(decision, writer, &record, keep_alive)
+                .await
+            {
+                return result;
+            }
+            // Go's `rewriteRequest` records the destination and pass-through
+            // before `RoundTrip`, so a dial failure does not undo them.
+            if decision.need_cache {
+                self.base.cache.insert(metadata.dest_addr(), ());
+            }
             self.base
                 .recorder
-                .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-            return keep_alive;
+                .add_record(Record::PassThrough(PassThroughRecord::new(
+                    metadata.src_addr(),
+                    metadata.dest_addr(),
+                    metadata.user_agent(),
+                )));
         }
-        if decision.need_cache {
-            self.base.cache.insert(metadata.dest_addr(), ());
-        }
-        self.base
-            .recorder
-            .add_record(Record::PassThrough(PassThroughRecord::new(
-                metadata.src_addr(),
-                metadata.dest_addr(),
-                metadata.user_agent(),
-            )));
 
         // Go's `http.DefaultTransport` only accepts absolute-form `http://`
         // and `https://` request targets. Everything else is an implicit empty
@@ -654,6 +672,54 @@ impl HttpServerInner {
             }
         };
 
+        // The request passed the rules, has a valid target and a live upstream
+        // connection: only now answer `Expect: 100-continue` (once).
+        if expect_continue {
+            if let Err(error) = writer.write_all(CONTINUE_RESPONSE).await {
+                log::warn!("write 100-continue error={error}");
+                self.base
+                    .recorder
+                    .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                return false;
+            }
+            let _ = writer.flush().await;
+            remove_expect(&mut metadata);
+        }
+        if request_body_rules && expect_continue {
+            if let Err(error) =
+                read_buffered_request_body(reader, &mut metadata, plan.clone()).await
+            {
+                log::warn!("http request body error={error}");
+                write_read_error(writer, &error).await;
+                self.base
+                    .recorder
+                    .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                return false;
+            }
+            decision = Some(self.base.rewriter.rewrite_request(&mut metadata));
+        }
+        let decision = decision.unwrap_or_default();
+        if !decision_ready {
+            // The deferred (`Expect` + body-rule) path only learned the final
+            // decision after reading the body.
+            if let Some(result) = self
+                .finish_request_decision(&decision, writer, &record, keep_alive)
+                .await
+            {
+                return result;
+            }
+            if decision.need_cache {
+                self.base.cache.insert(metadata.dest_addr(), ());
+            }
+            self.base
+                .recorder
+                .add_record(Record::PassThrough(PassThroughRecord::new(
+                    metadata.src_addr(),
+                    metadata.dest_addr(),
+                    metadata.user_agent(),
+                )));
+        }
+
         let (request_bytes, auto_gzip) = {
             let Some(request) = metadata.request.as_mut() else {
                 return keep_alive;
@@ -662,7 +728,11 @@ impl HttpServerInner {
             // outgoing request (after the handler/rewriter ran) and adds
             // `Accept-Encoding: gzip` as an extra header when appropriate.
             let auto_gzip = prepare_upstream_request(request);
-            (serialize_request(request), auto_gzip)
+            if request_body_rules {
+                (serialize_request(request), auto_gzip)
+            } else {
+                (serialize_request_head(request, &plan), auto_gzip)
+            }
         };
         if let Err(error) = dest.write_all(&request_bytes).await {
             log::warn!("write request error={error}");
@@ -672,80 +742,134 @@ impl HttpServerInner {
                 .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
             return keep_alive;
         }
+        if !request_body_rules {
+            // Copy exactly the framed request body (raw chunked bytes,
+            // Content-Length bytes, or EOF) with backpressure from `dest`.
+            let mut body = plan.stream(reader);
+            loop {
+                match body.next_chunk().await {
+                    Ok(Some(chunk)) => {
+                        if let Err(error) = dest.write_all(&chunk).await {
+                            log::warn!("write request body error={error}");
+                            write_empty_ok(writer).await;
+                            self.base.recorder.remove_record(
+                                ua3f_core::statistics::RemoveRecord::Connection(record),
+                            );
+                            return keep_alive;
+                        }
+                        let _ = dest.flush().await;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        log::warn!("read request body error={error}");
+                        self.base
+                            .recorder
+                            .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                        return false;
+                    }
+                }
+            }
+        }
         let _ = dest.flush().await;
 
         let mut dest_reader = ua3f_core::common::Http1Reader::new(dest);
-        let mut response = match read_response(&mut dest_reader, is_head).await {
-            Ok(response) => response,
-            Err(error) => {
-                log::warn!("http.ReadResponse error={error}");
-                write_empty_ok(writer).await;
-                self.base
-                    .recorder
-                    .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                return keep_alive;
-            }
-        };
-        // Skip interim 1xx responses (the proxy already answered 100-continue
-        // itself); 101 Switching Protocols is passed through.
-        while response.status.is_informational()
-            && response.status != StatusCode::SWITCHING_PROTOCOLS
-        {
-            response = match read_response(&mut dest_reader, is_head).await {
-                Ok(response) => response,
+        let (mut response, response_plan) = loop {
+            match read_response_head(&mut dest_reader, is_head).await {
+                Ok((response, plan)) => {
+                    // Skip interim 1xx responses (the proxy answered
+                    // 100-continue itself); 101 is passed through.
+                    if response.status.is_informational()
+                        && response.status != StatusCode::SWITCHING_PROTOCOLS
+                    {
+                        continue;
+                    }
+                    break (response, plan);
+                }
                 Err(error) => {
-                    log::warn!("http.ReadResponse interim error={error}");
+                    log::warn!("http.ReadResponse error={error}");
                     write_empty_ok(writer).await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
                     return keep_alive;
                 }
+            }
+        };
+
+        // `http.DefaultTransport` decodes a gzip body it requested itself;
+        // that transformation needs the body materialised. Body rules need it
+        // too. Everything else takes the streaming pass-through.
+        let auto_gzip_response = auto_gzip && response_is_gzip(&response);
+        if auto_gzip_response || response_body_rules {
+            let body = match response_plan.read_buffered(&mut dest_reader).await {
+                Ok(body) => body,
+                Err(error) => {
+                    // An unread/malformed upstream body cannot be forwarded
+                    // safely; answer like the old buffered path (empty 200)
+                    // and close the client connection.
+                    log::warn!("http.ReadResponse body error={error}");
+                    write_empty_ok(writer).await;
+                    self.base
+                        .recorder
+                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                    return false;
+                }
             };
-        }
-        // `http.DefaultTransport` processes the response before the handler
-        // sees it: hop-by-hop headers are removed and an auto-requested gzip
-        // body is decoded transparently (`Response.Uncompressed`).
-        if let Err(error) = prepare_upstream_response(&mut response, auto_gzip) {
-            log::warn!("http.DefaultTransport response error={error}");
-            write_empty_ok(writer).await;
+            response.body = body.body;
+            response.chunked = body.chunked;
+            response.trailers = body.trailers;
+            response.close = body.close;
+            response.close_delimited = body.close_delimited;
+            if let Err(error) = prepare_upstream_response(&mut response, auto_gzip) {
+                log::warn!("http.DefaultTransport response error={error}");
+                write_empty_ok(writer).await;
+                self.base
+                    .recorder
+                    .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                return keep_alive;
+            }
+            metadata.update_response(response);
+            let decision = self.base.rewriter.rewrite_response(&mut metadata);
+            if let Some(result) = self
+                .finish_response_decision(&decision, writer, &record, keep_alive)
+                .await
+            {
+                return result;
+            }
+            let keep_alive = keep_alive && !response_wants_close(&metadata);
+            if !keep_alive {
+                if let Some(response) = metadata.response.as_mut() {
+                    response.headers.insert(
+                        http::header::CONNECTION,
+                        http::HeaderValue::from_static("close"),
+                    );
+                }
+            }
+            let response_bytes = {
+                let Some(response) = metadata.response.as_ref() else {
+                    return keep_alive;
+                };
+                serialize_response(response)
+            };
+            let _ = writer.write_all(&response_bytes).await;
+            let _ = writer.flush().await;
             self.base
                 .recorder
                 .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
             return keep_alive;
         }
+
+        // Streaming response: hop-by-hop headers are stripped, then the head
+        // and body are forwarded incrementally (SSE/long-poll reach the client
+        // as bytes arrive).
+        prepare_upstream_response_headers(&mut response);
         metadata.update_response(response);
         let decision = self.base.rewriter.rewrite_response(&mut metadata);
-        if let Some(action) = decision.action.as_ref() {
-            match action.action_type() {
-                ActionType::Reject => {
-                    write_error(
-                        writer,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "response rejected by rule",
-                        !keep_alive,
-                    )
-                    .await;
-                    self.base
-                        .recorder
-                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                    return keep_alive;
-                }
-                ActionType::Drop => {
-                    write_error(
-                        writer,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "response dropped by rule",
-                        !keep_alive,
-                    )
-                    .await;
-                    self.base
-                        .recorder
-                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                    return keep_alive;
-                }
-                _ => {}
-            }
+        if let Some(result) = self
+            .finish_response_decision(&decision, writer, &record, keep_alive)
+            .await
+        {
+            return result;
         }
         let keep_alive = keep_alive && !response_wants_close(&metadata);
         if !keep_alive {
@@ -756,18 +880,112 @@ impl HttpServerInner {
                 );
             }
         }
+        let closes = response_plan.close || response_plan.close_delimited;
         let response_bytes = {
             let Some(response) = metadata.response.as_ref() else {
                 return keep_alive;
             };
-            serialize_response(response)
+            serialize_response_head(response, &response_plan)
         };
-        let _ = writer.write_all(&response_bytes).await;
+        if let Err(error) = writer.write_all(&response_bytes).await {
+            log::debug!("write response head error={error}");
+            self.base
+                .recorder
+                .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+            return false;
+        }
         let _ = writer.flush().await;
+        let mut body = response_plan.stream(&mut dest_reader);
+        loop {
+            match body.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(error) = writer.write_all(&chunk).await {
+                        log::debug!("write response body error={error}");
+                        self.base
+                            .recorder
+                            .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                        return false;
+                    }
+                    let _ = writer.flush().await;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    log::warn!("read response body error={error}");
+                    self.base
+                        .recorder
+                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                    return false;
+                }
+            }
+        }
         self.base
             .recorder
             .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-        keep_alive
+        keep_alive && !closes
+    }
+
+    /// Handles a terminal request rule decision. Returns `Some(keep_alive)`
+    /// when the request was terminated (the response has been written) and the
+    /// caller must stop processing it.
+    async fn finish_request_decision(
+        &self,
+        decision: &ua3f_core::common::RewriteDecision,
+        writer: &mut OwnedWriteHalf,
+        record: &ConnectionRecord,
+        keep_alive: bool,
+    ) -> Option<bool> {
+        if decision.redirect {
+            write_empty_ok(writer).await;
+            self.base
+                .recorder
+                .remove_record(ua3f_core::statistics::RemoveRecord::Connection(
+                    record.clone(),
+                ));
+            return Some(keep_alive);
+        }
+        let action = decision.action.as_ref()?;
+        let (status, message) = match action.action_type() {
+            ActionType::Reject => (StatusCode::SERVICE_UNAVAILABLE, "request rejected by rule"),
+            ActionType::Drop => (StatusCode::SERVICE_UNAVAILABLE, "request dropped by rule"),
+            _ => return None,
+        };
+        write_error(writer, status, message, !keep_alive).await;
+        self.base
+            .recorder
+            .remove_record(ua3f_core::statistics::RemoveRecord::Connection(
+                record.clone(),
+            ));
+        Some(keep_alive)
+    }
+
+    /// Handles a terminal response rule decision (response already received,
+    /// nothing written to the client yet).
+    async fn finish_response_decision(
+        &self,
+        decision: &ua3f_core::common::RewriteDecision,
+        writer: &mut OwnedWriteHalf,
+        record: &ConnectionRecord,
+        keep_alive: bool,
+    ) -> Option<bool> {
+        let action = decision.action.as_ref()?;
+        let message = match action.action_type() {
+            ActionType::Reject => "response rejected by rule",
+            ActionType::Drop => "response dropped by rule",
+            _ => return None,
+        };
+        write_error(
+            writer,
+            StatusCode::SERVICE_UNAVAILABLE,
+            message,
+            !keep_alive,
+        )
+        .await;
+        self.base
+            .recorder
+            .remove_record(ua3f_core::statistics::RemoveRecord::Connection(
+                record.clone(),
+            ));
+        Some(keep_alive)
     }
 
     async fn handle_tunneling(
@@ -827,6 +1045,61 @@ impl HttpServerInner {
             )
             .await;
     }
+}
+
+fn has_body_rules(rewriter: &Arc<dyn Rewriter>, direction: Direction) -> bool {
+    rewriter.body_rules().iter().any(|rule| {
+        let rule_direction = rule.action().direction();
+        rule_direction == Direction::Dual || rule_direction == direction
+    })
+}
+
+fn remove_expect(metadata: &mut Metadata) {
+    if let Some(request) = metadata.request.as_mut() {
+        request.headers.remove(http::header::EXPECT);
+    }
+}
+
+/// Reads a buffered request body into the metadata's request (used when a body
+/// rule must inspect or replace it).
+async fn read_buffered_request_body(
+    reader: &mut ua3f_core::common::Http1Reader<OwnedReadHalf>,
+    metadata: &mut Metadata,
+    plan: BodyPlan,
+) -> Result<(), Http1Error> {
+    let Some(mut request) = metadata.request.take() else {
+        return Ok(());
+    };
+    let body = plan.read_buffered(reader).await?;
+    request.body = body.body;
+    request.chunked = body.chunked;
+    request.trailers = body.trailers;
+    request.close = body.close;
+    metadata.update_request(request);
+    Ok(())
+}
+
+/// Head-only preflight used before answering `Expect: 100-continue`.
+fn preflight_request_rewrite(
+    rewriter: &Arc<dyn Rewriter>,
+    metadata: &Metadata,
+) -> ua3f_core::common::RewriteDecision {
+    let Some(request) = metadata.request.as_ref() else {
+        return ua3f_core::common::RewriteDecision::default();
+    };
+    let mut temporary = Metadata::new();
+    temporary.conn_link = metadata.conn_link.clone();
+    temporary.update_request(request.clone());
+    rewriter.rewrite_request(&mut temporary)
+}
+
+fn response_is_gzip(response: &HttpResponse) -> bool {
+    response
+        .headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().eq_ignore_ascii_case("gzip"))
+        .unwrap_or(false)
 }
 
 /// Removes RFC 7230 hop-by-hop headers. Go's `Transport` also removes every
@@ -893,20 +1166,19 @@ fn prepare_upstream_request(request: &mut HttpRequest) -> bool {
 /// Applies the response-side half of `http.DefaultTransport` before the
 /// rewriter sees the response: strip hop-by-hop headers and, when the transport
 /// requested gzip itself, decode the body and drop its framing headers.
-fn prepare_upstream_response(response: &mut HttpResponse, auto_gzip: bool) -> io::Result<()> {
+fn prepare_upstream_response_headers(response: &mut HttpResponse) {
     remove_hop_by_hop_headers(&mut response.headers);
     // Go's proxy handler copies only `resp.Header`; trailers stay in
     // `resp.Trailer` and are never forwarded.
     response.trailers.clear();
+}
+
+fn prepare_upstream_response(response: &mut HttpResponse, auto_gzip: bool) -> io::Result<()> {
+    prepare_upstream_response_headers(response);
     if !auto_gzip {
         return Ok(());
     }
-    let gzip = response
-        .headers
-        .get(http::header::CONTENT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().eq_ignore_ascii_case("gzip"))
-        .unwrap_or(false);
+    let gzip = response_is_gzip(response);
     if !gzip {
         return Ok(());
     }

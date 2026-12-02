@@ -24,11 +24,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use ua3f_core::common::http1::{
-    read_request, read_response, serialize_request, serialize_response, Http1Reader,
+    read_request_head, read_response, read_response_head, serialize_request,
+    serialize_request_head, serialize_response, serialize_response_head, should_send_continue,
+    BodyPlan, Http1Error, Http1Reader, CONTINUE_RESPONSE,
 };
 use ua3f_core::common::{
-    socket_cookie, ActionType, ConnLink, ConnStream, ConnWriter, HttpRequest, HttpResponse,
-    Metadata, RewriteDecision, Rewriter,
+    socket_cookie, ActionType, ConnLink, ConnStream, ConnWriter, Direction, HttpRequest,
+    HttpResponse, Metadata, RewriteDecision, Rewriter,
 };
 use ua3f_core::config::{Config, RewriteMode};
 use ua3f_core::sniff::{self, PeekEof, Protocol, SniffResult};
@@ -527,6 +529,99 @@ async fn forward_reader(
     }
 }
 
+fn http1_io(error: Http1Error) -> io::Error {
+    io::Error::other(error)
+}
+
+/// Streams one body according to its plan, forwarding each slice through the
+/// ordered writer channel (which provides backpressure when the peer is slow).
+async fn stream_body<S: AsyncRead + Unpin>(
+    reader: &mut Http1Reader<S>,
+    plan: BodyPlan,
+    tx: &mpsc::Sender<Msg>,
+) -> io::Result<()> {
+    let mut body = plan.stream(reader);
+    while let Some(chunk) = body.next_chunk().await.map_err(http1_io)? {
+        send(tx, chunk).await?;
+    }
+    Ok(())
+}
+
+/// Consumes and discards a body (used by Drop/Redirect before parsing the
+/// next message).
+async fn discard_body<S: AsyncRead + Unpin>(
+    reader: &mut Http1Reader<S>,
+    plan: BodyPlan,
+) -> io::Result<()> {
+    let mut body = plan.stream(reader);
+    while body.next_chunk().await.map_err(http1_io)?.is_some() {}
+    Ok(())
+}
+
+fn remove_expect(metadata: &Mutex<Metadata>) {
+    if let Some(request) = metadata
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .request
+        .as_mut()
+    {
+        request.headers.remove(http::header::EXPECT);
+    }
+}
+
+fn install_request(metadata: &Mutex<Metadata>, request: HttpRequest) {
+    metadata
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .update_request(request);
+}
+
+/// Runs the rewriter on a cloned metadata/request so a head-only decision can
+/// be made before answering `Expect: 100-continue`. Body rules see `None` and
+/// are re-run with the real body afterwards; only the preflight *decision* is
+/// used here.
+fn preflight_request_rewrite(
+    rewriter: &Arc<dyn Rewriter>,
+    metadata: &Mutex<Metadata>,
+    request: &HttpRequest,
+) -> (RewriteDecision, HttpRequest) {
+    let conn_link = metadata
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .conn_link
+        .clone();
+    let mut temporary = Metadata::new();
+    temporary.conn_link = conn_link;
+    temporary.update_request(request.clone());
+    let decision = rewriter.rewrite_request(&mut temporary);
+    let request = temporary.request.take().unwrap_or_else(|| request.clone());
+    (decision, request)
+}
+
+/// Reads a buffered body into an already parsed request head.
+async fn finish_request_body<S: AsyncRead + Unpin>(
+    reader: &mut Http1Reader<S>,
+    mut request: HttpRequest,
+    plan: BodyPlan,
+) -> Result<HttpRequest, Http1Error> {
+    let body = plan.read_buffered(reader).await?;
+    request.body = body.body;
+    request.chunked = body.chunked;
+    request.trailers = body.trailers;
+    request.close = body.close;
+    Ok(request)
+}
+
+fn request_is_head(metadata: &Mutex<Metadata>) -> bool {
+    metadata
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .request
+        .as_ref()
+        .map(|request| request.method == http::Method::HEAD)
+        .unwrap_or(false)
+}
+
 /// Sniffs on the buffered bytes, filling the buffer when more data is needed.
 /// A `PeekEof` before any decision means "not enough bytes" and is reported as
 /// `Ok(false)` (the Go callers ignore the error in that case).
@@ -881,6 +976,7 @@ impl BaseServer {
                     self.process_lr(
                         Http1Reader::new(l_read),
                         server_tx.clone(),
+                        client_tx.clone(),
                         metadata.clone(),
                         link.clone(),
                         skipped.clone(),
@@ -907,6 +1003,7 @@ impl BaseServer {
                 self.process_lr(
                     Http1Reader::new(l_read),
                     server_tx.clone(),
+                    client_tx.clone(),
                     metadata.clone(),
                     link.clone(),
                     skipped.clone(),
@@ -919,8 +1016,16 @@ impl BaseServer {
 
         // The request side is done; make sure the response side can finish.
         let _ = server_tx.send(Msg::Close).await;
-        let _ = response_task.await;
-        let _ = client_tx.send(Msg::Close).await;
+        if skipped.load(Ordering::Relaxed) {
+            // Reject/skip closes the link in Go (`CloseLR`): stop the response
+            // copy instead of waiting for an upstream that will never answer.
+            let _ = client_tx.send(Msg::Close).await;
+            response_task.abort();
+            let _ = response_task.await;
+        } else {
+            let _ = response_task.await;
+            let _ = client_tx.send(Msg::Close).await;
+        }
         let _ = client_writer.await;
         let _ = server_writer.await;
 
@@ -1042,13 +1147,21 @@ impl BaseServer {
         &self,
         mut reader: Http1Reader<ReadHalf<Box<dyn ConnStream>>>,
         server_tx: mpsc::Sender<Msg>,
+        client_tx: mpsc::Sender<Msg>,
         metadata: Arc<Mutex<Metadata>>,
         link: Arc<ConnLink>,
         skipped: Arc<AtomicBool>,
         offload: Option<OffloadContext>,
     ) {
         let result = self
-            .process_lr_inner(&mut reader, &server_tx, &metadata, &link, &skipped)
+            .process_lr_inner(
+                &mut reader,
+                &server_tx,
+                &client_tx,
+                &metadata,
+                &link,
+                &skipped,
+            )
             .await;
         let offload_requested = match &result {
             Ok(requested) => *requested,
@@ -1095,6 +1208,7 @@ impl BaseServer {
         &self,
         reader: &mut Http1Reader<ReadHalf<Box<dyn ConnStream>>>,
         server_tx: &mpsc::Sender<Msg>,
+        client_tx: &mpsc::Sender<Msg>,
         metadata: &Arc<Mutex<Metadata>>,
         link: &Arc<ConnLink>,
         skipped: &Arc<AtomicBool>,
@@ -1136,62 +1250,169 @@ impl BaseServer {
         self.record_connection(protocol, link);
         link.done_sniff();
 
+        // Streaming is only safe when no body rule can mutate this direction:
+        // otherwise the body has to be materialised before the rules run.
+        let stream_bodies = !self.has_body_rules(Direction::Request);
+
         loop {
             let fast = sniff_required(reader, sniff::sniff_http_fast).await;
             if !self.apply_http_fast_result(link, fast) {
                 return Ok(false);
             }
 
-            let request = match read_request(reader).await {
-                Ok(Some(request)) => request,
-                Ok(None) => return Ok(false),
-                Err(error) => {
-                    log::warn!("http.ReadRequest error={error}");
-                    return Ok(false);
-                }
-            };
+            if stream_bodies {
+                let (mut request, plan) = match read_request_head(reader).await {
+                    Ok(Some(parts)) => parts,
+                    Ok(None) => return Ok(false),
+                    Err(error) => {
+                        log::warn!("http.ReadRequest error={error}");
+                        if matches!(error, Http1Error::BodyTooLarge) {
+                            skipped.store(true, Ordering::Relaxed);
+                        }
+                        return Ok(false);
+                    }
+                };
+                request.remote_addr = link.l_addr.clone();
+                request.tls = link.protocol() == Protocol::Https;
+                let expect_continue = should_send_continue(&request, &plan);
+                let decision = rewrite_request_into(&self.rewriter, metadata, request);
+                let terminal = decision.action.as_ref().map(|action| action.action_type());
 
-            let mut request = request;
-            request.remote_addr = link.l_addr.clone();
-            request.tls = link.protocol() == Protocol::Https;
-
-            let decision = rewrite_request_into(&self.rewriter, metadata, request);
-
-            if decision.redirect {
-                continue;
-            }
-            if let Some(action) = decision.action.as_ref() {
-                match action.action_type() {
-                    ActionType::Drop => continue,
-                    ActionType::Reject => {
+                if decision.redirect || matches!(terminal, Some(ActionType::Drop)) {
+                    // The terminating decision was made before any 100. A
+                    // client waiting for `100 Continue` never receives one:
+                    // close instead of reading a body it will not send.
+                    if expect_continue {
                         skipped.store(true, Ordering::Relaxed);
                         return Ok(false);
                     }
-                    _ => {}
+                    discard_body(reader, plan).await?;
+                    continue;
                 }
-            }
-            if decision.need_cache {
-                self.cache.insert(link.r_addr.clone(), ());
-            }
-            if decision.need_skip {
-                self.try_skip(link, skipped);
-            }
+                if matches!(terminal, Some(ActionType::Reject)) {
+                    skipped.store(true, Ordering::Relaxed);
+                    return Ok(false);
+                }
+                if decision.need_cache {
+                    self.cache.insert(link.r_addr.clone(), ());
+                }
+                if decision.need_skip {
+                    self.try_skip(link, skipped);
+                }
+                if expect_continue {
+                    // Chosen interleaving: rules ran on the head, then the
+                    // interim response is sent, `Expect` is removed, and the
+                    // body is forwarded to the upstream.
+                    send(client_tx, CONTINUE_RESPONSE.to_vec()).await?;
+                    remove_expect(metadata);
+                }
 
-            let bytes = take_pass_through_bytes(metadata, &self.recorder)?;
-            send(server_tx, bytes).await?;
+                let bytes = take_pass_through_head_bytes(metadata, &self.recorder, &plan)?;
+                send(server_tx, bytes).await?;
+                stream_body(reader, plan, server_tx).await?;
 
-            let websocket = metadata_request_is_websocket(metadata);
-            if websocket {
-                log::info!("WebSocket upgrade detected, switch to direct forward");
-                link.set_protocol(Protocol::WebSocket);
-                self.record_connection(Protocol::WebSocket, link);
-                return Ok(false);
+                let websocket = metadata_request_is_websocket(metadata);
+                if websocket {
+                    log::info!("WebSocket upgrade detected, switch to direct forward");
+                    link.set_protocol(Protocol::WebSocket);
+                    self.record_connection(Protocol::WebSocket, link);
+                    return Ok(false);
+                }
+            } else {
+                let (mut request, plan) = match read_request_head(reader).await {
+                    Ok(Some(parts)) => parts,
+                    Ok(None) => return Ok(false),
+                    Err(error) => {
+                        log::warn!("http.ReadRequest error={error}");
+                        if matches!(error, Http1Error::BodyTooLarge) {
+                            skipped.store(true, Ordering::Relaxed);
+                        }
+                        return Ok(false);
+                    }
+                };
+                request.remote_addr = link.l_addr.clone();
+                request.tls = link.protocol() == Protocol::Https;
+                let expect_continue = should_send_continue(&request, &plan);
+
+                if expect_continue {
+                    // Evaluate the head/URL rules before answering 100 so a
+                    // Reject/Drop/Redirect does not get an interim response.
+                    let (preflight, preflight_request) =
+                        preflight_request_rewrite(&self.rewriter, metadata, &request);
+                    let terminal = preflight.action.as_ref().map(|action| action.action_type());
+                    if preflight.redirect || matches!(terminal, Some(ActionType::Drop)) {
+                        // No 100 after a terminal redirect/drop: close the
+                        // connection and leave the already-sent response (if
+                        // any) intact.
+                        skipped.store(true, Ordering::Relaxed);
+                        return Ok(false);
+                    }
+                    if matches!(terminal, Some(ActionType::Reject)) {
+                        install_request(metadata, preflight_request);
+                        skipped.store(true, Ordering::Relaxed);
+                        return Ok(false);
+                    }
+                    send(client_tx, CONTINUE_RESPONSE.to_vec()).await?;
+                    remove_expect(metadata);
+                }
+
+                let request = match finish_request_body(reader, request, plan).await {
+                    Ok(request) => request,
+                    Err(error) => {
+                        log::warn!("http.ReadRequest body error={error}");
+                        if matches!(error, Http1Error::BodyTooLarge) {
+                            skipped.store(true, Ordering::Relaxed);
+                        }
+                        return Ok(false);
+                    }
+                };
+
+                let decision = rewrite_request_into(&self.rewriter, metadata, request);
+
+                if decision.redirect {
+                    continue;
+                }
+                if let Some(action) = decision.action.as_ref() {
+                    match action.action_type() {
+                        ActionType::Drop => continue,
+                        ActionType::Reject => {
+                            skipped.store(true, Ordering::Relaxed);
+                            return Ok(false);
+                        }
+                        _ => {}
+                    }
+                }
+                if decision.need_cache {
+                    self.cache.insert(link.r_addr.clone(), ());
+                }
+                if decision.need_skip {
+                    self.try_skip(link, skipped);
+                }
+
+                let bytes = take_pass_through_bytes(metadata, &self.recorder)?;
+                send(server_tx, bytes).await?;
+
+                let websocket = metadata_request_is_websocket(metadata);
+                if websocket {
+                    log::info!("WebSocket upgrade detected, switch to direct forward");
+                    link.set_protocol(Protocol::WebSocket);
+                    self.record_connection(Protocol::WebSocket, link);
+                    return Ok(false);
+                }
             }
 
             if skipped.load(Ordering::Relaxed) {
                 return Ok(false);
             }
         }
+    }
+
+    /// Whether the rewriter has a body rule for `direction` (`Dual` counts).
+    fn has_body_rules(&self, direction: Direction) -> bool {
+        self.rewriter.body_rules().iter().any(|rule| {
+            let rule_direction = rule.action().direction();
+            rule_direction == Direction::Dual || rule_direction == direction
+        })
     }
 
     /// `Server.TrySkip`.
@@ -1293,6 +1514,8 @@ async fn process_rl_inner(
         return Ok(());
     }
 
+    let stream_bodies = !rewriter_has_body_rules(&rewriter, Direction::Response);
+
     loop {
         match sniff_ignore_eof(reader, sniff::sniff_http_response).await {
             Ok(true) => {}
@@ -1306,30 +1529,80 @@ async fn process_rl_inner(
             return Ok(());
         }
 
-        let response = match read_response(reader, false).await {
-            Ok(response) => response,
-            Err(error) => {
-                log::warn!("http.ReadResponse error={error}");
-                return Ok(());
-            }
-        };
+        let is_head = request_is_head(metadata);
 
-        let decision = rewrite_response_into(&rewriter, metadata, response);
-
-        if let Some(action) = decision.action.as_ref() {
-            match action.action_type() {
-                ActionType::Drop => continue,
-                ActionType::Reject => {
-                    skipped.store(true, Ordering::Relaxed);
+        if stream_bodies {
+            let (response, plan) = match read_response_head(reader, is_head).await {
+                Ok(parts) => parts,
+                Err(error) => {
+                    log::warn!("http.ReadResponse error={error}");
+                    if matches!(error, Http1Error::BodyTooLarge) {
+                        skipped.store(true, Ordering::Relaxed);
+                    }
                     return Ok(());
                 }
-                _ => {}
-            }
-        }
+            };
+            let decision = rewrite_response_into(&rewriter, metadata, response);
 
-        let bytes = take_response_bytes(metadata)?;
-        send(client_tx, bytes).await?;
+            if let Some(action) = decision.action.as_ref() {
+                match action.action_type() {
+                    ActionType::Drop => {
+                        discard_body(reader, plan).await?;
+                        continue;
+                    }
+                    ActionType::Reject => {
+                        skipped.store(true, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+
+            let bytes = take_response_head_bytes(metadata, &plan)?;
+            let closes = plan.close || plan.close_delimited;
+            send(client_tx, bytes).await?;
+            stream_body(reader, plan, client_tx).await?;
+            if closes {
+                return Ok(());
+            }
+        } else {
+            let response = match read_response(reader, is_head).await {
+                Ok(response) => response,
+                Err(error) => {
+                    log::warn!("http.ReadResponse error={error}");
+                    if matches!(error, Http1Error::BodyTooLarge) {
+                        skipped.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
+            };
+
+            let decision = rewrite_response_into(&rewriter, metadata, response);
+
+            if let Some(action) = decision.action.as_ref() {
+                match action.action_type() {
+                    ActionType::Drop => continue,
+                    ActionType::Reject => {
+                        skipped.store(true, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+
+            let bytes = take_response_bytes(metadata)?;
+            send(client_tx, bytes).await?;
+        }
     }
+}
+
+/// Free-function form of the body-rule direction check used by the response
+/// task (which only owns the rewriter).
+fn rewriter_has_body_rules(rewriter: &Arc<dyn Rewriter>, direction: Direction) -> bool {
+    rewriter.body_rules().iter().any(|rule| {
+        let rule_direction = rule.action().direction();
+        rule_direction == Direction::Dual || rule_direction == direction
+    })
 }
 
 /// Locks the shared metadata, applies the request rewrite and releases the
@@ -1370,6 +1643,37 @@ fn take_pass_through_bytes(metadata: &Mutex<Metadata>, recorder: &Recorder) -> i
         .as_ref()
         .ok_or_else(|| io::Error::other("request metadata is nil"))?;
     Ok(serialize_request(request))
+}
+
+/// Records a pass-through request and serializes only its head with the
+/// incoming body framing preserved.
+fn take_pass_through_head_bytes(
+    metadata: &Mutex<Metadata>,
+    recorder: &Recorder,
+    plan: &BodyPlan,
+) -> io::Result<Vec<u8>> {
+    let mut metadata = metadata.lock().unwrap_or_else(|error| error.into_inner());
+    let record = PassThroughRecord::new(
+        metadata.src_addr(),
+        metadata.dest_addr(),
+        metadata.user_agent(),
+    );
+    recorder.add_record(Record::PassThrough(record));
+    let request = metadata
+        .request
+        .as_ref()
+        .ok_or_else(|| io::Error::other("request metadata is nil"))?;
+    Ok(serialize_request_head(request, plan))
+}
+
+/// Serializes only the current response head with the incoming framing.
+fn take_response_head_bytes(metadata: &Mutex<Metadata>, plan: &BodyPlan) -> io::Result<Vec<u8>> {
+    let metadata = metadata.lock().unwrap_or_else(|error| error.into_inner());
+    let response = metadata
+        .response
+        .as_ref()
+        .ok_or_else(|| io::Error::other("response metadata is nil"))?;
+    Ok(serialize_response_head(response, plan))
 }
 
 /// Serializes the current response.
