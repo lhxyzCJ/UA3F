@@ -499,7 +499,12 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "ua3f-paths",
 ]
+
+[[package]]
+name = "ua3f-paths"
+version = "0.1.0"
 
 [[package]]
 name = "unicode-ident"

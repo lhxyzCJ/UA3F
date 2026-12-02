@@ -101,3 +101,5 @@ fn test_os_info_has_uname_fields() {
     assert!(keys.contains(&"machine"));
     assert!(info.iter().all(|(_, value)| !value.is_empty()));
 }
+
+

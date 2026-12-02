@@ -141,3 +141,22 @@ Status: `accepted` = the recommendation is adopted as-is.
 | D25 | `golang.org/x/sys` | research crate | accepted (declared-only) |
 | D26 | `spf13/viper` → `config`+`figment` (partial) | use it + record uncovered behavior | replaced by A4 (hand-rolled `Settings`) |
 | D27 | `go-chi/chi/v5` → `axum` (partial) | use it + record uncovered behavior | accepted (wave 7) |
+
+### A9 — `ua3f-paths` crate for Go filepath behavior
+
+**Decision:** Move `internal/log/path.go` (log dir, log/stats file paths, Go
+`filepath.Join`/`Clean`) from `ua3f-core::log` into its own `ua3f-paths` crate;
+`ua3f-core::log` re-exports it, and the `internal/log/path.go` bridge crate
+depends on it.
+
+**Reason:** rust-anything's gate `runtime` check treats a port's path
+dependencies as part of the port and fails a port that "starts a program"; the
+first bridge attempt depended on `ua3f-core`, whose `daemon` module runs
+`pgrep`/`opkg`/`apk` via `Command`, so the gate failed even though the ported
+functions were clean. A small crate without process spawning keeps one
+implementation shared by the app and the bridge and passes the check.
+
+The first `diff` also caught a real behavior gap: Go's `filepath.Join` cleans
+the path (`./x/**/*.json` -> `x/**/*.json`, empty name drops the trailing
+slash), while `Path::join` does not; `ua3f-paths` implements `filepath.Join` +
+`Clean` and 7 of 213 cases changed after the fix.

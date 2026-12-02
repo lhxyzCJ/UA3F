@@ -118,3 +118,32 @@ function in this repository (see `DECISIONS.md`, A1).
 4. Integration: build `ua3f` binary, `ua3f --version`, `ua3f -g` template
    generation, `ua3f -c config.yaml -t` (test config), then mode-by-mode smoke
    tests as the servers come online.
+
+## rust-anything gate status (definition of done)
+
+`rust-anything go -- UA3F` cannot be used (see DECISIONS A1): Go profiling needs
+`go test`, and the Go bridge only accepts package-level data-only functions.
+The unit migration flow (`bridge` -> `record` -> `port` -> `build` -> `diff` ->
+`gate`) is used for the bridgeable units instead.
+
+| Unit | Crate | Gate | Cases |
+| --- | --- | --- | --- |
+| `internal/log/path.go` | `rust/ua3f-log-path` | **passes** (all 18 checks, 2026-12-02) | 213/213 exact |
+
+Reproduce:
+
+```sh
+rust-anything build rust/ua3f-log-path
+rust-anything diff  rust/ua3f-log-path
+rust-anything gate  rust/ua3f-log-path
+```
+
+`cases.jsonl` and `recorded-from.json` are committed, so the gate is reproducible
+without re-recording. `src/port.rs` delegates to `ua3f-paths`; that crate was
+extracted from `ua3f-core::log` so the gate's `runtime` check (which reads path
+dependencies as part of the port) does not see the process-spawning code in
+`ua3f-core::daemon`.
+
+Next bridgeable units: `internal/daemon/` (blocked at unit level: `SetOOMScoreAdj`
+and `GetOSInfo` are defined twice in build-tag files, so bridge one file at a
+time), `internal/netfilter/` (3 bridgeable), `internal/server/netlink/` (1).

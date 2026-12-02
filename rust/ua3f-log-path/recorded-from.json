@@ -1,0 +1,14 @@
+{
+  "unit": "internal/log/path.go",
+  "files": 1,
+  "fingerprint": "b10be30f5f396e1f",
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false
+  },
+  "cases": 213,
+  "cases_hash": "65c95ef8a3ff6073",
+  "generated": 213,
+  "dropped": 0,
+  "inapplicable": 0
+}

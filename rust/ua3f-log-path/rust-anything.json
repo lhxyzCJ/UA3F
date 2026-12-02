@@ -1,0 +1,60 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/root/UA3f",
+  "unit": "internal/log/path.go",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "path-rs",
+  "exports": [
+    {
+      "name": "GetLogDir",
+      "file": "internal/log/path.go",
+      "line": 19,
+      "params": [],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func GetLogDir() string"
+    },
+    {
+      "name": "GetLogFilePath",
+      "file": "internal/log/path.go",
+      "line": 74,
+      "params": [],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func GetLogFilePath() string"
+    },
+    {
+      "name": "GetStatsFilePath",
+      "file": "internal/log/path.go",
+      "line": 79,
+      "params": [
+        {
+          "name": "name",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func GetStatsFilePath(name string) string"
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "end_state": "bindings"
+}

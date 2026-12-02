@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["ua3f-core"]
+members = ["ua3f-core", "ua3f-paths"]
 
 [workspace.package]
 version = "0.1.0"

@@ -19,11 +19,6 @@ use chrono::FixedOffset;
 
 use crate::config::Config;
 
-/// Linux log directory (mirrors `determineLogDir`).
-pub const LINUX_LOG_DIR: &str = "/var/log/ua3f";
-/// Main log file name.
-pub const LOG_FILE_NAME: &str = "ua3f.log";
-
 /// Rotating log file limits, mirroring the Go `lumberjack.Logger` settings.
 pub const MAX_SIZE_MB: u64 = 5;
 pub const MAX_BACKUPS: usize = 5;
@@ -40,7 +35,6 @@ const LEVEL_DEBUG: u8 = 4;
 const LEVEL_TRACE: u8 = 5;
 
 static MAX_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_INFO);
-static LOG_DIR: OnceLock<String> = OnceLock::new();
 static BROADCASTER: OnceLock<Arc<Broadcaster>> = OnceLock::new();
 static LOGGER_INSTALLED: OnceLock<()> = OnceLock::new();
 
@@ -429,45 +423,13 @@ pub fn log_error_with_addr(src: &str, dest: &str, msg: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Platform paths (port of path.go)
+// Platform paths (port of path.go, in the `ua3f-paths` crate)
 // ---------------------------------------------------------------------------
 
-/// Returns the platform-specific UA3F log directory, creating it if needed.
-pub fn get_log_dir() -> &'static str {
-    LOG_DIR.get_or_init(determine_log_dir).as_str()
-}
-
-fn determine_log_dir() -> String {
-    // Linux: prefer /var/log/ua3f when it is writable.
-    if Path::new(LINUX_LOG_DIR).is_dir() || fs::create_dir_all(LINUX_LOG_DIR).is_ok() {
-        let test_file = Path::new(LINUX_LOG_DIR).join(".write_test");
-        if fs::write(&test_file, b"").is_ok() {
-            let _ = fs::remove_file(&test_file);
-            return LINUX_LOG_DIR.to_string();
-        }
-    }
-    user_log_dir()
-}
-
-fn user_log_dir() -> String {
-    if let Some(home) = std::env::var_os("HOME") {
-        let dir = Path::new(&home).join(".ua3f");
-        if fs::create_dir_all(&dir).is_ok() {
-            return dir.to_string_lossy().into_owned();
-        }
-    }
-    std::env::temp_dir().join("ua3f").to_string_lossy().into_owned()
-}
-
-/// Full path of the main log file.
-pub fn get_log_file_path() -> PathBuf {
-    Path::new(get_log_dir()).join(LOG_FILE_NAME)
-}
-
-/// Full path of a named stats file inside the log directory.
-pub fn get_stats_file_path(name: &str) -> PathBuf {
-    Path::new(get_log_dir()).join(name)
-}
+pub use ua3f_paths::{
+    filepath_join, get_log_dir, get_log_file_path, get_stats_file_path, LINUX_LOG_DIR,
+    LOG_FILE_NAME,
+};
 
 // ---------------------------------------------------------------------------
 // OS info (port of os_unix.go)

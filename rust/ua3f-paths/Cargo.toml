@@ -1,0 +1,7 @@
+[package]
+name = "ua3f-paths"
+version.workspace = true
+edition.workspace = true
+description = "Platform log paths and Go-compatible filepath helpers for UA3F"
+
+[dependencies]

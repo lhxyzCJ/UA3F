@@ -1,0 +1,213 @@
+{"args":[],"fn":"GetLogDir","ok":"/var/log/ua3f","post":true}
+{"args":[],"fn":"GetLogFilePath","ok":"/var/log/ua3f/ua3f.log","post":true}
+{"args":["a:b:cΣΊΣΥΦΟΣ"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a:b:cΣΊΣΥΦΟΣ","post":true}
+{"args":["ünïcödé"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ünïcödé","post":true}
+{"args":["Hello World"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/Hello World","post":true}
+{"args":["ns:key.path"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ns:key.path","post":true}
+{"args":["é"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/é","post":true}
+{"args":["hello world"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hello world","post":true}
+{"args":[""],"fn":"GetStatsFilePath","ok":"/var/log/ua3f","post":true}
+{"args":["İstanbul"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/İstanbul","post":true}
+{"args":["aa"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/aa","post":true}
+{"args":["emoji 👍🏽 mixemoji 👍🏽 mix"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/emoji 👍🏽 mixemoji 👍🏽 mix","post":true}
+{"args":["ΣΊΣΥΦΟΣ"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ΣΊΣΥΦΟΣ","post":true}
+{"args":["src/a/b.ts"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/src/a/b.ts","post":true}
+{"args":[":"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/:","post":true}
+{"args":["😀hello world"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/😀hello world","post":true}
+{"args":["./x/**/*.json"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/x/**/*.json","post":true}
+{"args":["./x/**/*.jsonns:key.path"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/x/**/*.jsonns:key.path","post":true}
+{"args":["日本語のテキスト{name} has {count} items"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/日本語のテキスト{name} has {count} items","post":true}
+{"args":["./x/**/*.jsontab\tseparated"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/x/**/*.jsontab\tseparated","post":true}
+{"args":["straße"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/straße","post":true}
+{"args":["abc"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/abc","post":true}
+{"args":["hello"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hello","post":true}
+{"args":["key_name-1"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/key_name-1","post":true}
+{"args":["a"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a","post":true}
+{"args":["helloline1\nline2"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/helloline1\nline2","post":true}
+{"args":["ΣΊΣΥΦΟΣa:b:c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ΣΊΣΥΦΟΣa:b:c","post":true}
+{"args":["a..b日本語のテキスト"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a..b日本語のテキスト","post":true}
+{"args":["HELLO"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/HELLO","post":true}
+{"args":["ab"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ab","post":true}
+{"args":["a:b:c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a:b:c","post":true}
+{"args":["a..b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a..b","post":true}
+{"args":["helloab"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/helloab","post":true}
+{"args":["﻿bom"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/﻿bom","post":true}
+{"args":["trailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/trailing.","post":true}
+{"args":["line1\nline2straße"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/line1\nline2straße","post":true}
+{"args":["HELLO  padded  "],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/HELLO  padded  ","post":true}
+{"args":["a😀b😀ca..b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a😀b😀ca..b","post":true}
+{"args":["HELLOemoji 👍🏽 mix"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/HELLOemoji 👍🏽 mix","post":true}
+{"args":[".leading"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/.leading","post":true}
+{"args":["emoji 👍🏽 mix"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/emoji 👍🏽 mix","post":true}
+{"args":["src/a/b.tsa..b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/src/a/b.tsa..b","post":true}
+{"args":["😀hello"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/😀hello","post":true}
+{"args":["ünïcödékey_name-1"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ünïcödékey_name-1","post":true}
+{"args":["straßea..b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/straßea..b","post":true}
+{"args":["日本語のテキスト"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/日本語のテキスト","post":true}
+{"args":["tab\tseparated"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/tab\tseparated","post":true}
+{"args":["line1\nline2"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/line1\nline2","post":true}
+{"args":["a:b:ca.b.c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a:b:ca.b.c","post":true}
+{"args":["a😀b😀cns:key.path"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a😀b😀cns:key.path","post":true}
+{"args":["a..bab"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a..bab","post":true}
+{"args":["a😀b😀c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a😀b😀c","post":true}
+{"args":["key_name-1{name} has {count} items"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/key_name-1{name} has {count} items","post":true}
+{"args":["ünïcödéé"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ünïcödéé","post":true}
+{"args":["  padded  tab\tseparated"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/  padded  tab\tseparated","post":true}
+{"args":["😀a"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/😀a","post":true}
+{"args":["  padded  "],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/  padded  ","post":true}
+{"args":["abab"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/abab","post":true}
+{"args":["a:b:cİstanbul"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a:b:cİstanbul","post":true}
+{"args":["ab.leading"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ab.leading","post":true}
+{"args":["a.b.c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a.b.c","post":true}
+{"args":["helloa..b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/helloa..b","post":true}
+{"args":["HELLOΣΊΣΥΦΟΣ"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/HELLOΣΊΣΥΦΟΣ","post":true}
+{"args":["{name} has {count} items"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/{name} has {count} items","post":true}
+{"args":["key_name-1src/a/b.ts"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/key_name-1src/a/b.ts","post":true}
+{"args":["éa..b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/éa..b","post":true}
+{"args":["😀"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/😀","post":true}
+{"args":["HELLOa"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/HELLOa","post":true}
+{"args":["a😀b😀c{name} has {count} items"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a😀b😀c{name} has {count} items","post":true}
+{"args":["tab\tseparatedİstanbul"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/tab\tseparatedİstanbul","post":true}
+{"args":["a:b:cstraße"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a:b:cstraße","post":true}
+{"args":["straßetrailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/straßetrailing.","post":true}
+{"args":["tab\tseparatedtrailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/tab\tseparatedtrailing.","post":true}
+{"args":["./x/**/*.jsonhello world"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/x/**/*.jsonhello world","post":true}
+{"args":["trailing.key_name-1"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/trailing.key_name-1","post":true}
+{"args":[":line1\nline2"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/:line1\nline2","post":true}
+{"args":["trailing../x/**/*.json"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/trailing../x/**/*.json","post":true}
+{"args":["hello worlda..b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hello worlda..b","post":true}
+{"args":["helloΣΊΣΥΦΟΣ"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/helloΣΊΣΥΦΟΣ","post":true}
+{"args":["trailing.a..b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/trailing.a..b","post":true}
+{"args":["hello worldabc"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hello worldabc","post":true}
+{"args":["helloHello World"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/helloHello World","post":true}
+{"args":["日本語のテキスト  padded  "],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/日本語のテキスト  padded  ","post":true}
+{"args":["  padded  line1\nline2"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/  padded  line1\nline2","post":true}
+{"args":["src/a/b.tshello"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/src/a/b.tshello","post":true}
+{"args":["{name} has {count} items./x/**/*.json"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/{name} has {count} items./x/**/*.json","post":true}
+{"args":["hello日本語のテキスト"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hello日本語のテキスト","post":true}
+{"args":["a:b:ctrailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a:b:ctrailing.","post":true}
+{"args":[".leadingHELLO"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/.leadingHELLO","post":true}
+{"args":["line1\nline2src/a/b.ts"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/line1\nline2src/a/b.ts","post":true}
+{"args":[":a.b.c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/:a.b.c","post":true}
+{"args":["key_name-1😀"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/key_name-1😀","post":true}
+{"args":["line1\nline2ΣΊΣΥΦΟΣ"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/line1\nline2ΣΊΣΥΦΟΣ","post":true}
+{"args":[".leading./x/**/*.json"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/.leading./x/**/*.json","post":true}
+{"args":["tab\tseparatedé"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/tab\tseparatedé","post":true}
+{"args":["hellotab\tseparated"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hellotab\tseparated","post":true}
+{"args":["{name} has {count} itemsabc"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/{name} has {count} itemsabc","post":true}
+{"args":["İstanbulab"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/İstanbulab","post":true}
+{"args":["{name} has {count} itemsns:key.path"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/{name} has {count} itemsns:key.path","post":true}
+{"args":["ünïcödéabc"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ünïcödéabc","post":true}
+{"args":["a.b.csrc/a/b.ts"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a.b.csrc/a/b.ts","post":true}
+{"args":["straßehello"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/straßehello","post":true}
+{"args":["ns:key.path{name} has {count} items"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ns:key.path{name} has {count} items","post":true}
+{"args":["abca..b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/abca..b","post":true}
+{"args":["ΣΊΣΥΦΟΣstraße"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ΣΊΣΥΦΟΣstraße","post":true}
+{"args":[":日本語のテキスト"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/:日本語のテキスト","post":true}
+{"args":["﻿boma😀b😀c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/﻿boma😀b😀c","post":true}
+{"args":[":trailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/:trailing.","post":true}
+{"args":["ns:key.pathab"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ns:key.pathab","post":true}
+{"args":["﻿bomtrailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/﻿bomtrailing.","post":true}
+{"args":["hello world.leading"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hello world.leading","post":true}
+{"args":[":straße"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/:straße","post":true}
+{"args":["ΣΊΣΥΦΟΣtab\tseparated"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ΣΊΣΥΦΟΣtab\tseparated","post":true}
+{"args":["a..bns:key.path"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a..bns:key.path","post":true}
+{"args":[".leadingünïcödé"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/.leadingünïcödé","post":true}
+{"args":["key_name-1.leading"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/key_name-1.leading","post":true}
+{"args":["éHELLO"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/éHELLO","post":true}
+{"args":["😀key_name-1"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/😀key_name-1","post":true}
+{"args":["src/a/b.tsa.b.c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/src/a/b.tsa.b.c","post":true}
+{"args":["aemoji 👍🏽 mix"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/aemoji 👍🏽 mix","post":true}
+{"args":["a:b:ckey_name-1"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a:b:ckey_name-1","post":true}
+{"args":["emoji 👍🏽 mixns:key.path"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/emoji 👍🏽 mixns:key.path","post":true}
+{"args":["a😀b😀cHELLO"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a😀b😀cHELLO","post":true}
+{"args":["a😀"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a😀","post":true}
+{"args":["abca"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/abca","post":true}
+{"args":["straße:"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/straße:","post":true}
+{"args":["ünïcödé.leading"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ünïcödé.leading","post":true}
+{"args":["a.b.c:"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a.b.c:","post":true}
+{"args":["abcabc"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/abcabc","post":true}
+{"args":["ns:key.pathabc"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ns:key.pathabc","post":true}
+{"args":["a.b.cstraße"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a.b.cstraße","post":true}
+{"args":["a:b:ca"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a:b:ca","post":true}
+{"args":["src/a/b.tstrailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/src/a/b.tstrailing.","post":true}
+{"args":["straßeİstanbul"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/straßeİstanbul","post":true}
+{"args":["trailing.İstanbul"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/trailing.İstanbul","post":true}
+{"args":["﻿bomsrc/a/b.ts"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/﻿bomsrc/a/b.ts","post":true}
+{"args":["./x/**/*.jsoné"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/x/**/*.jsoné","post":true}
+{"args":[".leadinga😀b😀c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/.leadinga😀b😀c","post":true}
+{"args":["ΣΊΣΥΦΟΣa.b.c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ΣΊΣΥΦΟΣa.b.c","post":true}
+{"args":["ns:key.pathHello World"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ns:key.pathHello World","post":true}
+{"args":["{name} has {count} itemsünïcödé"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/{name} has {count} itemsünïcödé","post":true}
+{"args":["ΣΊΣΥΦΟΣHello World"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ΣΊΣΥΦΟΣHello World","post":true}
+{"args":["a..b:"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a..b:","post":true}
+{"args":["hello world:"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hello world:","post":true}
+{"args":["src/a/b.tstab\tseparated"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/src/a/b.tstab\tseparated","post":true}
+{"args":["İstanbula"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/İstanbula","post":true}
+{"args":["HELLOkey_name-1"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/HELLOkey_name-1","post":true}
+{"args":["emoji 👍🏽 mixtrailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/emoji 👍🏽 mixtrailing.","post":true}
+{"args":["a.b.cns:key.path"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a.b.cns:key.path","post":true}
+{"args":["hellotrailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hellotrailing.","post":true}
+{"args":[".leadingHello World"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/.leadingHello World","post":true}
+{"args":["Hello WorldΣΊΣΥΦΟΣ"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/Hello WorldΣΊΣΥΦΟΣ","post":true}
+{"args":["  padded  😀"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/  padded  😀","post":true}
+{"args":["./x/**/*.json😀"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/x/**/*.json😀","post":true}
+{"args":[".leadingns:key.path"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/.leadingns:key.path","post":true}
+{"args":["abchello world"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/abchello world","post":true}
+{"args":["emoji 👍🏽 mixΣΊΣΥΦΟΣ"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/emoji 👍🏽 mixΣΊΣΥΦΟΣ","post":true}
+{"args":[":.leading"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/:.leading","post":true}
+{"args":["abchello"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/abchello","post":true}
+{"args":["key_name-1ab"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/key_name-1ab","post":true}
+{"args":["a..ba.b.c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a..ba.b.c","post":true}
+{"args":["éünïcödé"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/éünïcödé","post":true}
+{"args":[".leadingstraße"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/.leadingstraße","post":true}
+{"args":["straße.leading"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/straße.leading","post":true}
+{"args":["Hello Worlda.b.c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/Hello Worlda.b.c","post":true}
+{"args":["ΣΊΣΥΦΟΣ  padded  "],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ΣΊΣΥΦΟΣ  padded  ","post":true}
+{"args":["hello worldtab\tseparated"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hello worldtab\tseparated","post":true}
+{"args":["ahello world"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ahello world","post":true}
+{"args":["hello./x/**/*.json"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hello./x/**/*.json","post":true}
+{"args":[".leading{name} has {count} items"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/.leading{name} has {count} items","post":true}
+{"args":["éa😀b😀c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/éa😀b😀c","post":true}
+{"args":["src/a/b.ts﻿bom"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/src/a/b.ts﻿bom","post":true}
+{"args":["a..b.leading"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a..b.leading","post":true}
+{"args":[":😀"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/:😀","post":true}
+{"args":["straßens:key.path"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/straßens:key.path","post":true}
+{"args":["İstanbulstraße"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/İstanbulstraße","post":true}
+{"args":["key_name-1hello world"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/key_name-1hello world","post":true}
+{"args":["key_name-1a"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/key_name-1a","post":true}
+{"args":["akey_name-1"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/akey_name-1","post":true}
+{"args":["hello:"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/hello:","post":true}
+{"args":["  padded  HELLO"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/  padded  HELLO","post":true}
+{"args":["helloİstanbul"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/helloİstanbul","post":true}
+{"args":["emoji 👍🏽 mixünïcödé"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/emoji 👍🏽 mixünïcödé","post":true}
+{"args":["ns:key.path﻿bom"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ns:key.path﻿bom","post":true}
+{"args":["a{name} has {count} items"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a{name} has {count} items","post":true}
+{"args":[":Hello World"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/:Hello World","post":true}
+{"args":["a:b:c  padded  "],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a:b:c  padded  ","post":true}
+{"args":["astraße"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/astraße","post":true}
+{"args":["ΣΊΣΥΦΟΣ﻿bom"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ΣΊΣΥΦΟΣ﻿bom","post":true}
+{"args":["ünïcödétrailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ünïcödétrailing.","post":true}
+{"args":["日本語のテキストline1\nline2"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/日本語のテキストline1\nline2","post":true}
+{"args":["a😀b😀c😀"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a😀b😀c😀","post":true}
+{"args":["{name} has {count} itemsa..b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/{name} has {count} itemsa..b","post":true}
+{"args":["😀a.b.c"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/😀a.b.c","post":true}
+{"args":["abtrailing."],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/abtrailing.","post":true}
+{"args":["{name} has {count} itemsİstanbul"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/{name} has {count} itemsİstanbul","post":true}
+{"args":["ΣΊΣΥΦΟΣa"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ΣΊΣΥΦΟΣa","post":true}
+{"args":["a😀b😀chello world"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a😀b😀chello world","post":true}
+{"args":["Hello Worldsrc/a/b.ts"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/Hello Worldsrc/a/b.ts","post":true}
+{"args":["ΣΊΣΥΦΟΣabc"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ΣΊΣΥΦΟΣabc","post":true}
+{"args":["a..bünïcödé"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a..bünïcödé","post":true}
+{"args":["straßeünïcödé"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/straßeünïcödé","post":true}
+{"args":["héllo wörld"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/héllo wörld","post":true}
+{"args":["👍🏽 thumbs"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/👍🏽 thumbs","post":true}
+{"args":["日本語"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/日本語","post":true}
+{"args":["ılık ırmak"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/ılık ırmak","post":true}
+{"args":["👨‍👩‍👧 family"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/👨‍👩‍👧 family","post":true}
+{"args":["a b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a b","post":true}
+{"args":["a😀b"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a😀b","post":true}
+{"args":["a²b x½ y①"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a²b x½ y①","post":true}
+{"args":["aⅠb Ⅻ"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/aⅠb Ⅻ","post":true}
+{"args":["a𐐀b 𝐀bc"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/a𐐀b 𝐀bc","post":true}
+{"args":["कि ٣٤"],"fn":"GetStatsFilePath","ok":"/var/log/ua3f/कि ٣٤","post":true}
