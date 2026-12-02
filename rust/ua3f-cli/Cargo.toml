@@ -1,0 +1,18 @@
+[package]
+name = "ua3f-cli"
+description = "UA3F command line entry point (port of cmd/ and main.go)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ua3f"
+path = "src/main.rs"
+
+[dependencies]
+ua3f-core = { path = "../ua3f-core" }
+ua3f-api = { path = "../ua3f-api" }
+ua3f-server = { path = "../ua3f-server" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync", "io-util"] }
+clap.workspace = true
+log.workspace = true

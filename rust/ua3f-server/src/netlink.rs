@@ -1,0 +1,525 @@
+//! Port of `internal/server/netlink`: L3 packet modification through a helper
+//! NFQUEUE (TTL / TCP timestamp / initial window / IPv4 ID / QUIC block).
+//!
+//! The Go implementation can offload the same changes to a tc BPF program; the
+//! BPF loader is not ported yet (the Rust port returns an error when
+//! `l3-rewrite.bpf-offload` is enabled, matching the Go behaviour when the BPF
+//! program cannot be loaded).
+
+use std::sync::Arc;
+
+use ua3f_core::common::wire::TcpHeader;
+use ua3f_core::common::{Packet, Restartable, Rewriter, Server, ServerError};
+use ua3f_core::config::{Config, L3RewriteConfig};
+use ua3f_netfilter::{
+    Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner, SystemRunner, HELPER_QUEUE,
+};
+
+use crate::base::SO_INJECT_MARK;
+use crate::nfq::{NfqVerdict, NfqueueServer as NfqServer, PacketHandler};
+
+const TABLE: &str = "mangle";
+const POSTROUTING: &str = "POSTROUTING";
+const NFT_TABLE: &str = "UA3F_HELPER";
+
+/// `internal/server/netlink.Server`.
+pub struct NetlinkServer {
+    cfg: Arc<Config>,
+    firewall: Arc<Firewall>,
+    nfq: NfqServer,
+}
+
+impl NetlinkServer {
+    pub fn new(cfg: Arc<Config>) -> Self {
+        Self::with_runner(cfg, Arc::new(SystemRunner))
+    }
+
+    pub fn with_runner(cfg: Arc<Config>, runner: Arc<dyn Runner>) -> Self {
+        Self::with_runner_and_backend(cfg, runner, None)
+    }
+
+    pub fn with_runner_and_backend(
+        cfg: Arc<Config>,
+        runner: Arc<dyn Runner>,
+        backend: Option<Backend>,
+    ) -> Self {
+        let firewall = match backend {
+            Some(backend) => Firewall::with_backend(runner, backend),
+            None => Firewall::new(runner),
+        };
+        Self {
+            cfg,
+            firewall: Arc::new(firewall),
+            nfq: NfqServer::new(HELPER_QUEUE),
+        }
+    }
+
+    pub fn firewall(&self) -> &Arc<Firewall> {
+        &self.firewall
+    }
+
+    pub fn base_config(&self) -> Arc<Config> {
+        self.cfg.clone()
+    }
+
+    fn l3(&self) -> L3RewriteConfig {
+        self.cfg.l3_rewrite.clone()
+    }
+}
+
+/// `clearTCPTimestamp`: drop TCP timestamp options (kind 8) and NOP/EOL.
+pub fn clear_tcp_timestamp(tcp: &mut TcpHeader) -> bool {
+    if tcp.options.is_empty() {
+        return false;
+    }
+    let mut modified = false;
+    let mut kept: Vec<u8> = Vec::with_capacity(tcp.options.len());
+    let mut index = 0usize;
+    while index < tcp.options.len() {
+        let kind = tcp.options[index];
+        if kind == 0 {
+            break;
+        }
+        if kind == 1 {
+            index += 1;
+            continue;
+        }
+        let Some(&length) = tcp.options.get(index + 1) else {
+            break;
+        };
+        let length = length as usize;
+        if length < 2 || index + length > tcp.options.len() {
+            break;
+        }
+        if kind == 8 {
+            modified = true;
+            index += length;
+            continue;
+        }
+        kept.extend_from_slice(&tcp.options[index..index + length]);
+        index += length;
+    }
+    if !modified {
+        return false;
+    }
+    while !kept.len().is_multiple_of(4) {
+        kept.push(0);
+    }
+    tcp.options = kept;
+    tcp.data_offset = (5 + tcp.options.len() / 4) as u8;
+    true
+}
+
+/// `setInitialTCPWindow`: force a 65535 window on the initial SYN.
+pub fn set_initial_tcp_window(tcp: &mut TcpHeader) -> bool {
+    let syn = tcp.flags & TcpHeader::SYN != 0;
+    let ack = tcp.flags & TcpHeader::ACK != 0;
+    if !syn || ack || tcp.window == 65535 {
+        return false;
+    }
+    tcp.window = 65535;
+    true
+}
+
+/// `zeroIPID`: clear the IPv4 identification field.
+pub fn zero_ip_id(packet: &mut Packet) -> bool {
+    if packet.is_ipv6 {
+        return false;
+    }
+    let Some(ipv4) = packet.ipv4.as_mut() else {
+        return false;
+    };
+    if ipv4.identification == 0 {
+        return false;
+    }
+    ipv4.identification = 0;
+    true
+}
+
+fn handle_packet(packet: &mut Packet, l3: &L3RewriteConfig) -> NfqVerdict {
+    let mut modified = false;
+    if l3.tcpts {
+        modified |= clear_tcp_timestamp(&mut packet.tcp);
+    }
+    if l3.tcpwin {
+        modified |= set_initial_tcp_window(&mut packet.tcp);
+    }
+    if l3.ipid {
+        modified |= zero_ip_id(packet);
+    }
+    if !modified {
+        return NfqVerdict::accept();
+    }
+    match packet.serialize() {
+        Ok(payload) => NfqVerdict {
+            payload: Some(payload),
+            ct_mark: None,
+            accept: true,
+        },
+        Err(error) => {
+            log::error!("packet.Serialize error={error}");
+            NfqVerdict::accept()
+        }
+    }
+}
+
+/// `ingressTTL`: forwarding decrements TTL after the ingress hook.
+pub fn ingress_ttl(ttl: u8) -> u8 {
+    if ttl == 255 {
+        ttl
+    } else {
+        ttl + 1
+    }
+}
+
+impl FirewallHooks for NetlinkServer {
+    fn nft_setup(&self, fw: &Firewall, cfg: &Config) -> Result<(), NetfilterError> {
+        let l3 = &cfg.l3_rewrite;
+        let mut table = fw.table().clone();
+        table.name = NFT_TABLE.to_string();
+        let nft = Nft::new(fw.runner(), table.clone());
+        let family = &table.family;
+        let name = &table.name;
+        let mut lines: Vec<String> = vec![format!("add table {family} {name}")];
+        if l3.ttl {
+            lines.push(format!(
+                "add chain {family} {name} TTL {{ type filter hook postrouting priority mangle; }}"
+            ));
+            lines.push(format!(
+                "add rule {family} {name} TTL mark {SO_INJECT_MARK} counter return"
+            ));
+            lines.push(format!(
+                "add rule {family} {name} TTL ip ttl set {}",
+                l3.ttl_value
+            ));
+        }
+        if (l3.tcpts || l3.tcpwin) && !l3.ipid {
+            lines.push(format!(
+                "add chain {family} {name} HOOK_TCP_SYN {{ type filter hook postrouting priority mangle; }}"
+            ));
+            lines.push(format!(
+                "add rule {family} {name} HOOK_TCP_SYN {IPT_RULE_IGNORE_PORTS_NFT}"
+            ));
+            lines.push(format!(
+                "add rule {family} {name} HOOK_TCP_SYN tcp flags syn counter queue num {} bypass",
+                self.nfq.queue_num()
+            ));
+        }
+        if l3.ipid {
+            lines.push(format!(
+                "add chain {family} {name} HELPER_QUEUE {{ type filter hook postrouting priority mangle; }}"
+            ));
+            if l3.tcpwin || l3.tcpts {
+                lines.push(format!(
+                    "add rule {family} {name} HELPER_QUEUE tcp flags syn counter queue num {} bypass",
+                    self.nfq.queue_num()
+                ));
+            }
+            lines.push(format!(
+                "add rule {family} {name} HELPER_QUEUE ip id != 0 meta l4proto tcp counter queue num {} bypass",
+                self.nfq.queue_num()
+            ));
+        }
+        if l3.block_quic {
+            lines.push(format!(
+                "add chain {family} {name} BLOCK_QUIC {{ type filter hook postrouting priority mangle; }}"
+            ));
+            lines.push(format!(
+                "add rule {family} {name} BLOCK_QUIC meta l4proto udp udp dport 443 counter drop"
+            ));
+        }
+        if l3.ttl && ua3f_netfilter::flow_offload_enabled() {
+            if let Ok(device) = ua3f_netfilter::get_lan_device() {
+                lines.push(format!(
+                    "add chain {family} {name} TTL_INGRESS {{ type filter hook ingress device \"{device}\" priority mangle; }}"
+                ));
+                lines.push(format!(
+                    "add rule {family} {name} TTL_INGRESS ip ttl set {}",
+                    ingress_ttl(l3.ttl_value)
+                ));
+            } else {
+                log::warn!("nftSetup netfilter.GetLanDevice failed");
+            }
+        }
+        nft.run_script(&lines)
+    }
+
+    fn nft_cleanup(&self, fw: &Firewall) -> Result<(), NetfilterError> {
+        let mut table = fw.table().clone();
+        table.name = NFT_TABLE.to_string();
+        Nft::new(fw.runner(), table).delete_table()
+    }
+
+    fn ipt_setup(&self, fw: &Firewall, cfg: &Config) -> Result<(), NetfilterError> {
+        let l3 = &cfg.l3_rewrite;
+        let ipt = ua3f_netfilter::Iptables::new(fw.runner());
+        if l3.ttl {
+            ipt.append(
+                TABLE,
+                POSTROUTING,
+                &[
+                    "-m",
+                    "mark",
+                    "!",
+                    "--mark",
+                    &SO_INJECT_MARK.to_string(),
+                    "-j",
+                    "TTL",
+                    "--ttl-set",
+                    &l3.ttl_value.to_string(),
+                ],
+            )?;
+            if ua3f_netfilter::flow_offload_enabled() {
+                self.nft_setup(fw, cfg)?;
+            }
+        }
+        if (l3.tcpts || l3.tcpwin) && !l3.ipid {
+            let rule = self.tcp_syn_queue_rule();
+            let refs: Vec<&str> = rule.iter().map(|arg| arg.as_str()).collect();
+            ipt.append(TABLE, POSTROUTING, &refs)?;
+        }
+        if l3.ipid {
+            let rule = self.ip_queue_rule();
+            let refs: Vec<&str> = rule.iter().map(|arg| arg.as_str()).collect();
+            ipt.append(TABLE, POSTROUTING, &refs)?;
+        }
+        if l3.block_quic {
+            ipt.append(TABLE, POSTROUTING, &["-p", "udp", "--dport", "443", "-j", "DROP"])?;
+        }
+        Ok(())
+    }
+
+    fn ipt_cleanup(&self, fw: &Firewall) -> Result<(), NetfilterError> {
+        let ipt = ua3f_netfilter::Iptables::new(fw.runner());
+        let _ = ipt.delete(
+            TABLE,
+            POSTROUTING,
+            &[
+                "-m",
+                "mark",
+                "!",
+                "--mark",
+                &SO_INJECT_MARK.to_string(),
+                "-j",
+                "TTL",
+                "--ttl-set",
+                &self.cfg.l3_rewrite.ttl_value.to_string(),
+            ],
+        );
+        let ip_rule = self.ip_queue_rule();
+        let ip_refs: Vec<&str> = ip_rule.iter().map(|arg| arg.as_str()).collect();
+        let _ = ipt.delete(TABLE, POSTROUTING, &ip_refs);
+        let syn_rule = self.tcp_syn_queue_rule();
+        let syn_refs: Vec<&str> = syn_rule.iter().map(|arg| arg.as_str()).collect();
+        let _ = ipt.delete(TABLE, POSTROUTING, &syn_refs);
+        let _ = ipt.delete(TABLE, POSTROUTING, &["-p", "udp", "--dport", "443", "-j", "DROP"]);
+        if self.cfg.l3_rewrite.ttl {
+            let _ = self.nft_cleanup(fw);
+        }
+        Ok(())
+    }
+}
+
+/// nft rule for `NftRuleIgnorePorts` (the Go constant is reused by the helper
+/// chains).
+const IPT_RULE_IGNORE_PORTS_NFT: &str =
+    "tcp sport { 22, 51080, 51090 } counter return";
+
+impl NetlinkServer {
+    fn tcp_syn_queue_rule(&self) -> Vec<String> {
+        vec![
+            "-p".to_string(),
+            "tcp".to_string(),
+            "--tcp-flags".to_string(),
+            "SYN".to_string(),
+            "SYN".to_string(),
+            "-j".to_string(),
+            "NFQUEUE".to_string(),
+            "--queue-num".to_string(),
+            self.nfq.queue_num().to_string(),
+            "--queue-bypass".to_string(),
+        ]
+    }
+
+    fn ip_queue_rule(&self) -> Vec<String> {
+        vec![
+            "-p".to_string(),
+            "tcp".to_string(),
+            "-j".to_string(),
+            "NFQUEUE".to_string(),
+            "--queue-num".to_string(),
+            self.nfq.queue_num().to_string(),
+            "--queue-bypass".to_string(),
+        ]
+    }
+}
+
+impl Server for NetlinkServer {
+    fn start(&mut self) -> Result<(), ServerError> {
+        let l3 = self.l3();
+        let enabled = l3.ttl || l3.tcpts || l3.tcpwin || l3.ipid || l3.block_quic;
+        if !enabled {
+            return Ok(());
+        }
+        if l3.bpf_offload {
+            return Err(ServerError::Message(
+                "BPF TC offload is not ported yet, please disable l3-rewrite.bpf-offload".to_string(),
+            ));
+        }
+        self.firewall
+            .setup(&self.cfg, self)
+            .map_err(|error| ServerError::Message(error.to_string()))?;
+        log::info!(
+            "Packet modification configuration ttl={} ttl_value={} tcpts={} ipid={} tcp_init_window={} block_quic={}",
+            l3.ttl,
+            l3.ttl_value,
+            l3.tcpts,
+            l3.ipid,
+            l3.tcpwin,
+            l3.block_quic
+        );
+        if l3.tcpts || l3.tcpwin || l3.ipid {
+            let l3 = l3.clone();
+            let handler: PacketHandler =
+                Arc::new(move |packet: &mut Packet| handle_packet(packet, &l3));
+            self.nfq.set_handler(handler);
+            self.nfq.start()?;
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), ServerError> {
+        let _ = self.firewall.cleanup(self);
+        self.nfq.close();
+        Ok(())
+    }
+
+    fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Server>, ServerError> {
+        let mut new_server =
+            Self::with_runner(Arc::new(cfg.clone()), self.firewall.runner().clone());
+        new_server.start()?;
+        self.nfq.close();
+        Ok(Box::new(new_server))
+    }
+
+    fn rewriter(&self) -> Option<Arc<dyn Rewriter>> {
+        None
+    }
+}
+
+impl Restartable for NetlinkServer {
+    fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Restartable>, ServerError> {
+        let mut new_server = Self::with_runner(Arc::new(cfg.clone()), self.firewall.runner().clone());
+        new_server.start()?;
+        Server::close(self)?;
+        Ok(Box::new(new_server))
+    }
+
+    fn close(&mut self) -> Result<(), ServerError> {
+        Server::close(self)
+    }
+}
+
+impl std::fmt::Debug for NetlinkServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NetlinkServer")
+            .field("queue_num", &self.nfq.queue_num())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ua3f_netfilter::MockRunner;
+
+    fn tcp_default() -> TcpHeader {
+        TcpHeader {
+            src_port: 0,
+            dst_port: 0,
+            seq: 0,
+            ack: 0,
+            data_offset: 5,
+            ns: false,
+            flags: 0,
+            window: 0,
+            checksum: 0,
+            urgent: 0,
+            options: Vec::new(),
+        }
+    }
+
+    fn build() -> (NetlinkServer, Arc<MockRunner>) {
+        let mock = Arc::new(MockRunner::new());
+        let runner: Arc<dyn Runner> = mock.clone();
+        let cfg = Config {
+            l3_rewrite: L3RewriteConfig {
+                ttl: true,
+                ttl_value: 64,
+                tcpts: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let server =
+            NetlinkServer::with_runner_and_backend(Arc::new(cfg), runner, Some(Backend::Ipt));
+        (server, mock)
+    }
+
+    #[test]
+    fn iptables_setup_installs_ttl_and_queue_rules() {
+        let (server, mock) = build();
+        let firewall = server.firewall().clone();
+        firewall.setup(&server.base_config(), &server).expect("setup");
+        let lines = mock.command_lines();
+        assert!(lines.contains(&"iptables -t mangle -A POSTROUTING -m mark ! --mark 3217 -j TTL --ttl-set 64".to_string()));
+        assert!(lines.contains(&"iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN SYN -j NFQUEUE --queue-num 10301 --queue-bypass".to_string()));
+    }
+
+    #[test]
+    fn clears_tcp_timestamp_and_pads_options() {
+        let mut tcp = TcpHeader {
+            options: vec![2, 4, 0x05, 0xb4, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 1, 3, 3, 7],
+            data_offset: 10,
+            ..tcp_default()
+        };
+        assert!(clear_tcp_timestamp(&mut tcp));
+        assert_eq!(tcp.options, vec![2, 4, 0x05, 0xb4, 3, 3, 7, 0]);
+        assert_eq!(tcp.data_offset, 7);
+    }
+
+    #[test]
+    fn sets_window_only_on_syn_without_ack() {
+        let mut tcp = TcpHeader {
+            flags: TcpHeader::SYN,
+            window: 1024,
+            ..tcp_default()
+        };
+        assert!(set_initial_tcp_window(&mut tcp));
+        assert_eq!(tcp.window, 65535);
+        assert!(!set_initial_tcp_window(&mut tcp));
+        let mut tcp = TcpHeader {
+            flags: TcpHeader::SYN | TcpHeader::ACK,
+            window: 1024,
+            ..tcp_default()
+        };
+        assert!(!set_initial_tcp_window(&mut tcp));
+    }
+
+    #[test]
+    fn ingress_ttl_saturates() {
+        assert_eq!(ingress_ttl(64), 65);
+        assert_eq!(ingress_ttl(255), 255);
+    }
+
+    #[test]
+    fn bpf_offload_is_reported_as_unsupported() {
+        let mut cfg = Config::default();
+        cfg.l3_rewrite.bpf_offload = true;
+        cfg.l3_rewrite.ttl = true;
+        let mut server = NetlinkServer::with_runner(Arc::new(cfg), Arc::new(MockRunner::new()));
+        let error = server.start().expect_err("bpf offload must fail");
+        assert!(error.to_string().contains("BPF TC offload is not ported yet"));
+    }
+}

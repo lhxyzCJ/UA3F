@@ -25,7 +25,7 @@ Generated from `rust-anything analyze . --whole-app` (plan JSON kept at
 | `ua3f-netfilter` | `netfilter`, `bpf::{sockmap, tc}`, `netlink` | `internal/netfilter`, `internal/bpf/...`, `internal/server/netlink` |
 | `ua3f-server` | `base`, `http`, `socks5`, `redirect`, `tproxy`, `nfqueue`, `desync` | `internal/server/...` |
 | `ua3f-api` | `api` | `internal/api` |
-| `ua3f-cli` | `main`, `cmd` | `main.go`, `cmd/` |
+| `ua3f-cli` | `main`, `cli` | `main.go`, `cmd/` |
 
 The workspace currently contains `ua3f-core` (config, sniff, common, log,
 daemon, statistics), `ua3f-paths` (Go-compatible path helpers extracted so the
@@ -49,7 +49,7 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 1 | `internal/daemon/` | 188 | `ua3f-core::daemon` | [x] |
 | 1 | `internal/log/` | 261 | `ua3f-core::log` | [x] |
 | 2 | `internal/mitm/` | 356 | `ua3f-mitm::mitm` | [x] CA/cert cache/hostname filter/TLS middleman (`openssl` PKCS#12 + `rustls`); prelude replay (DECISIONS A18) |
-| 2 | `internal/netfilter/` | 758 | `ua3f-netfilter::netfilter` | [ ] |
+| 2 | `internal/netfilter/` | 758 | `ua3f-netfilter::{firewall,nftables,iptables}` | [x] shell-out to `nft`/`iptables`/`ipset`/`ip`/`sysctl` through a `Runner` trait (mockable), auto backend detection, LAN/nexthop/GID discovery, tproxy route + skip-IP/domain sets (DECISIONS A20) |
 | 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [x] raw HTTP response written through `ConnLink::write_l`; cross-host `REDIRECT-HEADER` deferred (DECISIONS A15) |
 | 2 | `internal/statistics/` | 432 | `ua3f-core::statistics` | [x] |
 | 3 | `internal/rule/action/body/` | 95 | `ua3f-rule::action::body` | [x] |
@@ -58,18 +58,18 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 5 | `internal/rule/match/` | 778 | `ua3f-rule::matcher` | [x] (`match` is a Rust keyword) |
 | 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [x] per-direction ordered writer tasks, TLS/HTTP sniffing, request/response rule loop, drop/reject, cache, WebSocket fallback, `SO_MARK` connect + `SO_ORIGINAL_DST`; MitM wiring and BPF sockmap offload deferred (DECISIONS A19) |
 | 6 | `internal/rule/` | 108 | `ua3f-rule::engine` | [x] |
-| 6 | `internal/server/desync/` | 620 | `ua3f-server::desync` | [ ] |
-| 6 | `internal/server/netlink/` | 534 | `ua3f-netfilter::netlink` | [ ] |
+| 6 | `internal/server/desync/` | 620 | `ua3f-server::desync` | [x] reorder via NFQUEUE 10901 (`serialize_with_desync`), inject via raw sockets (SYN-ACK+data, TTL check, SO_MARK 0xc91), mangle chains/nft chains (DECISIONS A20) |
+| 6 | `internal/server/netlink/` | 534 | `ua3f-server::netlink` | [x] L3 helper: TTL (`TTL` target / nft `ip ttl set`, ingress variant when flow offload is on), TCP timestamp strip, initial window, IPv4 ID zeroing, QUIC block, helper NFQUEUE 10301; tc-BPF offload deliberately errors (`bpf-offload` requires the deferred BPF wave) |
 | 7 | `internal/api/` | 315 | `ua3f-api::api` | [x] axum router, Bearer auth, rules JSON via `Rule::to_json`/`Action::to_json`, chunked + WebSocket logs, restart via `ConfigLoader`; pprof routes answer 501 (DECISIONS A16) |
 | 7 | `internal/rewrite/` | 589 | `ua3f-rewrite::rewrite` | [x] |
 | 8 | `internal/server/http/` | 209 | `ua3f-server::http` | [x] manual HTTP/1.1 proxy loop + `CONNECT` hijack into the base loop; `https` absolute-form requests answer 502 (clients use `CONNECT`) |
-| 8 | `internal/server/nfqueue/` | 487 | `ua3f-server::nfqueue` | [ ] |
-| 8 | `internal/server/redirect/` | 440 | `ua3f-server::redirect` | [ ] |
+| 8 | `internal/server/nfqueue/` | 487 | `ua3f-server::nfqueue` | [x] NFQUEUE 10201 with conntrack marks 201/202 and sniff marks 10201-10216, cache for NotHTTP destinations, nft `@ih` queue condition, iptables fallback; vendored `ua3f-nfq` adds CTA_MARK support (DECISIONS A20) |
+| 8 | `internal/server/redirect/` | 440 | `ua3f-server::redirect` | [x] nat REDIRECT chain + nft `redirect to :port`, `SO_ORIGINAL_DST` recovery, LAN/IP/port/skip sets, `SO_MARK` connect |
 | 8 | `internal/server/socks5/` | 353 | `ua3f-server::socks5` | [x] no-auth handshake, `CONNECT`/`BIND`/`UDP ASSOCIATE` (datagram relay, loopback client detection mirrors Go) |
-| 8 | `internal/server/tproxy/` | 786 | `ua3f-server::tproxy` | [ ] |
-| 9 | `internal/server/` | 48 | `ua3f-server::server` | [ ] |
-| 10 | `cmd/` | 331 | `ua3f-cli::cmd` | [ ] |
-| 11 | `main.go` | 9 | `ua3f-cli::main` | [ ] |
+| 8 | `internal/server/tproxy/` | 786 | `ua3f-server::tproxy` | [x] `IP_TRANSPARENT` listener + local_addr original destination, tproxy policy route (fwmark/table 0x1c9), nft PREROUTING/OUTPUT tproxy rules + iptables TPROXY/MARK/owner fallback, sidecar chain for ShellCrash |
+| 9 | `internal/server/` | 48 | `ua3f-server::server` | [x] `new_server` dispatch (HTTP/SOCKS5/TPROXY/REDIRECT/NFQUEUE) + recorder/rewriter/MitM construction; sockmap offload deferred |
+| 10 | `cmd/` | 331 | `ua3f-cli::cli` | [x] clap CLI for all documented flags, config file + `UA3F_*` env + flag precedence, `-v`/`-g`, daemon setup, API server, helper/desync/main server wiring, SIGHUP restart; `cert` subcommand deferred (Go-only CA helpers, the Rust MitM generates its CA in-process) |
+| 11 | `main.go` | 9 | `ua3f-cli::main` | [x] tokio entry point, signal loop (SIGINT/SIGTERM/SIGHUP), graceful `close_system` |
 
 Implementation order inside a wave: dependency-free units first. In wave 1 the
 non-eBPF units (`common`, `log`, `daemon`) are done before the two `bpf` units.

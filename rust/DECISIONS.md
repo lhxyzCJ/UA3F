@@ -285,3 +285,28 @@ Two pieces are deliberately deferred: (a) `TryOffload`/`DeleteOffload` into
 the BPF sockmap (needs the `bpf` wave), and (b) MitM interception wiring inside
 `ProcessLR` (the sniffed TLS bytes are currently forwarded untouched when a
 `MiddleMan` exists; the middleman itself is ported in `ua3f-mitm`).
+
+## A20. Netfilter via system binaries, vendored nfqueue, and the remaining modes
+
+The netfilter layer shells out to the same system tools the Go implementation
+drives through `go-iptables`/`knftables`: `iptables`, `ipset`, `nft`, `ip`,
+`sysctl` and `ubus`. A `Runner` trait abstracts process execution so every
+command sequence is asserted in unit tests with `MockRunner`, and backend
+detection (nft vs iptables, OpenWrt kmod packages) mirrors
+`internal/netfilter.Setup`.
+
+`ua3f-nfq` is a vendored copy of the `nfq` crate (MIT/Apache-2.0, 0.2.6) with
+one patch: `Conntrack`/`Message` expose and set `CTA_MARK`, which the
+`nfqueue` mode needs to drive the sniffing state machine through conntrack
+marks. Using the crate keeps the netlink wire format in one place; the patch
+is small and upstreamable.
+
+`redirect`, `tproxy`, `nfqueue`, `desync` and `netlink` follow the Go structure
+one-to-one: each owns a `Firewall` (nft/iptables hooks), reuses `BaseServer`
+where Go does, and exposes `Server`/`Restartable`. The `desync` injector uses
+raw `SOCK_RAW` sockets and `sendto` with `SO_MARK`/`SO_PRIORITY`, and the
+`netlink` helper's TCP-timestamp stripper parses/rebuilds raw TCP options.
+Two Go features are explicitly not ported: the tc/sockmap eBPF programs (the
+`bpf` wave stays `[!]`; enabling `l3-rewrite.bpf-offload` returns a clear
+error) and the `ua3f cert` helper subcommand (the Rust MitM generates its CA
+in-process through `openssl`; `-g` template generation remains).

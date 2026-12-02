@@ -1,0 +1,195 @@
+//! iptables/ipset command helpers (port of `internal/netfilter/iptables.go`).
+//!
+//! Go uses go-iptables (netlink); this port shells out to the `iptables` and
+//! `ipset` binaries with the same rule arguments.
+
+use std::sync::Arc;
+
+use crate::firewall::NetfilterError;
+use crate::runner::Runner;
+
+/// `! -i br-lan -j RETURN`
+pub const IPT_RULE_IGNORE_BR_LAN: &[&str] = &["!", "-i", "br-lan", "-j", "RETURN"];
+/// `-m conntrack --ctdir REPLY -j RETURN`
+pub const IPT_RULE_IGNORE_REPLY: &[&str] = &["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"];
+/// `-m set --match-set UA3F_LAN dst -j RETURN`
+pub const IPT_RULE_IGNORE_LAN: &[&str] = &[
+    "-m", "set", "--match-set", "UA3F_LAN", "dst", "-j", "RETURN",
+];
+/// `-m set --match-set UA3F_SKIP_IPSET dst -j RETURN`
+pub const IPT_RULE_IGNORE_IP: &[&str] = &[
+    "-m", "set", "--match-set", "UA3F_SKIP_IPSET", "dst", "-j", "RETURN",
+];
+/// `-p tcp -m multiport --dports 22,51080,51090 -j RETURN`
+pub const IPT_RULE_IGNORE_PORTS: &[&str] = &[
+    "-p", "tcp", "-m", "multiport", "--dports", "22,51080,51090", "-j", "RETURN",
+];
+
+/// iptables/ipset command helper.
+pub struct Iptables<'a> {
+    runner: &'a Arc<dyn Runner>,
+}
+
+impl<'a> Iptables<'a> {
+    pub fn new(runner: &'a Arc<dyn Runner>) -> Self {
+        Self { runner }
+    }
+
+    fn run(&self, program: &str, args: &[&str]) -> Result<(), NetfilterError> {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        let output = self.runner.run(program, &owned)?;
+        if !output.success() {
+            return Err(NetfilterError::Command {
+                program: program.to_string(),
+                args: owned,
+                stderr: output.stderr,
+            });
+        }
+        Ok(())
+    }
+
+    /// `iptables -t <table> -A <chain> <rule...>`
+    pub fn append(&self, table: &str, chain: &str, rule: &[&str]) -> Result<(), NetfilterError> {
+        let mut args = vec!["-t", table, "-A", chain];
+        args.extend_from_slice(rule);
+        self.run("iptables", &args)
+    }
+
+    /// `iptables -t <table> -I <chain> <position> <rule...>`
+    pub fn insert(
+        &self,
+        table: &str,
+        chain: &str,
+        position: i32,
+        rule: &[&str],
+    ) -> Result<(), NetfilterError> {
+        let position = position.to_string();
+        let mut args = vec!["-t", table, "-I", chain, position.as_str()];
+        args.extend_from_slice(rule);
+        self.run("iptables", &args)
+    }
+
+    /// `iptables -t <table> -D <chain> <rule...>`
+    pub fn delete(&self, table: &str, chain: &str, rule: &[&str]) -> Result<(), NetfilterError> {
+        let mut args = vec!["-t", table, "-D", chain];
+        args.extend_from_slice(rule);
+        self.run("iptables", &args)
+    }
+
+    /// `iptables -t <table> -N <chain>`
+    pub fn new_chain(&self, table: &str, chain: &str) -> Result<(), NetfilterError> {
+        self.run("iptables", &["-t", table, "-N", chain])
+    }
+
+    /// `iptables -t <table> -F <chain>` then `-X <chain>`.
+    pub fn clear_and_delete_chain(&self, table: &str, chain: &str) {
+        let _ = self.run("iptables", &["-t", table, "-F", chain]);
+        let _ = self.run("iptables", &["-t", table, "-X", chain]);
+    }
+
+    /// Whether the `ipset` binary is usable (`ipset --version`).
+    pub fn ipset_check(&self) -> bool {
+        match self
+            .runner
+            .run("ipset", &["--version".to_string()])
+        {
+            Ok(output) => output.success(),
+            Err(_) => false,
+        }
+    }
+
+    /// `ipset create <name> <type> family <family> [timeout N] [exist]`.
+    pub fn ipset_create(
+        &self,
+        name: &str,
+        set_type: &str,
+        family: &str,
+        timeout: Option<u64>,
+        exist: bool,
+    ) -> Result<(), NetfilterError> {
+        let timeout = timeout.map(|value| value.to_string());
+        let mut args: Vec<&str> = vec!["create", name, set_type, "family", family];
+        if let Some(timeout) = timeout.as_deref() {
+            args.extend_from_slice(&["timeout", timeout]);
+        }
+        if exist {
+            args.push("exist");
+        }
+        self.run("ipset", &args)
+    }
+
+    /// `ipset add <name> <entry> [-exist]`.
+    pub fn ipset_add(&self, name: &str, entry: &str, exist: bool) -> Result<(), NetfilterError> {
+        let mut args = vec!["add", name, entry];
+        if exist {
+            args.push("-exist");
+        }
+        self.run("ipset", &args)
+    }
+
+    /// `ipset destroy <name>`.
+    pub fn ipset_destroy(&self, name: &str) -> Result<(), NetfilterError> {
+        self.run("ipset", &["destroy", name])
+    }
+
+    /// `ipset flush <name>`.
+    pub fn ipset_flush(&self, name: &str) -> Result<(), NetfilterError> {
+        self.run("ipset", &["flush", name])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::MockRunner;
+
+    #[test]
+    fn append_renders_iptables_command() {
+        let mock = Arc::new(MockRunner::new());
+        let runner: Arc<dyn Runner> = mock.clone();
+        let ipt = Iptables::new(&runner);
+        ipt.append("nat", "UA3F", IPT_RULE_IGNORE_BR_LAN)
+            .expect("append");
+        assert_eq!(
+            mock.command_lines(),
+            vec!["iptables -t nat -A UA3F ! -i br-lan -j RETURN".to_string()]
+        );
+    }
+
+    #[test]
+    fn insert_and_delete_render_positions() {
+        let mock = Arc::new(MockRunner::new());
+        let runner: Arc<dyn Runner> = mock.clone();
+        let ipt = Iptables::new(&runner);
+        ipt.insert("nat", "PREROUTING", 1, &["-p", "tcp", "-j", "UA3F"])
+            .expect("insert");
+        ipt.delete("nat", "PREROUTING", &["-p", "tcp", "-j", "UA3F"])
+            .expect("delete");
+        assert_eq!(
+            mock.command_lines(),
+            vec![
+                "iptables -t nat -I PREROUTING 1 -p tcp -j UA3F".to_string(),
+                "iptables -t nat -D PREROUTING -p tcp -j UA3F".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ipset_commands() {
+        let mock = Arc::new(MockRunner::new());
+        let runner: Arc<dyn Runner> = mock.clone();
+        let ipt = Iptables::new(&runner);
+        ipt.ipset_create("UA3F_LAN", "hash:net", "inet", None, false)
+            .expect("create");
+        ipt.ipset_add("UA3F_LAN", "10.0.0.0/8", true).expect("add");
+        ipt.ipset_destroy("UA3F_LAN").expect("destroy");
+        assert_eq!(
+            mock.command_lines(),
+            vec![
+                "ipset create UA3F_LAN hash:net family inet".to_string(),
+                "ipset add UA3F_LAN 10.0.0.0/8 -exist".to_string(),
+                "ipset destroy UA3F_LAN".to_string(),
+            ]
+        );
+    }
+}

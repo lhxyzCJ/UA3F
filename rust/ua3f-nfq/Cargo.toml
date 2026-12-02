@@ -1,0 +1,15 @@
+[package]
+name = "ua3f-nfq"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Vendored fork of nfq 0.2.6 adding conntrack mark support (NFQA_CT/CTA_MARK)"
+
+[features]
+ct = []
+
+[dependencies]
+bytes = "1.5"
+libc = "0.2"
+rustix = { version = "1", features = ["param", "net"] }
+zerocopy = { version = "0.8", features = ["derive"] }

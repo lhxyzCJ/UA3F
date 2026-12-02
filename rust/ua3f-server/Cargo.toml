@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 ua3f-core = { path = "../ua3f-core" }
 ua3f-mitm = { path = "../ua3f-mitm" }
+ua3f-netfilter = { path = "../ua3f-netfilter" }
+ua3f-nfq = { path = "../ua3f-nfq" }
 ua3f-rewrite = { path = "../ua3f-rewrite" }
 tokio.workspace = true
 log.workspace = true

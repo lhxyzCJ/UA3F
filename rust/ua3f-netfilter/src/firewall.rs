@@ -1,0 +1,802 @@
+//! Firewall setup shared by the transparent proxy modes.
+//!
+//! Port of `internal/netfilter/firewall.go`, `iptables.go` and `nftables.go`.
+//! Backend detection mirrors the Go implementation: nftables is preferred when
+//! the binary exists (and, on OpenWrt, the tproxy/nfqueue kmods are installed);
+//! otherwise iptables+ipset is used. Commands are generated here and executed
+//! through a [`Runner`], which keeps the rules testable without root.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use ua3f_core::config::{Config, ServerMode};
+use ua3f_core::daemon;
+
+use crate::nftables::Nft;
+use crate::runner::{RunOutput, Runner};
+
+pub const NFT: &str = "nft";
+pub const IPT: &str = "ipt";
+
+pub const LANSET: &str = "UA3F_LAN";
+pub const SKIP_IPSET: &str = "UA3F_SKIP_IPSET";
+pub const SKIP_PORTS: &str = "22,51080,51090";
+pub const FAKEIP_RANGE: &str = "198.18.0.0/16,198.18.0.1/15,28.0.0.1/8";
+pub const HELPER_QUEUE: u16 = 10301;
+pub const DESYNC_REORDER_QUEUE: u16 = 10901;
+pub const DESYNC_INJECT_QUEUE: u16 = 10902;
+
+pub const OC: &str = "openclash";
+pub const SC: &str = "shellcrash";
+
+pub const LAN_CIDRS: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+
+pub const LAN6_CIDRS: &[&str] = &[
+    "::/128",
+    "::1/128",
+    "::ffff:0:0/96",
+    "64:ff9b::/96",
+    "2001:db8::/32",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+
+pub const SKIP_DOMAINS: &[&str] = &[
+    "st.dl.eccdnx.com",
+    "st.dl.bscstorage.net",
+    "st.dl.pinyuncloud.com",
+    "dl.steam.clngaa.com",
+    "cdn-ws.content.steamchina.com",
+    "cdn-qc.content.steamchina.com",
+    "cdn-ali.content.steamchina.com",
+    "xz.pphimalayanrt.com",
+    "lv.queniujq.cn",
+    "alibaba.cdn.steampipe.steamcontent.com",
+];
+
+/// Errors raised while preparing the firewall.
+#[derive(Debug, thiserror::Error)]
+pub enum NetfilterError {
+    #[error("command failed: {program} {args:?}: {stderr}")]
+    Command {
+        program: String,
+        args: Vec<String>,
+        stderr: String,
+    },
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("unsupported or no firewall backend: {0}")]
+    NoBackend(String),
+    #[error("nftables setup function is nil")]
+    NftSetupMissing,
+    #[error("iptables setup function is nil")]
+    IptSetupMissing,
+    #[error("no route found for wan interface")]
+    NoWanRoute,
+    #[error("no device found for lan interface")]
+    NoLanDevice,
+    #[error("device {0} not found")]
+    DeviceNotFound(String),
+    #[error("bridge {0} has no members")]
+    EmptyBridge(String),
+    #[error("parse error: {0}")]
+    Parse(String),
+}
+
+/// Which firewall backend is in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Nft,
+    Ipt,
+}
+
+impl Backend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Backend::Nft => NFT,
+            Backend::Ipt => IPT,
+        }
+    }
+}
+
+/// nftables table used by every mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NftTable {
+    pub name: String,
+    pub family: String,
+}
+
+impl Default for NftTable {
+    fn default() -> Self {
+        Self {
+            name: "UA3F".to_string(),
+            family: "inet".to_string(),
+        }
+    }
+}
+
+/// Mode-specific firewall callbacks (the Go `Firewall` function fields).
+pub trait FirewallHooks {
+    fn nft_setup(&self, fw: &Firewall, cfg: &Config) -> Result<(), NetfilterError>;
+    fn nft_cleanup(&self, fw: &Firewall) -> Result<(), NetfilterError>;
+    fn ipt_setup(&self, fw: &Firewall, cfg: &Config) -> Result<(), NetfilterError>;
+    fn ipt_cleanup(&self, fw: &Firewall) -> Result<(), NetfilterError>;
+}
+
+/// Shared firewall handle: backend detection plus rule helpers.
+pub struct Firewall {
+    runner: Arc<dyn Runner>,
+    backend: Mutex<Option<Backend>>,
+    table: NftTable,
+}
+
+impl Firewall {
+    pub fn new(runner: Arc<dyn Runner>) -> Self {
+        Self {
+            runner,
+            backend: Mutex::new(None),
+            table: NftTable::default(),
+        }
+    }
+
+    /// Build a firewall with a fixed backend (tests / explicit configuration).
+    pub fn with_backend(runner: Arc<dyn Runner>, backend: Backend) -> Self {
+        Self {
+            runner,
+            backend: Mutex::new(Some(backend)),
+            table: NftTable::default(),
+        }
+    }
+
+    pub fn runner(&self) -> &Arc<dyn Runner> {
+        &self.runner
+    }
+
+    pub fn table(&self) -> &NftTable {
+        &self.table
+    }
+
+    pub fn backend(&self) -> Option<Backend> {
+        *self.backend.lock().expect("backend")
+    }
+
+    /// nftables helper bound to this firewall's table.
+    pub fn nft(&self) -> Nft<'_> {
+        Nft::new(&self.runner, self.table.clone())
+    }
+
+    /// Run `program` and turn a non-zero exit into an error.
+    pub fn run(&self, program: &str, args: &[&str]) -> Result<RunOutput, NetfilterError> {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        let output = self.runner.run(program, &owned)?;
+        if !output.success() {
+            return Err(NetfilterError::Command {
+                program: program.to_string(),
+                args: owned,
+                stderr: output.stderr.clone(),
+            });
+        }
+        Ok(output)
+    }
+
+    /// Detect the backend, run the mode setup callbacks and return the backend.
+    pub fn setup(
+        &self,
+        cfg: &Config,
+        hooks: &dyn FirewallHooks,
+    ) -> Result<Backend, NetfilterError> {
+        let _ = self.cleanup(hooks);
+        let backend = match self.backend() {
+            Some(backend) => backend,
+            None => detect_backend(cfg),
+        };
+        *self.backend.lock().expect("backend") = Some(backend);
+        log::info!("Setup firewall backend={}", backend.as_str());
+        log::debug!("Exempt LAN CIDRs {:?}", lan_cidrs());
+        let result = match backend {
+            Backend::Nft => hooks.nft_setup(self, cfg),
+            Backend::Ipt => hooks.ipt_setup(self, cfg),
+        };
+        if let Err(error) = &result {
+            let _ = self.cleanup(hooks);
+            log::error!("firewall setup failed error={error}");
+        }
+        self.dump_nftables();
+        self.dump_iptables();
+        result?;
+        Ok(backend)
+    }
+
+    /// Run both cleanup callbacks (the Go implementation always tries both).
+    pub fn cleanup(&self, hooks: &dyn FirewallHooks) -> Result<(), NetfilterError> {
+        if let Err(error) = hooks.nft_cleanup(self) {
+            log::debug!("nftables cleanup error={error}");
+        }
+        if let Err(error) = hooks.ipt_cleanup(self) {
+            log::debug!("iptables cleanup error={error}");
+        }
+        Ok(())
+    }
+
+    pub fn dump_nftables(&self) {
+        if let Ok(output) = self
+            .runner
+            .run("nft", &["--handle".to_string(), "list".to_string(), "ruleset".to_string()])
+        {
+            if output.success() {
+                log::debug!("nftables ruleset:\n{}", output.stdout);
+            }
+        }
+    }
+
+    pub fn dump_iptables(&self) {
+        for table in ["filter", "nat", "mangle", "raw"] {
+            let args: Vec<String> = ["-t", table, "-L", "-v", "-n", "--line-numbers"]
+                .iter()
+                .map(|arg| (*arg).to_string())
+                .collect();
+            if let Ok(output) = self.runner.run("iptables", &args) {
+                if output.success() {
+                    log::debug!("iptables table({table}):\n{}", output.stdout);
+                }
+            }
+        }
+    }
+
+    /// Add one IP to the skip set (nftables element or ipset entry).
+    pub fn add_skip_ip(&self, ip: IpAddr) -> Result<(), NetfilterError> {
+        match self.backend() {
+            Some(Backend::Nft) => self.nft().add_skip_ips(&[ip.to_string()], ip.is_ipv6()),
+            Some(Backend::Ipt) => {
+                let args = vec![
+                    "add".to_string(),
+                    SKIP_IPSET.to_string(),
+                    ip.to_string(),
+                    "-exist".to_string(),
+                ];
+                let output = self.runner.run("ipset", &args)?;
+                if !output.success() {
+                    return Err(NetfilterError::Command {
+                        program: "ipset".to_string(),
+                        args,
+                        stderr: output.stderr,
+                    });
+                }
+                Ok(())
+            }
+            None => Err(NetfilterError::NoBackend("none".to_string())),
+        }
+    }
+
+    /// Resolve the static skip domains and add them to the skip set.
+    pub fn add_skip_domains(&self) -> Result<(), NetfilterError> {
+        let (v4, v6) = resolve_domains(SKIP_DOMAINS);
+        match self.backend() {
+            Some(Backend::Nft) => {
+                if !v4.is_empty() {
+                    if let Err(error) = self.nft().add_skip_ips(&v4, false) {
+                        log::warn!("nft add skip ipv4 error={error}");
+                        return Err(error);
+                    }
+                }
+                if !v6.is_empty() {
+                    if let Err(error) = self.nft().add_skip_ips(&v6, true) {
+                        log::warn!("nft add skip ipv6 error={error}");
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            }
+            Some(Backend::Ipt) => {
+                for addr in &v4 {
+                    let args = vec![
+                        "add".to_string(),
+                        SKIP_IPSET.to_string(),
+                        addr.clone(),
+                        "-exist".to_string(),
+                    ];
+                    self.runner.run("ipset", &args)?;
+                }
+                // The ipset is IPv4-only (family inet); IPv6 entries fail in Go too.
+                for addr in &v6 {
+                    let args = vec![
+                        "add".to_string(),
+                        SKIP_IPSET.to_string(),
+                        addr.clone(),
+                        "-exist".to_string(),
+                    ];
+                    if let Ok(output) = self.runner.run("ipset", &args) {
+                        if !output.success() {
+                            log::debug!("ipset skip ipv6 error={}", output.stderr);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            None => Err(NetfilterError::NoBackend("none".to_string())),
+        }
+    }
+
+    /// `ip rule add fwmark ... table ...` + local routes (tproxy).
+    pub fn add_tproxy_route(&self, fwmark: u16, route_table: u16) -> Result<(), NetfilterError> {
+        for args in [
+            ["-w", "net.bridge.bridge-nf-call-iptables=0"],
+            ["-w", "net.bridge.bridge-nf-call-ip6tables=0"],
+        ] {
+            let _ = self.run("sysctl", &args);
+        }
+        let fwmark = fwmark.to_string();
+        let route_table = route_table.to_string();
+        self.run(
+            "ip",
+            &["rule", "add", "fwmark", &fwmark, "table", &route_table],
+        )?;
+        self.run(
+            "ip",
+            &["route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", &route_table],
+        )?;
+        if let Err(error) = self.run(
+            "ip",
+            &["-6", "rule", "add", "fwmark", &fwmark, "table", &route_table],
+        ) {
+            log::info!("ip -6 rule add error={error}");
+        }
+        if let Err(error) = self.run(
+            "ip",
+            &["-6", "route", "add", "local", "::/0", "dev", "lo", "table", &route_table],
+        ) {
+            log::info!("ip -6 route add error={error}");
+        }
+        Ok(())
+    }
+
+    /// Remove the tproxy routing rules.
+    pub fn delete_tproxy_route(&self, fwmark: u16, route_table: u16) {
+        let fwmark = fwmark.to_string();
+        let route_table = route_table.to_string();
+        let _ = self.run("ip", &["rule", "del", "fwmark", &fwmark, "table", &route_table]);
+        let _ = self.run("ip", &["route", "flush", "table", &route_table]);
+        let _ = self.run(
+            "ip",
+            &["-6", "rule", "del", "fwmark", &fwmark, "table", &route_table],
+        );
+        let _ = self.run("ip", &["-6", "route", "flush", "table", &route_table]);
+    }
+}
+
+/// Detect the preferred firewall backend (mirrors `detectFirewallBackend`).
+pub fn detect_backend(cfg: &Config) -> Backend {
+    let is_openwrt = daemon::is_open_wrt();
+    if is_openwrt {
+        log::info!("Detected OpenWrt environment");
+    }
+    let nft_available = daemon::is_command_available("nft");
+    let ipt_available = daemon::is_command_available("iptables");
+    let nft_tproxy_available = daemon::is_package_installed("kmod-nft-tproxy") && nft_available;
+    let nft_nfqueue_available = daemon::is_package_installed("kmod-nft-queue") && nft_available;
+    let tproxy_needed = cfg.server_mode == ServerMode::Tproxy;
+    let nfqueue_needed = cfg.tcp_initial_window
+        || cfg.tcp_timestamp
+        || cfg.ipid
+        || cfg.server_mode == ServerMode::Nfqueue
+        || cfg.desync.reorder
+        || cfg.desync.inject;
+
+    let select_nft = || {
+        if !nft_available {
+            return false;
+        }
+        if !is_openwrt {
+            return true;
+        }
+        if nfqueue_needed && !nft_nfqueue_available {
+            return false;
+        }
+        if tproxy_needed && !nft_tproxy_available {
+            return false;
+        }
+        true
+    };
+    if select_nft() {
+        return Backend::Nft;
+    }
+    if ipt_available {
+        return Backend::Ipt;
+    }
+    log::warn!("No firewall backend detected");
+    Backend::Nft
+}
+
+/// Resolve domains to IPv4/IPv6 string addresses (deduplicated, in order).
+pub fn resolve_domains(domains: &[&str]) -> (Vec<String>, Vec<String>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for domain in domains {
+        let addrs = match (*domain, 0u16).to_socket_addrs() {
+            Ok(addrs) => addrs.collect::<Vec<SocketAddr>>(),
+            Err(error) => {
+                log::warn!("resolve domain failed domain={domain} error={error}");
+                continue;
+            }
+        };
+        for addr in addrs {
+            let ip = addr.ip();
+            match ip {
+                IpAddr::V4(ip) => push_unique(&mut v4, ip.to_string()),
+                IpAddr::V6(ip) => push_unique(&mut v6, ip.to_string()),
+            }
+        }
+    }
+    (v4, v6)
+}
+
+fn push_unique(list: &mut Vec<String>, value: String) {
+    if !list.contains(&value) {
+        list.push(value);
+    }
+}
+
+/// Base LAN CIDRs, with the WAN nexthop ranges removed and local /32s appended
+/// (port of `initLanCidrs`). Initialized once, like the Go package `init`.
+pub fn lan_cidrs() -> &'static [String] {
+    static CIDRS: OnceLock<Vec<String>> = OnceLock::new();
+    CIDRS.get_or_init(|| {
+        let mut cidrs: Vec<String> = LAN_CIDRS.iter().map(|cidr| (*cidr).to_string()).collect();
+        let Some(nexthops) = get_wan_nexthops() else {
+            return cidrs;
+        };
+        let ranges: Vec<(IpAddr, u8)> = LAN_CIDRS
+            .iter()
+            .filter_map(|cidr| parse_cidr(cidr).ok())
+            .collect();
+        let wan_ips: Vec<IpAddr> = nexthops
+            .iter()
+            .filter_map(|nexthop| nexthop.parse::<IpAddr>().ok())
+            .collect();
+        let mut keep: Vec<usize> = Vec::new();
+        for (index, (network, prefix)) in ranges.iter().enumerate() {
+            let removed = wan_ips
+                .iter()
+                .any(|ip| cidr_contains(*network, *prefix, *ip));
+            if !removed {
+                keep.push(index);
+            }
+        }
+        cidrs = keep
+            .iter()
+            .map(|index| cidrs[*index].clone())
+            .collect::<Vec<String>>();
+        if let Ok(local) = get_local_ipv4_cidrs() {
+            for local_cidr in local {
+                let Some((ip, _)) = parse_cidr(&local_cidr).ok() else {
+                    continue;
+                };
+                let covered = keep
+                    .iter()
+                    .any(|index| cidr_contains(ranges[*index].0, ranges[*index].1, ip));
+                if !covered {
+                    cidrs.push(local_cidr);
+                }
+            }
+        }
+        cidrs
+    })
+}
+
+/// Skip GIDs string, with the sidecar specific GID appended (Go `initSkipGids`).
+pub fn skip_gids() -> &'static str {
+    static GIDS: OnceLock<String> = OnceLock::new();
+    GIDS.get_or_init(|| {
+        let mut gids = "453".to_string();
+        if daemon::is_command_running("openclash") {
+            gids.push_str(",7890");
+        } else if daemon::is_command_running("ShellCrash") {
+            gids.push_str(",65534");
+        } else if daemon::is_package_installed("luci-app-openclash") {
+            gids.push_str(",7890");
+        } else if shellclash_exists() {
+            gids.push_str(",65534");
+        } else {
+            gids.push_str(",7890");
+        }
+        gids
+    })
+}
+
+/// Sidecar type (OpenClash or ShellCrash), mirroring the Go package variable.
+pub fn sidecar() -> &'static str {
+    static SIDECAR: OnceLock<String> = OnceLock::new();
+    SIDECAR.get_or_init(|| {
+        if daemon::is_command_running("openclash")
+            || daemon::is_package_installed("luci-app-openclash")
+            || !shellclash_exists()
+        {
+            OC.to_string()
+        } else {
+            SC.to_string()
+        }
+    })
+}
+
+fn shellclash_exists() -> bool {
+    daemon::is_command_running("shellclash") || daemon::is_command_running("shellcrash")
+}
+
+/// WAN nexthops from `ubus call network.interface.wan status`.
+pub fn get_wan_nexthops() -> Option<Vec<String>> {
+    let runner = crate::runner::SystemRunner;
+    let output = runner
+        .run(
+            "ubus",
+            &[
+                "call".to_string(),
+                "network.interface.wan".to_string(),
+                "status".to_string(),
+            ],
+        )
+        .ok()?;
+    if !output.success() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&output.stdout).ok()?;
+    let route = parsed.get("route")?.as_array()?;
+    let nexthops: Vec<String> = route
+        .iter()
+        .filter_map(|entry| entry.get("nexthop")?.as_str().map(str::to_string))
+        .collect();
+    if nexthops.is_empty() {
+        None
+    } else {
+        Some(nexthops)
+    }
+}
+
+/// IPv4 addresses of the local interfaces as /32 CIDRs.
+pub fn get_local_ipv4_cidrs() -> Result<Vec<String>, NetfilterError> {
+    let mut cidrs = Vec::new();
+    for (ip, prefix) in interface_addrs()? {
+        if let IpAddr::V4(ip) = ip {
+            let _ = prefix;
+            cidrs.push(format!("{ip}/32"));
+        }
+    }
+    Ok(cidrs)
+}
+
+/// LAN device from `ubus call network.interface.lan status` (bridge members resolved).
+pub fn get_lan_device() -> Result<String, NetfilterError> {
+    let runner = crate::runner::SystemRunner;
+    let output = runner.run(
+        "ubus",
+        &[
+            "call".to_string(),
+            "network.interface.lan".to_string(),
+            "status".to_string(),
+        ],
+    )?;
+    if !output.success() {
+        return Err(NetfilterError::Command {
+            program: "ubus".to_string(),
+            args: vec![
+                "call".to_string(),
+                "network.interface.lan".to_string(),
+                "status".to_string(),
+            ],
+            stderr: output.stderr,
+        });
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&output.stdout).map_err(|error| NetfilterError::Parse(error.to_string()))?;
+    let device = parsed
+        .get("device")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if device.is_empty() {
+        return Err(NetfilterError::NoLanDevice);
+    }
+    let output = runner.run(
+        "ubus",
+        &[
+            "call".to_string(),
+            "network.device".to_string(),
+            "status".to_string(),
+        ],
+    )?;
+    if !output.success() {
+        return Ok(device);
+    }
+    let devices: serde_json::Value = serde_json::from_str(&output.stdout)
+        .map_err(|error| NetfilterError::Parse(error.to_string()))?;
+    let Some(entry) = devices.get(&device) else {
+        return Err(NetfilterError::DeviceNotFound(device));
+    };
+    let is_bridge = entry.get("type").and_then(|value| value.as_str()) == Some("bridge");
+    if !is_bridge {
+        return Ok(device);
+    }
+    let members: Vec<String> = entry
+        .get("bridge-members")
+        .and_then(|value| value.as_array())
+        .map(|members| {
+            members
+                .iter()
+                .filter_map(|member| member.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    members
+        .into_iter()
+        .next()
+        .ok_or(NetfilterError::EmptyBridge(device))
+}
+
+/// Whether nftables/iptables flow offload is active (`FlowOffloadEnabled`).
+pub fn flow_offload_enabled() -> bool {
+    let runner = crate::runner::SystemRunner;
+    let nft_args: Vec<String> = ["list", "chain", "inet", "fw4", "forward"]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+    if let Ok(output) = runner.run("nft", &nft_args) {
+        if output.success() && output.stdout.contains("flow add") {
+            return true;
+        }
+    }
+    let ipt_args: Vec<String> = ["-t", "filter", "-L", "forward"]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+    if let Ok(output) = runner.run("iptables", &ipt_args) {
+        if output.success() && output.stdout.contains("FLOWOFFLOAD") {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_cidr(cidr: &str) -> Result<(IpAddr, u8), NetfilterError> {
+    let (addr, prefix) = cidr
+        .split_once('/')
+        .ok_or_else(|| NetfilterError::Parse(format!("invalid CIDR {cidr}")))?;
+    let addr: IpAddr = addr
+        .parse()
+        .map_err(|error: std::net::AddrParseError| NetfilterError::Parse(error.to_string()))?;
+    let prefix: u8 = prefix
+        .parse()
+        .map_err(|error: std::num::ParseIntError| NetfilterError::Parse(error.to_string()))?;
+    Ok((addr, prefix))
+}
+
+fn cidr_contains(network: IpAddr, prefix: u8, ip: IpAddr) -> bool {
+    match (network, ip) {
+        (IpAddr::V4(network), IpAddr::V4(ip)) => {
+            let mask = if prefix >= 32 {
+                u32::MAX
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            (u32::from(network) & mask) == (u32::from(ip) & mask)
+        }
+        (IpAddr::V6(network), IpAddr::V6(ip)) => {
+            let mask = if prefix >= 128 {
+                u128::MAX
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            (u128::from(network) & mask) == (u128::from(ip) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Interface addresses with their prefixes via `getifaddrs`.
+pub fn interface_addrs() -> Result<Vec<(IpAddr, u8)>, NetfilterError> {
+    let mut addrs = Vec::new();
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut current = ifap;
+        while !current.is_null() {
+            let ifa = &*current;
+            if !ifa.ifa_addr.is_null() {
+                let family = i32::from((*ifa.ifa_addr).sa_family);
+                match family {
+                    libc::AF_INET => {
+                        let sin = ifa.ifa_addr as *const libc::sockaddr_in;
+                        let octets = (*sin).sin_addr.s_addr.to_ne_bytes();
+                        let ip = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+                        let prefix = if ifa.ifa_netmask.is_null() {
+                            32
+                        } else {
+                            let mask = ifa.ifa_netmask as *const libc::sockaddr_in;
+                            (*mask).sin_addr.s_addr
+                                .to_be()
+                                .leading_ones() as u8
+                        };
+                        addrs.push((IpAddr::V4(ip), prefix));
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = ifa.ifa_addr as *const libc::sockaddr_in6;
+                        let ip = Ipv6Addr::from((*sin6).sin6_addr.s6_addr);
+                        let prefix = if ifa.ifa_netmask.is_null() {
+                            128
+                        } else {
+                            let mask = ifa.ifa_netmask as *const libc::sockaddr_in6;
+                            (*mask)
+                                .sin6_addr
+                                .s6_addr
+                                .iter()
+                                .map(|byte| byte.leading_ones() as u8)
+                                .sum::<u8>()
+                        };
+                        addrs.push((IpAddr::V6(ip), prefix));
+                    }
+                    _ => {}
+                }
+            }
+            current = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    Ok(addrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_cidrs_base_list_matches_go() {
+        assert_eq!(LAN_CIDRS.len(), 9);
+        assert!(LAN_CIDRS.contains(&"192.168.0.0/16"));
+        assert!(LAN6_CIDRS.contains(&"fc00::/7"));
+        assert_eq!(SKIP_DOMAINS.len(), 10);
+    }
+
+    #[test]
+    fn cidr_matching() {
+        let (network, prefix) = parse_cidr("192.168.0.0/16").expect("cidr");
+        assert!(cidr_contains(network, prefix, "192.168.1.5".parse().expect("ip")));
+        assert!(!cidr_contains(network, prefix, "10.0.0.1".parse().expect("ip")));
+        let (network, prefix) = parse_cidr("fc00::/7").expect("cidr");
+        assert!(cidr_contains(network, prefix, "fd00::1".parse().expect("ip")));
+        assert!(!cidr_contains(network, prefix, "2001:db8::1".parse().expect("ip")));
+    }
+
+    #[test]
+    fn resolve_domains_deduplicates() {
+        let (v4, v6) = resolve_domains(&["localhost", "localhost", "invalid.invalid"]);
+        assert!(!v4.is_empty());
+        assert!(v6.is_empty());
+        assert_eq!(v4, vec!["127.0.0.1".to_string()]);
+    }
+
+    #[test]
+    fn interface_addrs_contains_loopback() {
+        let addrs = interface_addrs().expect("addrs");
+        assert!(addrs
+            .iter()
+            .any(|(ip, _)| matches!(ip, IpAddr::V4(ip) if ip.is_loopback())));
+    }
+
+    #[test]
+    fn skip_gids_and_sidecar_are_initialized() {
+        assert!(skip_gids().starts_with("453,"));
+        assert!(matches!(sidecar(), OC | SC));
+    }
+}

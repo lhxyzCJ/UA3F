@@ -171,6 +171,7 @@ async fn sniff_required<S: AsyncRead + Unpin>(
 }
 
 /// `base.Server` (without the mode-specific listener fields).
+#[derive(Clone)]
 pub struct BaseServer {
     pub cfg: Arc<Config>,
     pub rewriter: Arc<dyn Rewriter>,

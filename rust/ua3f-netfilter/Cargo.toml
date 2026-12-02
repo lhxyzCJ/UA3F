@@ -1,0 +1,11 @@
+[package]
+name = "ua3f-netfilter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ua3f-core = { path = "../ua3f-core" }
+log.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+libc.workspace = true
