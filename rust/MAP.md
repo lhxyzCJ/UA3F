@@ -47,7 +47,7 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 2 | `internal/mitm/` | 356 | `ua3f-mitm::mitm` | [ ] |
 | 2 | `internal/netfilter/` | 758 | `ua3f-netfilter::netfilter` | [ ] |
 | 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [ ] |
-| 2 | `internal/statistics/` | 432 | `ua3f-core::statistics` | [ ] |
+| 2 | `internal/statistics/` | 432 | `ua3f-core::statistics` | [x] |
 | 3 | `internal/rule/action/body/` | 95 | `ua3f-rule::action::body` | [ ] |
 | 3 | `internal/rule/action/header/` | 343 | `ua3f-rule::action::header` | [ ] |
 | 4 | `internal/rule/action/` | 231 | `ua3f-rule::action` | [ ] |
