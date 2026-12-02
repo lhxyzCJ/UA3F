@@ -10,6 +10,7 @@ ua3f-paths = { path = "../ua3f-paths" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+toml.workspace = true
 thiserror.workspace = true
 log.workspace = true
 chrono.workspace = true

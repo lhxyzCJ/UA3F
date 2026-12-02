@@ -34,6 +34,12 @@ fn build_server(
     (server, mock)
 }
 
+fn has_command(lines: &[String], expected: &str) -> bool {
+    lines
+        .iter()
+        .any(|line| line.strip_suffix(" --wait").unwrap_or(line) == expected)
+}
+
 #[test]
 fn iptables_setup_renders_expected_rules() {
     let (server, mock) = build_server(Backend::Ipt, false, 1122);
@@ -44,12 +50,23 @@ fn iptables_setup_renders_expected_rules() {
     let lines = mock.command_lines();
     assert!(lines.contains(&"ipset create UA3F_LAN hash:net family inet".to_string()));
     assert!(lines.contains(&"ipset create UA3F_SKIP_IPSET hash:ip family inet timeout 3600".to_string()));
-    assert!(lines.contains(&"iptables -t nat -N UA3F".to_string()));
-    assert!(lines.contains(&"iptables -t nat -I PREROUTING 1 -p tcp -j UA3F".to_string()));
-    assert!(lines.contains(&"iptables -t nat -A UA3F ! -i br-lan -j RETURN".to_string()));
-    assert!(lines.contains(&"iptables -t nat -A UA3F -m set --match-set UA3F_LAN dst -j RETURN".to_string()));
-    assert!(lines
-        .contains(&"iptables -t nat -A UA3F -p tcp -j REDIRECT --to-ports 1122".to_string()));
+    assert!(has_command(&lines, "iptables -t nat -N UA3F"));
+    assert!(has_command(
+        &lines,
+        "iptables -t nat -I PREROUTING 1 -p tcp -j UA3F"
+    ));
+    assert!(has_command(
+        &lines,
+        "iptables -t nat -A UA3F ! -i br-lan -j RETURN"
+    ));
+    assert!(has_command(
+        &lines,
+        "iptables -t nat -A UA3F -m set --match-set UA3F_LAN dst -j RETURN"
+    ));
+    assert!(has_command(
+        &lines,
+        "iptables -t nat -A UA3F -p tcp -j REDIRECT --to-ports 1122"
+    ));
 }
 
 #[test]
@@ -60,7 +77,10 @@ fn iptables_setup_includes_lan_routes_when_configured() {
         .setup(&server.base_config(), &server)
         .expect("setup");
     let lines = mock.command_lines();
-    assert!(!lines.contains(&"iptables -t nat -A UA3F -m set --match-set UA3F_LAN dst -j RETURN".to_string()));
+    assert!(!has_command(
+        &lines,
+        "iptables -t nat -A UA3F -m set --match-set UA3F_LAN dst -j RETURN"
+    ));
 }
 
 #[test]

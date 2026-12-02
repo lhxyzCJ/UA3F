@@ -52,6 +52,22 @@ impl IpNetwork {
         if prefix > max_prefix {
             return None;
         }
+
+        // Go `net.ParseCIDR` stores the address in 16-byte form and
+        // `IPNet.String`/`Contains` normalize an IPv4-mapped network (and a
+        // /96-or-longer prefix) to 4-byte IPv4 form. Match that: a mapped
+        // `::ffff:192.0.2.0/120` is the IPv4 network `192.0.2.0/24`.
+        if let IpAddr::V6(address) = addr {
+            if prefix >= 96 {
+                if let Some(mapped) = address.to_ipv4_mapped() {
+                    return Some(Self {
+                        addr: IpAddr::V4(mapped),
+                        prefix: prefix - 96,
+                    });
+                }
+            }
+        }
+
         Some(Self { addr, prefix })
     }
 

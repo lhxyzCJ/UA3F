@@ -37,14 +37,14 @@ created when their wave starts.
 ## Port waves (from `rust-anything analyze --whole-app`)
 
 Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
-(needs eBPF/clang toolchain or kernel-side work).
+(needs upstream/user work or toolchain unavailable in this environment).
 
 | Wave | Unit | LOC | Rust | Status |
 | --- | --- | --- | --- | --- |
 | 0 | `internal/config/` | 244 | `ua3f-core::config` | [x] |
 | 0 | `internal/sniff/` | 374 | `ua3f-core::sniff` | [x] |
-| 1 | `internal/bpf/sockmap/` | 325 | `ua3f-netfilter::bpf::sockmap` | [!] C eBPF program (`sockmap.c`) + bpf2go loader; port loader to `aya`, keep C object |
-| 1 | `internal/bpf/tc/` | 482 | `ua3f-netfilter::bpf::tc` | [!] C eBPF program (`tc.c`) + bpf2go loader; port loader to `aya`, keep C object |
+| 1 | `internal/bpf/sockmap/` | 325 | `ua3f-netfilter::bpf::sockmap` | [x] aya 0.16 loader for the unchanged C object; `sockhash` + `peer` maps keyed by `SO_COOKIE`, `stream_parser`/`stream_verdict` attached to the sockhash, RAII detach (DECISIONS A22) |
+| 1 | `internal/bpf/tc/` | 482 | `ua3f-netfilter::bpf::tc` | [x] aya 0.16 loader; committed objects patched `tc/egress`→`classifier`; `target_ttl` global, five egress programs, TCX with classic `cls_bpf` fallback, Go-compatible interface/default-route selection, RAII detach (DECISIONS A22) |
 | 1 | `internal/common/` | 976 | `ua3f-core::common` | [x] |
 | 1 | `internal/daemon/` | 188 | `ua3f-core::daemon` | [x] |
 | 1 | `internal/log/` | 261 | `ua3f-core::log` | [x] |
@@ -56,10 +56,10 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 3 | `internal/rule/action/header/` | 343 | `ua3f-rule::action::header` | [x] |
 | 4 | `internal/rule/action/` | 231 | `ua3f-rule::action` | [x] |
 | 5 | `internal/rule/match/` | 778 | `ua3f-rule::matcher` | [x] (`match` is a Rust keyword) |
-| 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [x] per-direction ordered writer tasks, TLS/HTTP sniffing, request/response rule loop, drop/reject, cache, WebSocket fallback, `SO_MARK` connect + `SO_ORIGINAL_DST`; MitM interception wired before stream split (DECISIONS A21); BPF sockmap offload deferred (DECISIONS A19) |
+| 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [x] per-direction ordered writer tasks, TLS/HTTP sniffing, request/response rule loop, drop/reject, cache, WebSocket fallback, `SO_MARK` connect + `SO_ORIGINAL_DST`; MitM interception wired before stream split (DECISIONS A21); sockmap offload in Direct mode and on the non-HTTP fallback with cookie-based cleanup (DECISIONS A22) |
 | 6 | `internal/rule/` | 108 | `ua3f-rule::engine` | [x] |
 | 6 | `internal/server/desync/` | 620 | `ua3f-server::desync` | [x] reorder via NFQUEUE 10901 (`serialize_with_desync`), inject via raw sockets (SYN-ACK+data, TTL check, SO_MARK 0xc91), mangle chains/nft chains (DECISIONS A20) |
-| 6 | `internal/server/netlink/` | 534 | `ua3f-server::netlink` | [x] L3 helper: TTL (`TTL` target / nft `ip ttl set`, ingress variant when flow offload is on), TCP timestamp strip, initial window, IPv4 ID zeroing, QUIC block, helper NFQUEUE 10301; tc-BPF offload deliberately errors (`bpf-offload` requires the deferred BPF wave) |
+| 6 | `internal/server/netlink/` | 534 | `ua3f-server::netlink` | [x] L3 helper: TTL (`TTL` target / nft `ip ttl set`, ingress variant when flow offload is on), TCP timestamp strip, initial window, IPv4 ID zeroing, QUIC block, helper NFQUEUE 10301; with `bpf-offload` the tc egress programs are attached and the firewall/NFQUEUE setup is skipped (DECISIONS A22) |
 | 7 | `internal/api/` | 315 | `ua3f-api::api` | [x] axum router, Bearer auth, rules JSON via `Rule::to_json`/`Action::to_json`, chunked + WebSocket logs, restart via `ConfigLoader`; pprof routes answer 501 (DECISIONS A16) |
 | 7 | `internal/rewrite/` | 589 | `ua3f-rewrite::rewrite` | [x] |
 | 8 | `internal/server/http/` | 209 | `ua3f-server::http` | [x] manual HTTP/1.1 proxy loop + `CONNECT` hijack into the base loop; `https` absolute-form requests answer 502 (clients use `CONNECT`) |
@@ -67,21 +67,20 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 8 | `internal/server/redirect/` | 440 | `ua3f-server::redirect` | [x] nat REDIRECT chain + nft `redirect to :port`, `SO_ORIGINAL_DST` recovery, LAN/IP/port/skip sets, `SO_MARK` connect |
 | 8 | `internal/server/socks5/` | 353 | `ua3f-server::socks5` | [x] no-auth handshake, `CONNECT`/`BIND`/`UDP ASSOCIATE` (datagram relay, loopback client detection mirrors Go) |
 | 8 | `internal/server/tproxy/` | 786 | `ua3f-server::tproxy` | [x] `IP_TRANSPARENT` listener + local_addr original destination, tproxy policy route (fwmark/table 0x1c9), nft PREROUTING/OUTPUT tproxy rules + iptables TPROXY/MARK/owner fallback, sidecar chain for ShellCrash |
-| 9 | `internal/server/` | 48 | `ua3f-server::server` | [x] `new_server` dispatch (HTTP/SOCKS5/TPROXY/REDIRECT/NFQUEUE) + recorder/rewriter/MitM construction; sockmap offload deferred |
+| 9 | `internal/server/` | 48 | `ua3f-server::server` | [x] `new_server` dispatch (HTTP/SOCKS5/TPROXY/REDIRECT/NFQUEUE) + recorder/rewriter/MitM/sockmap construction; load failure aborts startup like Go |
 | 10 | `cmd/` | 331 | `ua3f-cli::cli` | [x] clap CLI for all documented flags, config file + `UA3F_*` env + flag precedence, `-v`/`-g`, daemon setup, API server, helper/desync/main server wiring, SIGHUP restart; `cert` subcommand deferred (Go-only CA helpers, the Rust MitM generates its CA in-process) |
 | 11 | `main.go` | 9 | `ua3f-cli::main` | [x] tokio entry point, signal loop (SIGINT/SIGTERM/SIGHUP), graceful `close_system` |
 
 Implementation order inside a wave: dependency-free units first. In wave 1 the
-non-eBPF units (`common`, `log`, `daemon`) are done before the two `bpf` units.
+non-eBPF units (`common`, `log`, `daemon`) were ported before the two `bpf`
+units; the eBPF units landed once the aya 0.16 toolchain was validated.
 
-Waves 0-7 except the two `internal/bpf` units are ported and tested (config,
-sniff, common, log, daemon, statistics, header/body/redirect actions and the
-action factories, all matchers, the rule engine, the Direct/Global/Rule/Packet
-rewriters, and the HTTP API server). The `internal/bpf` units stay deferred
-until a clang/aya toolchain is available; cross-host `REDIRECT-HEADER` is
-deferred (DECISIONS A15). The MitM unit is ported and tested end to end
-(handshake interception over duplex streams). Next: wave 2 `netfilter` and
-wave 5 `server/base`.
+Waves 0-7 are ported and tested (config, sniff, common, log, daemon,
+statistics, header/body/redirect actions and the action factories, all
+matchers, the rule engine, the Direct/Global/Rule/Packet rewriters, the HTTP
+API server, the tc and sockmap eBPF loaders, and the base/netlink servers).
+Cross-host `REDIRECT-HEADER` is still deferred (DECISIONS A15). The MitM unit
+is ported and tested end to end (handshake interception over duplex streams).
 
 ## Go → Rust dependency replacements
 
@@ -101,7 +100,7 @@ wave 5 `server/base`.
 | `vishvananda/netlink`, `mdlayher/netlink` | `rtnetlink`, `netlink-packet-*` | research |
 | `google/gopacket` (`/layers`) | `etherparse` / `pnet` | research |
 | `florianl/go-nfqueue/v2` | `nfqueue` (libnetfilter_queue binding) | research |
-| `cilium/ebpf` (+`/link`, `/rlimit`) | `aya` (+ `aya-bpf`) | research |
+| `cilium/ebpf` (+`/link`, `/rlimit`) | `aya` 0.16 | adopted; loader uses `EbpfLoader`, `SchedClassifier`, `SkSkb`, `SockHash` |
 | `gorilla/websocket` | `axum` WebSocket / `tokio-tungstenite` | good |
 | `luyuhuang/subsocks/socks` | `tokio-socks` | good |
 | `gonetx/ipset` | `ipset` crate / `rustables` | research |
@@ -166,7 +165,7 @@ the outcome so the next reviewer does not re-open settled deviations.
 
 | Report | Findings | Status |
 | --- | --- | --- |
-| `netfilter.md` | 15 (8 bug) | all fixed; documented deviations: single nfq reader thread (Go has one queue reader too), BPF deferral now errors instead of silently downgrading |
+| `netfilter.md` | 15 (8 bug) | all fixed; documented deviations: single nfq reader thread (Go has one queue reader too), BPF offload implemented in wave 1 |
 | `server.md` | 30 (9 bug) | bugs fixed: MitM wiring, ConnLink attach (NEED-SKIP/IP/port rules), SOCKS5 UDP header, UDP relay lifecycle/idle deadline, HEAD responses, API shutdown, request-target routing, bounded writer queues, Expect: 100-continue, restart listener handover, upstream keep-alive/error responses, dial-all-addresses. Documented deviations: pprof 501, https absolute-form 502, API timeouts |
 | `core.md` | 19 (2 bug) | bugs fixed: absolute-form host authority + duplicate Host, chunked framing/trailers, CONNECT authority-form, duplicate Content-Length, body-size cap; documented deviations: leading-CRLF tolerance, `$`/lookbehind regex dialect, dest_port packet-mode nuance, log format |
 | `cli.md` | 21 (2 bug) | bugs fixed: startup cleanup on errors, secret redaction, `UA3F_CONFIG`, config-file errors fatal, SIGQUIT, helper/desync failures fatal, version injection; documented deviations: bool `--flag=false` |

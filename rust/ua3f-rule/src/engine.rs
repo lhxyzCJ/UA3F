@@ -46,7 +46,7 @@ impl Engine {
                         serve_response: false,
                     });
                 }
-                let rule_set: Vec<config::Rule> = serde_json::from_str(rules_json)?;
+                let rule_set = config::parse_rule_list_json(rules_json)?;
                 for rule in &rule_set {
                     push_rule(&mut rules, rule, recorder.clone(), target);
                 }

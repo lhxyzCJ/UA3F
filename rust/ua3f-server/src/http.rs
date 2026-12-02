@@ -4,35 +4,44 @@
 //! `http.DefaultTransport` (plain HTTP proxying) or hijacks the connection for
 //! `CONNECT` and hands both sides to the shared connection loop. The Rust port
 //! accepts TCP connections itself, parses requests with
-//! [`ua3f_core::common::http1`], forwards them over a `SO_MARK`ed connection and
-//! feeds `CONNECT` links into [`BaseServer::serve_conn_link`].
+//! [`ua3f_core::common::http1`], forwards plain requests like
+//! `http.DefaultTransport` (no `SO_MARK`) and feeds `CONNECT` links into
+//! [`BaseServer::serve_conn_link`] (dials marked via `base.Connect`).
 
 use std::io;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use http::{Method, StatusCode, Version};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Join, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
+use tokio::runtime::RuntimeFlavor;
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
+use rustls::pki_types::ServerName;
+use rustls::RootCertStore;
+use tokio_rustls::client::TlsStream as ClientTlsStream;
+use tokio_rustls::TlsConnector;
 use ua3f_core::common::http1::{
-    read_request_with_continue, serialize_request, serialize_response,
+    read_request_with_continue, serialize_request, serialize_response, Http1Error, MAX_HEADER_BYTES,
 };
+use ua3f_core::common::ActionType;
 use ua3f_core::common::{
-    read_response, ConnLink, ConnStream, HttpRequest, Metadata, Rewriter, Server, ServerError,
-    TcpConn,
+    decode_body, read_response, ConnStream, HttpRequest, HttpResponse, Metadata, Rewriter, Server,
+    ServerError, TcpConn,
 };
 use ua3f_core::config::Config;
 use ua3f_core::log::log_info_with_addr;
 use ua3f_core::sniff::Protocol;
 use ua3f_core::statistics::{ConnectionRecord, PassThroughRecord, Record, Recorder};
-use ua3f_core::common::ActionType;
 use ua3f_mitm::mitm::MiddleMan;
+use ua3f_netfilter::bpf::Sockmap;
 use ua3f_rewrite::rewrite::new_rewriter;
 
 use crate::base::{self, BaseServer};
@@ -40,19 +49,38 @@ use crate::base::{self, BaseServer};
 /// `base.SO_MARK` (the socket mark the Go server uses for its own dials).
 pub const SO_MARK: i32 = 0xc9;
 
+/// `http.DefaultTransport` dials plain proxy requests without `SO_MARK`;
+/// only `CONNECT` goes through `base.Connect` with [`SO_MARK`].
+const PLAIN_HTTP_SO_MARK: i32 = 0;
+
 /// A [`ConnStream`] replaying already-read bytes before `inner`.
+///
+/// Go hijacks the real `*net.TCPConn` for a CONNECT tunnel, so the `ConnLink`
+/// keeps the client IP/port and socket descriptor. The Rust reader/writer are
+/// already split when the request is parsed, so the peer address and raw
+/// descriptor are captured from the socket before splitting and re-exposed by
+/// the [`ConnStream`] impl (SRC-IP rules and BPF sockmap offload need them).
 pub struct PrefixedJoin {
     prefix: Vec<u8>,
     offset: usize,
     inner: Join<OwnedReadHalf, OwnedWriteHalf>,
+    peer: Option<SocketAddr>,
+    fd: Option<RawFd>,
 }
 
 impl PrefixedJoin {
-    fn new(prefix: Vec<u8>, inner: Join<OwnedReadHalf, OwnedWriteHalf>) -> Self {
+    fn new(
+        prefix: Vec<u8>,
+        inner: Join<OwnedReadHalf, OwnedWriteHalf>,
+        peer: Option<SocketAddr>,
+        fd: Option<RawFd>,
+    ) -> Self {
         Self {
             prefix,
             offset: 0,
             inner,
+            peer,
+            fd,
         }
     }
 }
@@ -92,7 +120,76 @@ impl AsyncWrite for PrefixedJoin {
     }
 }
 
-impl ConnStream for PrefixedJoin {}
+impl ConnStream for PrefixedJoin {
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+
+    fn raw_fd(&self) -> Option<RawFd> {
+        self.fd
+    }
+}
+
+/// TLS client stream for absolute-form `https://` proxy requests
+/// (`http.DefaultTransport` upgrades these itself in the Go server).
+struct TlsClientStream {
+    inner: ClientTlsStream<TcpStream>,
+}
+
+impl AsyncRead for TlsClientStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TlsClientStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl ConnStream for TlsClientStream {
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.get_ref().0.peer_addr().ok()
+    }
+}
+
+fn tls_connector() -> io::Result<TlsConnector> {
+    static CONNECTOR: std::sync::OnceLock<Result<TlsConnector, String>> =
+        std::sync::OnceLock::new();
+    match CONNECTOR.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        for certificate in rustls_native_certs::load_native_certs().certs {
+            roots.add(certificate).map_err(|error| error.to_string())?;
+        }
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        // F17 deferred parity: Go's `DefaultTransport` advertises h2 through
+        // ALPN; this connector has no `alpn_protocols`, so plain-form
+        // `https://` requests stay on HTTP/1.1.
+        Ok(TlsConnector::from(std::sync::Arc::new(config)))
+    }) {
+        Ok(connector) => Ok(connector.clone()),
+        Err(error) => Err(io::Error::other(error.clone())),
+    }
+}
 
 struct HttpServerInner {
     base: BaseServer,
@@ -107,6 +204,9 @@ pub struct HttpServer {
     shutdown: Option<oneshot::Sender<()>>,
     connections: Option<watch::Sender<bool>>,
     task: Option<JoinHandle<()>>,
+    /// Completion notification from the accept/drain task (polled
+    /// synchronously by [`Server::close`]).
+    finished: Option<std::sync::mpsc::Receiver<()>>,
     so_mark: i32,
 }
 
@@ -124,8 +224,15 @@ impl HttpServer {
             shutdown: None,
             connections: None,
             task: None,
+            finished: None,
             so_mark: SO_MARK,
         }
+    }
+
+    /// Installs the shared BPF sockmap (Go passes `sm` to `http.New`).
+    pub fn with_sockmap(mut self, sockmap: Option<Arc<Sockmap>>) -> Self {
+        self.base.sockmap = sockmap;
+        self
     }
 
     fn bind(&mut self) -> Result<TcpListener, ServerError> {
@@ -144,12 +251,15 @@ impl HttpServer {
                 self.base.rewriter.clone(),
                 self.base.recorder.clone(),
                 self.base.middle_man.clone(),
-            ),
+            )
+            .with_sockmap(self.base.sockmap.clone()),
             so_mark: self.so_mark,
             shutdown: connections_rx,
         });
         self.connections = Some(connections_tx);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
+        self.finished = Some(finished_rx);
         self.listener = Some(listener.try_clone()?);
         self.shutdown = Some(shutdown_tx);
         self.task = Some(tokio::spawn(async move {
@@ -157,28 +267,57 @@ impl HttpServer {
                 Ok(listener) => listener,
                 Err(error) => {
                     log::error!("server.Serve error={error}");
+                    let _ = finished_tx.send(());
                     return;
                 }
             };
+            let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
+                    joined = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(Err(error)) = joined {
+                            if !error.is_cancelled() {
+                                log::debug!("connection task error={error}");
+                            }
+                        }
+                    }
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
                                 let inner = inner.clone();
-                                tokio::spawn(async move {
+                                connections.spawn(async move {
                                     inner.handle_connection(stream).await;
                                 });
                             }
                             Err(error) => {
                                 log::error!("s.listener.Accept error={error}");
-                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                tokio::time::sleep(Duration::from_millis(100)).await;
                             }
                         }
                     }
                 }
             }
+            // `http.Server.Shutdown`: the listener is already dropped (stop
+            // accepting), idle keep-alive connections observe the watch signal
+            // and active handlers finish. Wait up to five seconds, then abort.
+            drop(listener);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !connections.is_empty() {
+                match tokio::time::timeout_at(deadline, connections.join_next()).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        log::warn!(
+                            "HTTP shutdown timed out; aborting {} connection task(s)",
+                            connections.len()
+                        );
+                        connections.abort_all();
+                        break;
+                    }
+                }
+            }
+            let _ = finished_tx.send(());
         }));
         Ok(())
     }
@@ -204,28 +343,30 @@ impl Server for HttpServer {
             let _ = connections.send(true);
         }
         if let Some(task) = self.task.take() {
-            task.abort();
+            wait_for_task(task, self.finished.take());
         }
         self.listener = None;
         Ok(())
     }
 
     fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Server>, ServerError> {
-        // Go `Restart` hands the bound listener to the replacement, then
-        // closes the old server and starts the new one.
-        let inherited_listener = self.listener.take();
-        self.close()?;
+        // Go `Restart` builds the new rewriter/MiddleMan *before* closing the
+        // old server, so a construction failure leaves the running server
+        // untouched. The bound listener is then handed to the replacement.
         let rewriter = new_rewriter(cfg, Some(self.base.recorder.clone()))
             .map_err(|error| ServerError::Message(format!("rewrite.New: {error}")))?;
         let middle_man = MiddleMan::new(cfg)
             .map_err(|error| ServerError::Message(format!("mitm.NewMiddleMan: {error}")))?
             .map(Arc::new);
+        let inherited_listener = self.listener.take();
+        self.close()?;
         let mut server = HttpServer::new(
             Arc::new(cfg.clone()),
             rewriter,
             self.base.recorder.clone(),
             middle_man,
-        );
+        )
+        .with_sockmap(self.base.sockmap.clone());
         server.listener = inherited_listener;
         server.start()?;
         Ok(Box::new(server))
@@ -236,13 +377,58 @@ impl Server for HttpServer {
     }
 }
 
+/// Waits for the accept/drain task from a synchronous [`Server::close`].
+///
+/// The task itself waits for in-flight connection handlers (bounded by five
+/// seconds), then signals completion. A current-thread runtime cannot block on
+/// its only thread; in that case the signalled task is detached and finishes as
+/// soon as the caller yields.
+fn wait_for_task(task: JoinHandle<()>, finished: Option<std::sync::mpsc::Receiver<()>>) {
+    let wait = || {
+        use std::sync::mpsc::RecvTimeoutError;
+        match finished.as_ref() {
+            None => true,
+            Some(finished) => match finished.recv_timeout(Duration::from_secs(6)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
+                Err(RecvTimeoutError::Timeout) => false,
+            },
+        }
+    };
+    let completed = match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        Ok(_) => {
+            // Cannot block the runtime thread without deadlocking the task we
+            // are waiting for; dropping the handle detaches it.
+            drop(task);
+            return;
+        }
+        Err(_) => wait(),
+    };
+    if completed {
+        drop(task);
+    } else {
+        log::warn!("HTTP shutdown task did not finish; aborting");
+        task.abort();
+    }
+}
+
 impl HttpServerInner {
     async fn handle_connection(&self, stream: TcpStream) {
         let mut shutdown = self.shutdown.clone();
         let peer = stream.peer_addr().ok();
         let src_addr = peer.map(|peer| peer.to_string()).unwrap_or_default();
+        // Capture the socket identity before splitting: the CONNECT tunnel's
+        // `PrefixedJoin` must expose the same peer/fd as Go's hijacked
+        // `*net.TCPConn` (SRC-IP rules and BPF sockmap offload).
+        let raw_fd = Some(stream.as_raw_fd());
         let (read_half, write_half) = stream.into_split();
-        let mut reader = Some(ua3f_core::common::Http1Reader::new(read_half));
+        // `net/http.Server` enforces `DefaultMaxHeaderBytes`; the base/NFQUEUE
+        // reader keeps its unlimited default.
+        let mut reader = Some(
+            ua3f_core::common::Http1Reader::new(read_half).with_max_head_bytes(MAX_HEADER_BYTES),
+        );
         let mut writer = Some(write_half);
 
         loop {
@@ -262,13 +448,33 @@ impl HttpServerInner {
                 Ok(None) => break,
                 Err(error) => {
                     log::debug!("http.ReadRequest error={error}");
+                    if let Some(writer) = writer.as_mut() {
+                        write_read_error(writer, &error).await;
+                    }
                     break;
                 }
             };
+            // `http1ServerSupportsRequest`: HTTP/1.x only (plus the PRI *
+            // HTTP/2.0 upgrade probe); anything else is a 505.
+            if !http1_server_supports_request(&request) {
+                if let Some(writer) = writer.as_mut() {
+                    write_error(
+                        writer,
+                        StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+                        StatusCode::HTTP_VERSION_NOT_SUPPORTED
+                            .canonical_reason()
+                            .unwrap_or("HTTP Version Not Supported"),
+                        true,
+                    )
+                    .await;
+                }
+                break;
+            }
             if request.method == Method::CONNECT {
                 let reader = reader.take().expect("reader");
                 let writer = writer.take().expect("writer");
-                self.handle_tunneling(request, reader, writer, &src_addr).await;
+                self.handle_tunneling(request, reader, writer, &src_addr, peer, raw_fd)
+                    .await;
                 break;
             }
             let keep_alive = self
@@ -297,18 +503,24 @@ impl HttpServerInner {
         peer_addr: &str,
     ) -> bool {
         let keep_alive = !request_wants_close(&request);
-        let mut metadata = Metadata::new();
         let is_head = request.method == http::Method::HEAD;
+        // `net/http` takes `Request.Host` from the absolute-form URI authority
+        // (without userinfo) for proxy requests. Normalize before rules see the
+        // metadata; origin-form requests keep their Host header.
+        let target = proxy_target(&request);
+        if let Some(target) = &target {
+            request.host = target.host_header.clone();
+        }
+        let mut metadata = Metadata::new();
         // `net/http` fills `Request.RemoteAddr` before calling the handler;
         // SRC-IP rules and the connection record depend on it.
         request.remote_addr = peer_addr.to_string();
         metadata.update_request(request);
-        let record = ConnectionRecord::new(
-            Protocol::Http,
-            metadata.src_addr(),
-            metadata.dest_addr(),
-        );
-        self.base.recorder.add_record(Record::Connection(record.clone()));
+        let record =
+            ConnectionRecord::new(Protocol::Http, metadata.src_addr(), metadata.dest_addr());
+        self.base
+            .recorder
+            .add_record(Record::Connection(record.clone()));
         log_info_with_addr(
             &metadata.src_addr(),
             &metadata.dest_addr(),
@@ -319,14 +531,26 @@ impl HttpServerInner {
         if let Some(action) = decision.action.as_ref() {
             match action.action_type() {
                 ActionType::Reject => {
-                    write_error(writer, StatusCode::SERVICE_UNAVAILABLE, "request rejected by rule").await;
+                    write_error(
+                        writer,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "request rejected by rule",
+                        !keep_alive,
+                    )
+                    .await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
                     return keep_alive;
                 }
                 ActionType::Drop => {
-                    write_error(writer, StatusCode::SERVICE_UNAVAILABLE, "request dropped by rule").await;
+                    write_error(
+                        writer,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "request dropped by rule",
+                        !keep_alive,
+                    )
+                    .await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
@@ -345,15 +569,18 @@ impl HttpServerInner {
         if decision.need_cache {
             self.base.cache.insert(metadata.dest_addr(), ());
         }
-        self.base.recorder.add_record(Record::PassThrough(PassThroughRecord::new(
-            metadata.src_addr(),
-            metadata.dest_addr(),
-            metadata.user_agent(),
-        )));
+        self.base
+            .recorder
+            .add_record(Record::PassThrough(PassThroughRecord::new(
+                metadata.src_addr(),
+                metadata.dest_addr(),
+                metadata.user_agent(),
+            )));
 
-        let Some(dest_addr) = connect_addr(&metadata) else {
-            // Go's handler returns without writing; net/http then emits an
-            // implicit empty 200.
+        // Go's `http.DefaultTransport` only accepts absolute-form `http://`
+        // and `https://` request targets. Everything else is an implicit empty
+        // 200 without dialing (the handler returns before RoundTrip).
+        let Some(target) = target else {
             write_empty_ok(writer).await;
             self.base
                 .recorder
@@ -361,10 +588,13 @@ impl HttpServerInner {
             return keep_alive;
         };
 
-        let mut dest = match base::connect_async(dest_addr.clone(), self.so_mark).await {
+        let dest = match base::connect_async(target.dest.clone(), PLAIN_HTTP_SO_MARK).await {
+            // F17 deferred parity: Go's `DefaultTransport` also consults
+            // `ProxyFromEnvironment` and reuses idle pooled connections; this
+            // path always dials the target directly with a fresh connection.
             Ok(dest) => dest,
             Err(error) => {
-                log::warn!("base.Connect error={error} dest={dest_addr}");
+                log::warn!("base.Connect error={error} dest={}", target.dest);
                 write_empty_ok(writer).await;
                 self.base
                     .recorder
@@ -373,11 +603,66 @@ impl HttpServerInner {
             }
         };
 
-        let request_bytes = {
-            let Some(request) = metadata.request.as_ref() else {
+        // `http.DefaultTransport` upgrades absolute-form `https://` requests
+        // itself; the proxy is not a CONNECT tunnel in that case.
+        let mut dest: Box<dyn ConnStream> = if target.https {
+            let host = target.tls_host.clone();
+            let connector = match tls_connector() {
+                Ok(connector) => connector,
+                Err(error) => {
+                    log::warn!("tls connector error={error}");
+                    write_empty_ok(writer).await;
+                    self.base
+                        .recorder
+                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                    return keep_alive;
+                }
+            };
+            let server_name = match ServerName::try_from(host.clone()) {
+                Ok(server_name) => server_name,
+                Err(error) => {
+                    log::warn!("invalid TLS server name host={host} error={error}");
+                    write_empty_ok(writer).await;
+                    self.base
+                        .recorder
+                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                    return keep_alive;
+                }
+            };
+            match connector.connect(server_name, dest).await {
+                Ok(stream) => Box::new(TlsClientStream { inner: stream }),
+                Err(error) => {
+                    log::warn!("tls handshake error={error} host={host}");
+                    write_empty_ok(writer).await;
+                    self.base
+                        .recorder
+                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                    return keep_alive;
+                }
+            }
+        } else {
+            match TcpConn::new(dest) {
+                Ok(conn) => Box::new(conn),
+                Err(error) => {
+                    log::warn!("TcpConn error={error}");
+                    write_empty_ok(writer).await;
+                    self.base
+                        .recorder
+                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                    return keep_alive;
+                }
+            }
+        };
+
+        let (request_bytes, auto_gzip) = {
+            let Some(request) = metadata.request.as_mut() else {
                 return keep_alive;
             };
-            serialize_request(request)
+            // `http.DefaultTransport` strips hop-by-hop headers from the
+            // outgoing request (after the handler/rewriter ran) and adds
+            // `Accept-Encoding: gzip` as an extra header when appropriate.
+            let auto_gzip = prepare_upstream_request(request);
+            (serialize_request(request), auto_gzip)
         };
         if let Err(error) = dest.write_all(&request_bytes).await {
             log::warn!("write request error={error}");
@@ -418,19 +703,42 @@ impl HttpServerInner {
                 }
             };
         }
+        // `http.DefaultTransport` processes the response before the handler
+        // sees it: hop-by-hop headers are removed and an auto-requested gzip
+        // body is decoded transparently (`Response.Uncompressed`).
+        if let Err(error) = prepare_upstream_response(&mut response, auto_gzip) {
+            log::warn!("http.DefaultTransport response error={error}");
+            write_empty_ok(writer).await;
+            self.base
+                .recorder
+                .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+            return keep_alive;
+        }
         metadata.update_response(response);
         let decision = self.base.rewriter.rewrite_response(&mut metadata);
         if let Some(action) = decision.action.as_ref() {
             match action.action_type() {
                 ActionType::Reject => {
-                    write_error(writer, StatusCode::SERVICE_UNAVAILABLE, "response rejected by rule").await;
+                    write_error(
+                        writer,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "response rejected by rule",
+                        !keep_alive,
+                    )
+                    .await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
                     return keep_alive;
                 }
                 ActionType::Drop => {
-                    write_error(writer, StatusCode::SERVICE_UNAVAILABLE, "response dropped by rule").await;
+                    write_error(
+                        writer,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "response dropped by rule",
+                        !keep_alive,
+                    )
+                    .await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
@@ -442,9 +750,10 @@ impl HttpServerInner {
         let keep_alive = keep_alive && !response_wants_close(&metadata);
         if !keep_alive {
             if let Some(response) = metadata.response.as_mut() {
-                response
-                    .headers
-                    .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+                response.headers.insert(
+                    http::header::CONNECTION,
+                    http::HeaderValue::from_static("close"),
+                );
             }
         }
         let response_bytes = {
@@ -467,13 +776,21 @@ impl HttpServerInner {
         mut reader: ua3f_core::common::Http1Reader<OwnedReadHalf>,
         mut writer: OwnedWriteHalf,
         src_addr: &str,
+        peer: Option<SocketAddr>,
+        raw_fd: Option<RawFd>,
     ) {
         log_info_with_addr(src_addr, &request.host, "HTTP CONNECT request");
         let dest_addr = request.host.clone();
         let dest = match base::connect_async(dest_addr.clone(), self.so_mark).await {
             Ok(dest) => dest,
             Err(error) => {
-                let _ = write_error(&mut writer, StatusCode::SERVICE_UNAVAILABLE, &format!("{error}")).await;
+                let _ = write_error(
+                    &mut writer,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("{error}"),
+                    true,
+                )
+                .await;
                 return;
             }
         };
@@ -489,7 +806,10 @@ impl HttpServerInner {
         let buffered = reader.take_buffered();
         let read_half = reader.into_inner();
         let joined = tokio::io::join(read_half, writer);
-        let client_stream: Box<dyn ConnStream> = Box::new(PrefixedJoin::new(buffered, joined));
+        // Preserve Go's hijacked `*net.TCPConn` identity for SRC-IP rules and
+        // sockmap offload (`l_remote`/`l_fd` in `serve_conn_link`).
+        let client_stream: Box<dyn ConnStream> =
+            Box::new(PrefixedJoin::new(buffered, joined, peer, raw_fd));
         let server_stream: Box<dyn ConnStream> = match TcpConn::new(dest) {
             Ok(conn) => Box::new(conn),
             Err(error) => {
@@ -497,24 +817,122 @@ impl HttpServerInner {
                 return;
             }
         };
-        let link = {
-            let mut link = ConnLink::with_sniff();
-            link.l_addr = src_addr.to_string();
-            link.r_addr = dest_addr.clone();
-            link.set_protocol(Protocol::Tcp);
-            link
-        };
-        // `serve_conn_link` builds its own link state from the streams; the
-        // Go code passes a pre-filled ConnLink. Keep the same public shape by
-        // going through the base helper.
-        let _ = link;
         self.base
-            .serve_conn_link(client_stream, server_stream, src_addr.to_string(), dest_addr, Protocol::Tcp)
+            .serve_conn_link(
+                client_stream,
+                server_stream,
+                src_addr.to_string(),
+                dest_addr,
+                Protocol::Tcp,
+            )
             .await;
     }
 }
 
+/// Removes RFC 7230 hop-by-hop headers. Go's `Transport` also removes every
+/// header named by a `Connection` token (`removeHopByHopHeaders`).
+fn remove_hop_by_hop_headers(headers: &mut http::HeaderMap) {
+    let mut connection_tokens = Vec::new();
+    for value in headers.get_all(http::header::CONNECTION) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if let Ok(name) = http::header::HeaderName::from_bytes(token.as_bytes()) {
+                connection_tokens.push(name);
+            }
+        }
+    }
+    for name in connection_tokens {
+        headers.remove(name);
+    }
+    headers.remove(http::header::CONNECTION);
+    headers.remove(http::header::HeaderName::from_static("proxy-connection"));
+    headers.remove(http::header::HeaderName::from_static("keep-alive"));
+    // RFC 2616 hop-by-hop list, as in Go's `Transport.hopHeaders`.
+    headers.remove(http::header::PROXY_AUTHENTICATE);
+    headers.remove(http::header::PROXY_AUTHORIZATION);
+    headers.remove(http::header::TE);
+    headers.remove(http::header::TRAILER);
+    headers.remove(http::header::TRANSFER_ENCODING);
+    // The buffered plain path cannot relay a successful upgrade.
+    headers.remove(http::header::UPGRADE);
+}
+
+fn header_value_is_empty(request: &HttpRequest, name: http::header::HeaderName) -> bool {
+    request
+        .headers
+        .get(name)
+        .map(|value| value.as_bytes().is_empty())
+        .unwrap_or(true)
+}
+
+/// Applies `http.DefaultTransport`'s request-side processing and returns
+/// whether the transport added `Accept-Encoding: gzip` (so a gzip response must
+/// be decoded). `disableCompression` is not configurable in the Rust port.
+fn prepare_upstream_request(request: &mut HttpRequest) -> bool {
+    remove_hop_by_hop_headers(&mut request.headers);
+    // Go: no auto-gzip for HEAD or Range requests, or when the caller already
+    // chose an Accept-Encoding (an empty value counts as unset).
+    let auto_gzip = request.method != Method::HEAD
+        && header_value_is_empty(request, http::header::ACCEPT_ENCODING)
+        && header_value_is_empty(request, http::header::RANGE);
+    if auto_gzip {
+        request.headers.insert(
+            http::header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("gzip"),
+        );
+    }
+    auto_gzip
+}
+
+/// Applies the response-side half of `http.DefaultTransport` before the
+/// rewriter sees the response: strip hop-by-hop headers and, when the transport
+/// requested gzip itself, decode the body and drop its framing headers.
+fn prepare_upstream_response(response: &mut HttpResponse, auto_gzip: bool) -> io::Result<()> {
+    remove_hop_by_hop_headers(&mut response.headers);
+    // Go's proxy handler copies only `resp.Header`; trailers stay in
+    // `resp.Trailer` and are never forwarded.
+    response.trailers.clear();
+    if !auto_gzip {
+        return Ok(());
+    }
+    let gzip = response
+        .headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().eq_ignore_ascii_case("gzip"))
+        .unwrap_or(false);
+    if !gzip {
+        return Ok(());
+    }
+    let Some(body) = response.body.as_deref() else {
+        return Ok(());
+    };
+    let decoded = decode_body(body, "gzip")?;
+    response.body = Some(decoded);
+    response.headers.remove(http::header::CONTENT_ENCODING);
+    response.headers.remove(http::header::CONTENT_LENGTH);
+    if response.version == Version::HTTP_10 {
+        // Chunked framing is not valid on HTTP/1.0; Go's ResponseWriter falls
+        // back to a close-delimited body.
+        response.chunked = false;
+        response.close_delimited = true;
+    } else {
+        response.chunked = true;
+        response.close_delimited = false;
+    }
+    Ok(())
+}
+
 fn request_wants_close(request: &HttpRequest) -> bool {
+    if request.close {
+        return true;
+    }
     if request.version == Version::HTTP_10 {
         return !header_has_token(request, http::header::CONNECTION, "keep-alive");
     }
@@ -526,6 +944,12 @@ fn response_wants_close(metadata: &Metadata) -> bool {
     let Some(response) = metadata.response.as_ref() else {
         return false;
     };
+    // `http.Response.Close` is set for an explicit `Connection: close`, a
+    // close-delimited body, and HTTP/1.0 without keep-alive. The serializer
+    // suppresses `Content-Length` and emits `Connection: close` for these.
+    if response.close || response.close_delimited {
+        return true;
+    }
     let connection_close = response
         .headers
         .get(http::header::CONNECTION)
@@ -568,35 +992,78 @@ fn header_has_token(request: &HttpRequest, name: http::header::HeaderName, token
         .unwrap_or(false)
 }
 
-fn connect_addr(metadata: &Metadata) -> Option<String> {
-    let request = metadata.request.as_ref()?;
-    // Go's `http.DefaultTransport` routes by the request-target authority
-    // (`req.URL.Host` for absolute-form); the Host header only supplies the
-    // Host header. Fall back to the Host header for origin-form requests.
-    let target = request
-        .uri
-        .authority()
-        .map(|authority| authority.as_str().to_string())
-        .filter(|authority| !authority.is_empty());
-    let dest = target.unwrap_or_else(|| metadata.dest_addr());
-    if dest.is_empty() {
-        return None;
-    }
-    if has_port(&dest) {
-        return Some(dest);
-    }
-    let scheme = request.uri.scheme_str().unwrap_or("http");
-    if scheme == "https" {
-        return None;
-    }
-    Some(format!("{dest}:80"))
+/// An absolute-form `http://`/`https://` proxy target (`req.URL` in Go).
+struct ProxyTarget {
+    /// `host:port` for the upstream dial (bracketed IPv6 host).
+    dest: String,
+    /// `Request.Host` / `Host` header value (userinfo removed).
+    host_header: String,
+    /// TLS server name (IPv6 brackets removed).
+    tls_host: String,
+    https: bool,
 }
 
-fn has_port(addr: &str) -> bool {
-    if addr.starts_with('[') {
-        return addr.contains("]:");
+/// Parses the request target the way `http.DefaultTransport.RoundTrip` does:
+/// only absolute-form `http`/`https` URLs with an authority are proxied.
+fn proxy_target(request: &HttpRequest) -> Option<ProxyTarget> {
+    let scheme = request.uri.scheme_str()?;
+    let https = match scheme {
+        "http" => false,
+        "https" => true,
+        _ => return None,
+    };
+    let authority = request.uri.authority()?;
+    // `Authority::host()` strips any `user:pass@` userinfo and keeps IPv6
+    // brackets; `port_u16()` is the explicit port (or `None`).
+    let host = authority.host();
+    if host.is_empty() {
+        return None;
     }
-    addr.rfind(':').is_some_and(|index| addr[index + 1..].chars().all(|c| c.is_ascii_digit()))
+    let port = authority.port_u16().unwrap_or(if https { 443 } else { 80 });
+    let host_header = match authority.port_u16() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let tls_host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_string();
+    Some(ProxyTarget {
+        dest: format!("{host}:{port}"),
+        host_header,
+        tls_host,
+        https,
+    })
+}
+
+/// Go's `http1ServerSupportsRequest`: HTTP/1.x, plus the `PRI * HTTP/2.0`
+/// upgrade probe so handlers can take over HTTP/2.
+fn http1_server_supports_request(request: &HttpRequest) -> bool {
+    if request.version == Version::HTTP_10 || request.version == Version::HTTP_11 {
+        return true;
+    }
+    request.version == Version::HTTP_2
+        && request.method.as_str() == "PRI"
+        && request.uri.path() == "*"
+}
+
+/// Writes the `net/http.Server` response for a request parse error: 400 for
+/// malformed messages, 431 for an exceeded head limit, 501 for an unsupported
+/// transfer coding. Clean EOF/IO errors get no response, like
+/// `isCommonNetReadError` in Go. The connection is always closed afterwards.
+async fn write_read_error(writer: &mut OwnedWriteHalf, error: &Http1Error) {
+    let status = match error {
+        Http1Error::HeadersTooLarge(_) => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+        Http1Error::UnsupportedTransferEncoding(_) => StatusCode::NOT_IMPLEMENTED,
+        Http1Error::Parse(_) | Http1Error::InvalidChunked(_) | Http1Error::BodyTooLarge => {
+            StatusCode::BAD_REQUEST
+        }
+        // Go does not answer a client that closed mid-message.
+        Http1Error::Eof | Http1Error::Io(_) => return,
+    };
+    let reason = status.canonical_reason().unwrap_or("Bad Request");
+    write_error(writer, status, reason, true).await;
 }
 
 async fn write_empty_ok(writer: &mut OwnedWriteHalf) {
@@ -606,15 +1073,55 @@ async fn write_empty_ok(writer: &mut OwnedWriteHalf) {
     let _ = writer.flush().await;
 }
 
-async fn write_error(writer: &mut OwnedWriteHalf, status: StatusCode, message: &str) {
+/// Writes an `http.Error`-compatible response: `text/plain; charset=utf-8`,
+/// `X-Content-Type-Options: nosniff`, the canonical reason phrase in the status
+/// line, and `message + "\n"` as the body.
+async fn write_error(writer: &mut OwnedWriteHalf, status: StatusCode, message: &str, close: bool) {
     let body = format!("{message}\n");
-    let response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+    let mut response = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n",
         status.as_u16(),
         status.canonical_reason().unwrap_or(""),
         body.len(),
-        body
     );
+    if close {
+        response.push_str("Connection: close\r\n");
+    }
+    response.push_str("\r\n");
+    response.push_str(&body);
     let _ = writer.write_all(response.as_bytes()).await;
     let _ = writer.flush().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_dials_with_no_socket_mark() {
+        // `handle_http` passes this to `base::connect_async`; only CONNECT
+        // uses the configured `SO_MARK`.
+        assert_eq!(PLAIN_HTTP_SO_MARK, 0);
+    }
+
+    #[tokio::test]
+    async fn prefixed_join_exposes_the_client_peer_and_fd() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let connector =
+            tokio::spawn(async move { TcpStream::connect(addr).await.expect("client") });
+        let (stream, _) = listener.accept().await.expect("accept");
+        let client = connector.await.expect("join");
+
+        let peer = stream.peer_addr().expect("peer");
+        let fd = stream.as_raw_fd();
+        let (read_half, write_half) = stream.into_split();
+        let joined = tokio::io::join(read_half, write_half);
+        let stream = PrefixedJoin::new(b"prefix".to_vec(), joined, Some(peer), Some(fd));
+        assert_eq!(ConnStream::peer_addr(&stream), Some(peer));
+        assert_eq!(ConnStream::raw_fd(&stream), Some(fd));
+        drop(client);
+    }
 }

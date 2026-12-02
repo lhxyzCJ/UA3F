@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use crate::firewall::{
-    lan_cidrs, NetfilterError, NftTable, FAKEIP_RANGE, LANSET, LAN6_CIDRS, SKIP_IPSET, SKIP_PORTS,
+    lan_cidrs, NetfilterError, NftTable, FAKEIP_RANGE, LAN6_CIDRS, LANSET, SKIP_IPSET, SKIP_PORTS,
 };
 use crate::runner::Runner;
 
@@ -74,9 +74,9 @@ impl<'a> Nft<'a> {
     /// Execute a transaction script with `nft -f -`.
     pub fn run_script(&self, lines: &[String]) -> Result<(), NetfilterError> {
         let script = lines.join("\n");
-        let output = self
-            .runner
-            .run_with_stdin("nft", &["-f".to_string(), "-".to_string()], &script)?;
+        let output =
+            self.runner
+                .run_with_stdin("nft", &["-f".to_string(), "-".to_string()], &script)?;
         if !output.success() {
             return Err(NetfilterError::Command {
                 program: "nft".to_string(),
@@ -205,7 +205,9 @@ mod tests {
             "lines={lines:?}"
         );
         assert!(
-            lines.iter().any(|line| line.contains("add set inet UA3F UA3F_LAN")),
+            lines
+                .iter()
+                .any(|line| line.contains("add set inet UA3F UA3F_LAN")),
             "lines={lines:?}"
         );
     }
@@ -213,10 +215,7 @@ mod tests {
     #[test]
     fn rule_strings_match_go() {
         assert_eq!(nft_rule_ignore_not_tcp(), "meta l4proto != tcp return");
-        assert_eq!(
-            nft_rule_ignore_not_br_lan(),
-            "iifname != \"br-lan\" return"
-        );
+        assert_eq!(nft_rule_ignore_not_br_lan(), "iifname != \"br-lan\" return");
         assert_eq!(nft_rule_ignore_reply(), "ct direction reply return");
         assert_eq!(nft_rule_ignore_lan(), "ip daddr @UA3F_LAN return");
         assert_eq!(nft_rule_ignore_lan6(), "ip6 daddr @UA3F_LAN_6 return");

@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use http::header::{HeaderName, HeaderValue};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
+use ua3f_core::common::metadata::header_value_to_string;
 use ua3f_core::common::{Action, ActionType, BoxError, Direction, Metadata};
 use ua3f_core::log::log_info_with_addr;
 use ua3f_core::statistics::{Record, Recorder, RewriteRecord};
@@ -49,6 +50,15 @@ impl ReplaceRegex {
     }
 }
 
+/// Reads the first header value as Go sees it (`Header.Get`), keeping the raw
+/// bytes for the no-match path.
+fn read_header(headers: &HeaderMap, name: &HeaderName) -> (String, Option<HeaderValue>) {
+    match headers.get(name) {
+        Some(value) => (header_value_to_string(value), Some(value.clone())),
+        None => (String::new(), None),
+    }
+}
+
 impl Action for ReplaceRegex {
     fn action_type(&self) -> ActionType {
         ActionType::ReplaceRegex
@@ -57,64 +67,59 @@ impl Action for ReplaceRegex {
     fn execute(&self, metadata: &mut Metadata) -> Result<bool, BoxError> {
         let name = HeaderName::from_bytes(self.replace_header.as_bytes())?;
 
-        let header = match self.direction {
+        let (header, raw_header) = match self.direction {
             Direction::Request => {
                 let request = metadata.request.as_ref().ok_or(ActionError::RequestNil)?;
-                request
-                    .headers
-                    .get(&name)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string()
+                read_header(&request.headers, &name)
             }
             Direction::Response => {
-                let response = metadata
-                    .response
-                    .as_ref()
-                    .ok_or(ActionError::ResponseNil)?;
-                response
-                    .headers
-                    .get(&name)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string()
+                let response = metadata.response.as_ref().ok_or(ActionError::ResponseNil)?;
+                read_header(&response.headers, &name)
             }
-            Direction::Dual => String::new(),
+            Direction::Dual => (String::new(), None),
         };
 
         if header.is_empty() {
             return Ok(self.contine);
         }
 
-        // Go falls back to the literal replacement when expansion fails.
-        let replace_value = match replace_all(&self.replace_regex, &header, &self.replace_value) {
-            Ok(value) => value,
+        // regexp2's `Replace` returns the input string unchanged when there is
+        // no match, and Go's Header.Set then stores those exact bytes again.
+        // Reusing the raw value avoids writing the U+FFFD view back for
+        // invalid UTF-8 header bytes.
+        let (replace_value, new_value) = match self.replace_regex.is_match(&header) {
+            Ok(false) => (
+                header.clone(),
+                raw_header.unwrap_or_else(|| HeaderValue::from_static("")),
+            ),
+            Ok(true) => {
+                // Go falls back to the literal replacement when expansion fails.
+                let replace_value =
+                    match replace_all(&self.replace_regex, &header, &self.replace_value) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            log::error!("r.replaceRegex.Replace error={error}");
+                            self.replace_value.clone()
+                        }
+                    };
+                let value = HeaderValue::from_bytes(replace_value.as_bytes())?;
+                (replace_value, value)
+            }
             Err(error) => {
-                log::error!("r.replaceRegex.Replace error={error}");
-                self.replace_value.clone()
+                log::error!("r.replaceRegex.MatchString error={error}");
+                let value = HeaderValue::from_bytes(self.replace_value.as_bytes())?;
+                (self.replace_value.clone(), value)
             }
         };
 
         match self.direction {
             Direction::Request => {
-                let request = metadata
-                    .request
-                    .as_mut()
-                    .ok_or(ActionError::RequestNil)?;
-                request.headers.insert(
-                    name,
-                    HeaderValue::from_str(&replace_value)?,
-                );
+                let request = metadata.request.as_mut().ok_or(ActionError::RequestNil)?;
+                request.headers.insert(name, new_value);
             }
             Direction::Response => {
-                let response = metadata
-                    .response
-                    .as_mut()
-                    .ok_or(ActionError::ResponseNil)?;
-                response.headers.insert(
-                    name,
-                    HeaderValue::from_str(&replace_value)?,
-                );
+                let response = metadata.response.as_mut().ok_or(ActionError::ResponseNil)?;
+                response.headers.insert(name, new_value);
             }
             Direction::Dual => {}
         }
@@ -141,6 +146,10 @@ impl Action for ReplaceRegex {
 
     fn direction(&self) -> Direction {
         self.direction
+    }
+
+    fn continue_on_error(&self) -> bool {
+        self.contine
     }
 
     fn to_json(&self) -> serde_json::Value {

@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use thiserror::Error;
 
@@ -91,6 +91,8 @@ pub fn is_command_running(pattern: &str) -> bool {
     Command::new("pgrep")
         .arg("-f")
         .arg(pattern)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
@@ -200,6 +202,8 @@ fn shell_clash_exists() -> bool {
 fn user_exists(username: &str) -> bool {
     Command::new("id")
         .args(["-u", username])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|status| status.success())
         .unwrap_or(false)

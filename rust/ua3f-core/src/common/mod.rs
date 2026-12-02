@@ -15,9 +15,12 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-pub use connlink::{ConnLink, ConnStream, ConnWriter, TcpConn};
+pub use connlink::{socket_cookie, ConnLink, ConnStream, ConnWriter, TcpConn};
 pub use frame::{FragmentConfig, Frame};
-pub use http1::{Http1Error, Http1Reader, read_request, read_response, write_request, write_response};
+pub use http1::{
+    Http1Error, Http1Reader, ResponseFraming, read_request, read_response, serialize_response,
+    serialize_response_with_framing, write_request, write_response,
+};
 pub use metadata::{decode_body, encode_body, HttpRequest, HttpResponse, Metadata};
 pub use packet::{NfAttribute, Packet, PacketError};
 
@@ -287,4 +290,11 @@ pub trait Action: Send + Sync {
     }
     fn execute(&self, metadata: &mut Metadata) -> Result<bool, BoxError>;
     fn direction(&self) -> Direction;
+
+    /// The configured `continue` flag Go actions return alongside an error
+    /// (`(r.contine, err)`). Rust's `Result` only carries the error, so error
+    /// paths that Go continues (the body stages) consult this accessor.
+    fn continue_on_error(&self) -> bool {
+        false
+    }
 }

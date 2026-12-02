@@ -6,7 +6,7 @@
 //! dependencies).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// Linux log directory (mirrors `determineLogDir`).
@@ -21,26 +21,44 @@ pub fn get_log_dir() -> &'static str {
     LOG_DIR.get_or_init(determine_log_dir).as_str()
 }
 
-fn determine_log_dir() -> String {
-    // Linux: prefer /var/log/ua3f when it is writable.
-    if Path::new(LINUX_LOG_DIR).is_dir() || fs::create_dir_all(LINUX_LOG_DIR).is_ok() {
-        let test_file = Path::new(LINUX_LOG_DIR).join(".write_test");
-        if fs::write(&test_file, b"").is_ok() {
-            let _ = fs::remove_file(&test_file);
-            return LINUX_LOG_DIR.to_string();
-        }
+/// Candidate directories in the same order as Go's `determineLogDir`:
+///
+/// * Linux: `/var/log/ua3f` first, then `$HOME/.ua3f`;
+/// * every other OS: `$HOME/.ua3f` only.
+///
+/// The first writable candidate wins; if none work the temp directory is used.
+fn preferred_log_dirs(is_linux: bool, home: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(2);
+    if is_linux {
+        dirs.push(PathBuf::from(LINUX_LOG_DIR));
     }
-    user_log_dir()
+    if let Some(home) = home {
+        dirs.push(home.join(".ua3f"));
+    }
+    dirs
 }
 
-fn user_log_dir() -> String {
-    if let Some(home) = std::env::var_os("HOME") {
-        let dir = Path::new(&home).join(".ua3f");
-        if fs::create_dir_all(&dir).is_ok() {
+fn determine_log_dir() -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let candidates = preferred_log_dirs(cfg!(target_os = "linux"), home);
+    choose_log_dir(candidates, std::env::temp_dir().join("ua3f"))
+}
+
+/// Returns the first candidate that can be created and written to, or creates
+/// and returns the fallback directory (Go's temp-directory fallback).
+fn choose_log_dir(candidates: Vec<PathBuf>, fallback: PathBuf) -> String {
+    for dir in candidates {
+        if fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        let test_file = dir.join(".write_test");
+        if fs::write(&test_file, b"").is_ok() {
+            let _ = fs::remove_file(&test_file);
             return dir.to_string_lossy().into_owned();
         }
     }
-    std::env::temp_dir().join("ua3f").to_string_lossy().into_owned()
+    let _ = fs::create_dir_all(&fallback);
+    fallback.to_string_lossy().into_owned()
 }
 
 /// Full path of the main log file.
@@ -101,5 +119,58 @@ fn clean_filepath(path: &str) -> String {
         ".".to_string()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_prefers_var_log_then_home() {
+        let dirs = preferred_log_dirs(true, Some(PathBuf::from("/home/user")));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/var/log/ua3f"),
+                PathBuf::from("/home/user/.ua3f")
+            ]
+        );
+    }
+
+    #[test]
+    fn non_linux_prefers_home_even_if_var_log_is_writable() {
+        let dirs = preferred_log_dirs(false, Some(PathBuf::from("/home/user")));
+        assert_eq!(dirs, vec![PathBuf::from("/home/user/.ua3f")]);
+    }
+
+    #[test]
+    fn no_home_leaves_only_the_linux_directory() {
+        assert_eq!(
+            preferred_log_dirs(true, None),
+            vec![PathBuf::from("/var/log/ua3f")]
+        );
+        assert!(preferred_log_dirs(false, None).is_empty());
+    }
+
+    #[test]
+    fn choose_log_dir_skips_unwritable_candidates() {
+        let root = std::env::temp_dir().join(format!(
+            "ua3f-paths-test-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("path")
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let not_a_dir = root.join("file");
+        fs::write(&not_a_dir, b"x").unwrap();
+        let writable = root.join("writable");
+        let fallback = root.join("fallback");
+
+        let chosen = choose_log_dir(vec![not_a_dir.join("child"), writable.clone()], fallback);
+        assert_eq!(chosen, writable.to_string_lossy());
+        assert!(writable.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

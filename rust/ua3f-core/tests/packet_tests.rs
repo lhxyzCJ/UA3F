@@ -79,14 +79,45 @@ fn build_frame(payload: &[u8], seq: u32, flags: u8) -> Vec<u8> {
     };
     let mut bytes = ethernet.to_bytes();
     bytes.extend_from_slice(
-        &wire::encode_ip_tcp(
-            Some(&ipv4_header()),
-            None,
-            &tcp_header(seq, flags),
-            payload,
-        )
-        .unwrap(),
+        &wire::encode_ip_tcp(Some(&ipv4_header()), None, &tcp_header(seq, flags), payload).unwrap(),
     );
+    bytes
+}
+
+fn build_ipv4_udp(payload: &[u8]) -> Vec<u8> {
+    let mut header = ipv4_header();
+    header.protocol = 17; // UDP
+    header.total_length = (Ipv4Header::MIN_LEN + 8 + payload.len()) as u16;
+    let mut bytes = header.to_bytes();
+    bytes.extend_from_slice(&5353u16.to_be_bytes());
+    bytes.extend_from_slice(&53u16.to_be_bytes());
+    bytes.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    bytes.extend_from_slice(&0u16.to_be_bytes()); // checksum
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+fn build_ipv6_hop_by_hop_tcp(payload: &[u8]) -> Vec<u8> {
+    let tcp = tcp_header(5, TcpHeader::ACK).to_bytes();
+    let mut header = ipv6_header();
+    header.next_header = 0; // Hop-by-Hop
+    header.payload_length = (8 + tcp.len() + payload.len()) as u16;
+    let mut bytes = header.to_bytes();
+    bytes.extend_from_slice(&[wire::PROTO_TCP, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&tcp);
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+fn build_ipv6_fragment(payload: &[u8]) -> Vec<u8> {
+    let tcp = tcp_header(5, TcpHeader::ACK).to_bytes();
+    let mut header = ipv6_header();
+    header.next_header = 44; // Fragment
+    header.payload_length = (8 + tcp.len() + payload.len()) as u16;
+    let mut bytes = header.to_bytes();
+    bytes.extend_from_slice(&[wire::PROTO_TCP, 0, 0, 0, 0, 0, 0, 1]);
+    bytes.extend_from_slice(&tcp);
+    bytes.extend_from_slice(payload);
     bytes
 }
 
@@ -154,7 +185,7 @@ fn test_packet_ipv6_roundtrip() {
 }
 
 #[test]
-fn test_packet_errors() {
+fn test_packet_empty_and_bad_version() {
     assert!(matches!(
         Packet::new(NfAttribute::new(Vec::new())),
         Err(PacketError::Empty)
@@ -166,13 +197,146 @@ fn test_packet_errors() {
         Packet::new(NfAttribute::new(bad_version)),
         Err(PacketError::Wire(_))
     ));
+}
 
-    let mut bad_protocol = build_ipv4_packet(b"", 0);
-    bad_protocol[9] = 17;
+#[test]
+fn test_packet_ipv4_udp_has_no_tcp_layer() {
+    let bytes = build_ipv4_udp(b"dns-query");
+    let packet = Packet::new(NfAttribute::new(bytes)).unwrap();
+
+    assert!(!packet.is_ipv6);
+    assert_eq!(packet.ipv4.as_ref().unwrap().protocol, 17);
+    assert_eq!(packet.tcp.src_port, 0);
+    assert_eq!(packet.tcp.dst_port, 0);
+    assert_eq!(packet.tcp.data_offset, 0);
+    assert!(packet.payload.is_empty());
+    assert_eq!(packet.src_addr, "10.0.0.1:0");
+    assert_eq!(packet.dst_addr, "10.0.0.2:0");
+    assert_eq!(packet.dst_ip.to_string(), "10.0.0.2");
+}
+
+#[test]
+fn test_packet_ipv6_hop_by_hop_tcp() {
+    let bytes = build_ipv6_hop_by_hop_tcp(b"hello");
+    let packet = Packet::new(NfAttribute::new(bytes)).unwrap();
+
+    assert!(packet.is_ipv6);
+    assert_eq!(packet.ipv6.as_ref().unwrap().next_header, 0);
+    assert_eq!(packet.tcp.src_port, 12345);
+    assert_eq!(packet.tcp.dst_port, 443);
+    assert_eq!(packet.payload, b"hello");
+    assert_eq!(packet.src_addr, "2001:db8::1:12345");
+    assert_eq!(packet.dst_addr, "2001:db8::2:443");
+
+    // Serializing a modified Hop-by-Hop packet drops the extension header and
+    // makes TCP the IPv6 next header (Go's `Packet.Serialize` behavior).
+    let serialized = packet.serialize().unwrap();
+    assert_eq!(serialized[6], wire::PROTO_TCP);
+    assert_eq!(
+        u16::from_be_bytes([serialized[4], serialized[5]]) as usize,
+        TcpHeader::MIN_LEN + 5
+    );
+    assert_eq!(
+        serialized.len(),
+        wire::Ipv6Header::LEN + TcpHeader::MIN_LEN + 5
+    );
+
+    let reparsed = Packet::new(NfAttribute::new(serialized)).unwrap();
+    assert_eq!(reparsed.tcp.src_port, 12345);
+    assert_eq!(reparsed.payload, b"hello");
+}
+
+#[test]
+fn test_packet_ipv6_fragment_has_no_tcp_layer() {
+    let bytes = build_ipv6_fragment(b"hello");
+    let packet = Packet::new(NfAttribute::new(bytes)).unwrap();
+
+    assert!(packet.is_ipv6);
+    assert_eq!(packet.ipv6.as_ref().unwrap().next_header, 44);
+    assert_eq!(packet.tcp.src_port, 0);
+    assert_eq!(packet.tcp.dst_port, 0);
+    assert!(packet.payload.is_empty());
+    assert_eq!(packet.src_addr, "2001:db8::1:0");
+    assert_eq!(packet.dst_addr, "2001:db8::2:0");
+}
+
+#[test]
+fn test_packet_malformed_headers() {
+    let mut small_total_length = build_ipv4_packet(b"", 0);
+    small_total_length[2..4].copy_from_slice(&19u16.to_be_bytes());
     assert!(matches!(
-        Packet::new(NfAttribute::new(bad_protocol)),
+        Packet::new(NfAttribute::new(small_total_length)),
         Err(PacketError::Wire(_))
     ));
+
+    let mut header_longer_than_total = build_ipv4_packet(b"", 0);
+    header_longer_than_total[0] = 0x46; // IHL 6 (24-byte header)
+    header_longer_than_total[20..24].fill(1); // valid one-byte NOP options
+    header_longer_than_total[2..4].copy_from_slice(&20u16.to_be_bytes());
+    assert!(matches!(
+        Packet::new(NfAttribute::new(header_longer_than_total)),
+        Err(PacketError::Wire(_))
+    ));
+
+    let mut truncated_tcp = build_ipv4_packet(b"", 0);
+    truncated_tcp.truncate(Ipv4Header::MIN_LEN + 10);
+    truncated_tcp[2..4].copy_from_slice(&((Ipv4Header::MIN_LEN + 10) as u16).to_be_bytes());
+    assert!(matches!(
+        Packet::new(NfAttribute::new(truncated_tcp)),
+        Err(PacketError::Wire(_))
+    ));
+
+    let mut zero_ipv6_length = build_ipv6_packet(b"", 0);
+    zero_ipv6_length[4..6].copy_from_slice(&0u16.to_be_bytes());
+    assert!(matches!(
+        Packet::new(NfAttribute::new(zero_ipv6_length)),
+        Err(PacketError::Wire(_))
+    ));
+
+    let mut truncated_hop_by_hop = ipv6_header();
+    truncated_hop_by_hop.next_header = 0;
+    truncated_hop_by_hop.payload_length = 8;
+    let mut bytes = truncated_hop_by_hop.to_bytes();
+    bytes.extend_from_slice(&[wire::PROTO_TCP, 0, 0, 0]);
+    assert!(matches!(
+        Packet::new(NfAttribute::new(bytes)),
+        Err(PacketError::Wire(_))
+    ));
+}
+
+#[test]
+fn test_packet_respects_ipv4_total_length() {
+    let bytes = build_ipv4_packet(b"hello", 7);
+    let mut padded = bytes.clone();
+    padded.extend_from_slice(b"PADDING");
+
+    let packet = Packet::new(NfAttribute::new(padded)).unwrap();
+    assert_eq!(packet.payload, b"hello");
+    // Serialization fixes the lengths/checksums and drops the trailing bytes.
+    assert_eq!(packet.serialize().unwrap(), bytes);
+}
+
+#[test]
+fn test_packet_respects_ipv6_payload_length() {
+    let bytes = build_ipv6_packet(b"hello", 7);
+    let mut padded = bytes.clone();
+    padded.extend_from_slice(b"PADDING");
+    let packet = Packet::new(NfAttribute::new(padded)).unwrap();
+    assert_eq!(packet.payload, b"hello");
+    assert_eq!(packet.serialize().unwrap(), bytes);
+}
+
+#[test]
+fn test_packet_truncated_ip_payload_uses_available_bytes() {
+    let bytes = build_ipv4_packet(b"hello", 7);
+    let truncated = &bytes[..bytes.len() - 2];
+    let packet = Packet::new(NfAttribute::new(truncated.to_vec())).unwrap();
+    assert_eq!(packet.payload, b"hel");
+
+    let bytes = build_ipv6_packet(b"hello", 7);
+    let truncated = &bytes[..bytes.len() - 2];
+    let packet = Packet::new(NfAttribute::new(truncated.to_vec())).unwrap();
+    assert_eq!(packet.payload, b"hel");
 }
 
 #[test]
@@ -195,10 +359,7 @@ fn test_get_ct_mark_missing() {
 
     let mut ct = Vec::new();
     ct.extend_from_slice(&netlink_attribute(1, &[0, 0, 0, 1]));
-    let packet = Packet::new(
-        NfAttribute::new(build_ipv4_packet(b"", 0)).with_ct(ct),
-    )
-    .unwrap();
+    let packet = Packet::new(NfAttribute::new(build_ipv4_packet(b"", 0)).with_ct(ct)).unwrap();
     assert_eq!(packet.get_ct_mark(), None);
 }
 
@@ -279,4 +440,24 @@ fn test_frame_serialize_with_fragment_default() {
 
     let reparsed = Frame::new(NfAttribute::new(serialized)).unwrap();
     assert_eq!(reparsed.payload, b"abcdefgh");
+}
+
+#[test]
+fn test_frame_excludes_ethernet_padding() {
+    let bytes = build_frame(b"frame-payload", 7, TcpHeader::ACK);
+    let mut padded = bytes.clone();
+    // Minimum-size Ethernet padding lives after the declared IP length.
+    padded.extend_from_slice(&[0u8; 12]);
+
+    let frame = Frame::new(NfAttribute::new(padded)).unwrap();
+    assert_eq!(frame.payload, b"frame-payload");
+    assert_eq!(frame.serialize().unwrap(), bytes);
+}
+
+#[test]
+fn test_frame_truncated_ip_payload_uses_available_bytes() {
+    let bytes = build_frame(b"hello", 7, TcpHeader::ACK);
+    let truncated = &bytes[..bytes.len() - 2];
+    let frame = Frame::new(NfAttribute::new(truncated.to_vec())).unwrap();
+    assert_eq!(frame.payload, b"hel");
 }

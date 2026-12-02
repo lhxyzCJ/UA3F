@@ -14,18 +14,20 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use ua3f_core::common::{ConnStream, Rewriter, Server, ServerError, TcpConn};
-use ua3f_core::sniff::Protocol;
 use ua3f_core::config::Config;
+use ua3f_core::sniff::Protocol;
 use ua3f_core::statistics::Recorder;
 use ua3f_mitm::mitm::MiddleMan;
+use ua3f_netfilter::bpf::Sockmap;
 use ua3f_netfilter::{
-    interface_addrs, Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner,
-    SystemRunner, IPT_RULE_IGNORE_BR_LAN, IPT_RULE_IGNORE_IP, IPT_RULE_IGNORE_LAN,
-    IPT_RULE_IGNORE_PORTS, IPT_RULE_IGNORE_REPLY, LANSET, SKIP_IPSET,
+    interface_addrs, Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner, SystemRunner,
+    IPT_RULE_IGNORE_BR_LAN, IPT_RULE_IGNORE_IP, IPT_RULE_IGNORE_LAN, IPT_RULE_IGNORE_PORTS,
+    IPT_RULE_IGNORE_REPLY, LANSET, SKIP_IPSET,
 };
 use ua3f_rewrite::rewrite::new_rewriter;
 
 use crate::base::{self, BaseServer, SO_MARK};
+use crate::tproxy::listen_backlog;
 
 const TABLE: &str = "nat";
 const CHAIN: &str = "UA3F";
@@ -53,13 +55,7 @@ impl RedirectServer {
         recorder: Arc<Recorder>,
         middle_man: Option<Arc<MiddleMan>>,
     ) -> Self {
-        Self::with_runner(
-            cfg,
-            rewriter,
-            recorder,
-            middle_man,
-            Arc::new(SystemRunner),
-        )
+        Self::with_runner(cfg, rewriter, recorder, middle_man, Arc::new(SystemRunner))
     }
 
     /// Constructor with an injectable command runner (tests).
@@ -104,6 +100,12 @@ impl RedirectServer {
         }
     }
 
+    /// Installs the shared BPF sockmap (Go passes `sm` to `redirect.New`).
+    pub fn with_sockmap(mut self, sockmap: Option<Arc<Sockmap>>) -> Self {
+        self.base.sockmap = sockmap;
+        self
+    }
+
     /// Firewall handle (tests).
     pub fn firewall(&self) -> &Arc<Firewall> {
         &self.firewall
@@ -115,9 +117,25 @@ impl RedirectServer {
     }
 
     fn bind(&mut self) -> io::Result<()> {
-        let listen_addr = format!("0.0.0.0:{}", self.base.cfg.port);
-        let listener = std::net::TcpListener::bind(&listen_addr)?;
-        listener.set_nonblocking(true)?;
+        // Go's `net.Listen` sets SO_REUSEADDR and uses the kernel-derived
+        // `somaxconn` backlog; std's `TcpListener::bind` would hardcode 128.
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.set_reuse_address(true)?;
+        let port = u16::try_from(self.base.cfg.port).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid port {}", self.base.cfg.port),
+            )
+        })?;
+        let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+        socket.bind(&addr.into())?;
+        socket.listen(listen_backlog())?;
+        socket.set_nonblocking(true)?;
+        let listener: std::net::TcpListener = socket.into();
         self.listener = Some(listener);
         Ok(())
     }
@@ -224,6 +242,17 @@ impl RedirectServer {
         self.start_accept()?;
         self.start_watch();
         Ok(())
+    }
+
+    fn start_inner(&mut self) -> Result<(), ServerError> {
+        self.firewall
+            .setup(&self.base.cfg, self)
+            .map_err(|error| ServerError::Message(error.to_string()))?;
+        if self.listener.is_none() {
+            self.bind()?;
+        }
+        self.base.recorder.start();
+        self.start_with_listener()
     }
 }
 
@@ -350,7 +379,11 @@ impl FirewallHooks for RedirectServer {
         ipt.append(TABLE, CHAIN, IPT_RULE_IGNORE_IP)?;
         ipt.append(TABLE, CHAIN, IPT_RULE_IGNORE_PORTS)?;
         let mark = self.so_mark.to_string();
-        ipt.append(TABLE, CHAIN, &["-m", "mark", "--mark", &mark, "-j", "RETURN"])?;
+        ipt.append(
+            TABLE,
+            CHAIN,
+            &["-m", "mark", "--mark", &mark, "-j", "RETURN"],
+        )?;
         let port = self.base.cfg.port.to_string();
         ipt.append(
             TABLE,
@@ -372,14 +405,13 @@ impl FirewallHooks for RedirectServer {
 
 impl Server for RedirectServer {
     fn start(&mut self) -> Result<(), ServerError> {
-        self.firewall
-            .setup(&self.base.cfg, self)
-            .map_err(|error| ServerError::Message(error.to_string()))?;
-        if self.listener.is_none() {
-            self.bind()?;
+        if let Err(error) = self.start_inner() {
+            // A listener or accept-loop failure after `Firewall.Setup` must
+            // not leave the REDIRECT rules installed.
+            let _ = self.close();
+            return Err(error);
         }
-        self.base.recorder.start();
-        self.start_with_listener()
+        Ok(())
     }
 
     fn close(&mut self) -> Result<(), ServerError> {
@@ -412,7 +444,8 @@ impl Server for RedirectServer {
             self.base.recorder.clone(),
             new_middle_man,
             self.firewall.runner().clone(),
-        );
+        )
+        .with_sockmap(self.base.sockmap.clone());
         new_server.listener = inherited_listener;
         new_server.start()?;
         Ok(Box::new(new_server))
@@ -436,19 +469,31 @@ mod tests {
 
     impl FirewallHooks for RecordingHooks {
         fn nft_setup(&self, _fw: &Firewall, _cfg: &Config) -> Result<(), NetfilterError> {
-            self.calls.lock().expect("calls").push("nft_setup".to_string());
+            self.calls
+                .lock()
+                .expect("calls")
+                .push("nft_setup".to_string());
             Ok(())
         }
         fn nft_cleanup(&self, _fw: &Firewall) -> Result<(), NetfilterError> {
-            self.calls.lock().expect("calls").push("nft_cleanup".to_string());
+            self.calls
+                .lock()
+                .expect("calls")
+                .push("nft_cleanup".to_string());
             Ok(())
         }
         fn ipt_setup(&self, _fw: &Firewall, _cfg: &Config) -> Result<(), NetfilterError> {
-            self.calls.lock().expect("calls").push("ipt_setup".to_string());
+            self.calls
+                .lock()
+                .expect("calls")
+                .push("ipt_setup".to_string());
             Ok(())
         }
         fn ipt_cleanup(&self, _fw: &Firewall) -> Result<(), NetfilterError> {
-            self.calls.lock().expect("calls").push("ipt_cleanup".to_string());
+            self.calls
+                .lock()
+                .expect("calls")
+                .push("ipt_cleanup".to_string());
             Ok(())
         }
     }
@@ -464,5 +509,40 @@ mod tests {
         let calls = hooks.calls.lock().expect("calls").clone();
         assert_eq!(calls.first().map(String::as_str), Some("nft_cleanup"));
         assert!(calls.contains(&"nft_setup".to_string()));
+    }
+
+    #[test]
+    fn bind_failure_rolls_back_the_firewall() {
+        let occupied = std::net::TcpListener::bind("0.0.0.0:0").expect("occupy port");
+        let port = occupied.local_addr().expect("addr").port();
+        let mock: Arc<MockRunner> = Arc::new(MockRunner::new());
+        let runner: Arc<dyn Runner> = mock.clone();
+        let cfg = Config {
+            port: i32::from(port),
+            ..Default::default()
+        };
+        let recorder = Arc::new(Recorder::new());
+        let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+        let mut server = RedirectServer::with_runner_and_backend(
+            Arc::new(cfg),
+            rewriter,
+            recorder,
+            None,
+            runner,
+            Some(Backend::Nft),
+        );
+        let result = Server::start(&mut server);
+        assert!(result.is_err(), "port {port} must still be occupied");
+        drop(occupied);
+        let scripts = mock
+            .invocations()
+            .iter()
+            .filter_map(|invocation| invocation.stdin.clone())
+            .collect::<Vec<String>>()
+            .join("\n");
+        assert!(
+            scripts.contains("delete table inet UA3F"),
+            "cleanup must run after a failed bind: {scripts}"
+        );
     }
 }

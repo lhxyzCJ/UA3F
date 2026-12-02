@@ -37,7 +37,10 @@ fn start_server() -> (Socks5Server, u16) {
 async fn handshake(stream: &mut TcpStream) {
     stream.write_all(&[5, 1, 0]).await.expect("methods");
     let mut response = [0u8; 2];
-    stream.read_exact(&mut response).await.expect("method reply");
+    stream
+        .read_exact(&mut response)
+        .await
+        .expect("method reply");
     assert_eq!(response, [5, 0]);
 }
 
@@ -53,7 +56,9 @@ async fn socks5_connect_tunnels_to_destination() {
     });
 
     let (mut server, port) = start_server();
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
     handshake(&mut client).await;
 
     let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
@@ -83,7 +88,9 @@ async fn socks5_udp_associate_relays_datagrams() {
     });
 
     let (mut server, port) = start_server();
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
     handshake(&mut client).await;
     client
         .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -120,7 +127,11 @@ async fn socks5_udp_associate_relays_datagrams() {
     assert!(read >= 4 + 4 + 2 + 4, "datagram: {:?}", &buffer[..read]);
     assert_eq!(&buffer[..3], &[0, 0, 0], "RSV/FRAG: {:?}", &buffer[..4]);
     assert_eq!(buffer[3], 1, "ATYP should be IPv4");
-    assert!(buffer[..read].ends_with(b"ping"), "datagram: {:?}", &buffer[..read]);
+    assert!(
+        buffer[..read].ends_with(b"ping"),
+        "datagram: {:?}",
+        &buffer[..read]
+    );
     let _ = echo_task.await;
     server.close().expect("close");
 }
@@ -136,7 +147,9 @@ async fn socks5_udp_association_ignores_control_connection_bytes() {
     });
 
     let (mut server, port) = start_server();
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
     handshake(&mut client).await;
     client
         .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -172,7 +185,98 @@ async fn socks5_udp_association_ignores_control_connection_bytes() {
         .await
         .expect("timeout")
         .expect("recv");
-    assert!(buffer[..read].ends_with(b"pong"), "datagram: {:?}", &buffer[..read]);
+    assert!(
+        buffer[..read].ends_with(b"pong"),
+        "datagram: {:?}",
+        &buffer[..read]
+    );
     let _ = echo_task.await;
     server.close().expect("close");
+}
+
+async fn expect_closed_without_bytes(client: &mut TcpStream) -> Vec<u8> {
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 64];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), client.read(&mut buffer)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return received,
+            Ok(Ok(read)) => received.extend_from_slice(&buffer[..read]),
+            Err(_) => panic!("connection was not closed"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn socks5_unknown_command_sends_no_reply() {
+    let (mut server, port) = start_server();
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    handshake(&mut client).await;
+    // CMD 0x09 is not CONNECT/BIND/UDP ASSOCIATE.
+    client
+        .write_all(&[5, 9, 0, 1, 127, 0, 0, 1, 0, 80])
+        .await
+        .expect("request");
+    let received = expect_closed_without_bytes(&mut client).await;
+    assert!(
+        received.is_empty(),
+        "unknown command must not get a reply: {received:?}"
+    );
+    server.close().expect("close");
+}
+
+#[tokio::test]
+async fn socks5_no_acceptable_method_writes_zero_before_error() {
+    let (mut server, port) = start_server();
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    // Offer only username/password; Go still writes MethodNoAuth (0x00)
+    // before reporting the failure.
+    client.write_all(&[5, 1, 2]).await.expect("methods");
+    let mut response = [0u8; 2];
+    client
+        .read_exact(&mut response)
+        .await
+        .expect("method reply");
+    assert_eq!(response, [5, 0]);
+    let received = expect_closed_without_bytes(&mut client).await;
+    assert!(received.is_empty(), "unexpected bytes: {received:?}");
+    server.close().expect("close");
+}
+
+#[tokio::test]
+async fn socks5_zero_method_list_closes_without_reply() {
+    let (mut server, port) = start_server();
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    client.write_all(&[5, 0]).await.expect("zero methods");
+    let received = expect_closed_without_bytes(&mut client).await;
+    assert!(
+        received.is_empty(),
+        "zero-method list must not get a reply: {received:?}"
+    );
+    server.close().expect("close");
+}
+
+#[test]
+fn socks5_address_display_brackets_ipv6() {
+    use ua3f_server::socks5::Address;
+
+    let address = Address {
+        ip: Some("::1".parse().expect("ipv6")),
+        domain: None,
+        port: 8080,
+    };
+    assert_eq!(address.to_string(), "[::1]:8080");
+
+    // Go's `net.IP.String` unmaps IPv4-mapped IPv6 addresses.
+    let mapped = Address {
+        ip: Some("::ffff:127.0.0.1".parse().expect("mapped ipv6")),
+        domain: None,
+        port: 8080,
+    };
+    assert_eq!(mapped.to_string(), "127.0.0.1:8080");
 }

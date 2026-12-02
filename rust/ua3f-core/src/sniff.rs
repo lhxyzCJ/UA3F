@@ -52,15 +52,7 @@ impl std::error::Error for PeekEof {}
 pub type SniffResult<T> = Result<T, PeekEof>;
 
 const HTTP_METHODS: [&[u8]; 9] = [
-    b"GET",
-    b"POST",
-    b"HEAD",
-    b"CONNECT",
-    b"PUT",
-    b"DELETE",
-    b"OPTIONS",
-    b"PATCH",
-    b"TRACE",
+    b"GET", b"POST", b"HEAD", b"CONNECT", b"PUT", b"DELETE", b"OPTIONS", b"PATCH", b"TRACE",
 ];
 
 const MAX_METHOD_LEN: usize = 7;
@@ -221,12 +213,17 @@ impl fmt::Display for TlsInfo {
     }
 }
 
-/// Detects a TLS ClientHello and extracts the SNI without consuming the data.
+/// The Go servers read through a 16 KiB `bufio.Reader`; `Peek(5 + record_len)`
+/// returns `ErrBufferFull` for totals above this, and `ProcessLR` forwards the
+/// connection raw without attempting MitM.
+pub const MAX_TLS_PRELUDE_LEN: usize = 16384;
+
+/// Validates the 5-byte TLS record header and returns the total record length
+/// (`5 + record_len`) when it can start a ClientHello.
 ///
-/// Port of `SniffTLSClientHello`. Returns `Ok(None)` when the data is not a TLS
-/// ClientHello; `Ok(Some(TlsInfo { server_name: "" }))` when it is a ClientHello
-/// without SNI.
-pub fn sniff_tls_client_hello(buf: &[u8]) -> SniffResult<Option<TlsInfo>> {
+/// `Ok(None)` is a definitive "not a TLS ClientHello"; `Err(PeekEof)` means the
+/// header itself is not buffered yet.
+fn tls_client_hello_record_len(buf: &[u8]) -> SniffResult<Option<usize>> {
     if buf.len() < 5 {
         return Err(PeekEof);
     }
@@ -251,19 +248,54 @@ pub fn sniff_tls_client_hello(buf: &[u8]) -> SniffResult<Option<TlsInfo>> {
         return Ok(None);
     }
 
-    // The whole record, capped at 5 + 16384.
-    let total_len = (5 + record_len).min(16389);
-    let data = if buf.len() >= total_len {
-        &buf[5..total_len]
-    } else if buf.len() >= 44 {
-        // The full record is not buffered: parse what is.
-        &buf[5..]
-    } else {
+    Ok(Some(5 + record_len))
+}
+
+/// Detects a TLS ClientHello and extracts the SNI without consuming the data.
+///
+/// Port of `SniffTLSClientHello`. Returns `Ok(None)` only when the data is
+/// definitively not a TLS ClientHello (or the declared record exceeds Go's
+/// 16 KiB bufio buffer). A valid record header whose declared record is within
+/// that cap but not fully buffered returns `Err(PeekEof)` so callers keep
+/// reading (Go's `bufio.Reader.Peek(totalLen)` blocks until the whole record
+/// arrives). A complete ClientHello without SNI returns
+/// `Ok(Some(TlsInfo { server_name: "" }))`.
+pub fn sniff_tls_client_hello(buf: &[u8]) -> SniffResult<Option<TlsInfo>> {
+    let Some(total_len) = tls_client_hello_record_len(buf)? else {
         return Ok(None);
     };
+    // Go's 16 KiB reader makes `Peek(5 + record_len)` fail with ErrBufferFull
+    // for totals 16385..=16389; those connections are forwarded raw.
+    if total_len > MAX_TLS_PRELUDE_LEN {
+        return Ok(None);
+    }
+    if buf.len() < total_len {
+        return Err(PeekEof);
+    }
 
-    let sni = extract_sni(data);
+    let sni = extract_sni(&buf[5..total_len]);
     Ok(Some(TlsInfo { server_name: sni }))
+}
+
+/// EOF fallback matching Go's `SniffTLSClientHello` partial path: after
+/// `Peek(totalLen)` reports `io.EOF`, Go parses `Peek(reader.Buffered())` when
+/// at least 44 bytes are available.
+///
+/// Returns `None` when the buffered prefix cannot start a ClientHello record,
+/// exceeds Go's 16 KiB reader, or is shorter than 44 bytes. The returned
+/// [`TlsInfo`] may have an empty `server_name` when the SNI extension was cut
+/// off.
+pub fn sniff_tls_client_hello_partial(buf: &[u8]) -> Option<TlsInfo> {
+    match tls_client_hello_record_len(buf) {
+        Ok(Some(total_len)) if total_len <= MAX_TLS_PRELUDE_LEN => {}
+        _ => return None,
+    }
+    if buf.len() < 44 {
+        return None;
+    }
+    Some(TlsInfo {
+        server_name: extract_sni(&buf[5..]),
+    })
 }
 
 /// Parses the handshake message to find the SNI extension.

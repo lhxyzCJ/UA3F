@@ -113,6 +113,30 @@ fn invalid_json_returns_an_error() {
 }
 
 #[test]
+fn json_rule_list_matches_go_encoding_json() {
+    // Top-level `null` is an empty rule list (Go decodes it into a nil slice).
+    let engine = Engine::new("null", None, None, ActionTarget::Header).unwrap();
+    assert_eq!(engine.rules_count(), 0);
+    assert!(!engine.serve_request());
+
+    // Case-insensitive keys and null string/continue fields.
+    let engine = Engine::new(
+        r#"[{"TYPE":"FINAL","ACTION":"REPLACE","REWRITE_HEADER":"User-Agent",
+             "RewriteValue":"REWRITTEN","match_value":null,"continue":null}]"#,
+        None,
+        None,
+        ActionTarget::Header,
+    )
+    .unwrap();
+    assert_eq!(engine.rules_count(), 1);
+
+    // `[null]` is a clear error instead of Go's panic.
+    assert!(Engine::new("[null]", None, None, ActionTarget::Header).is_err());
+    // An object where a slice is expected is an error.
+    assert!(Engine::new(r#"{"type":"FINAL"}"#, None, None, ActionTarget::Header).is_err());
+}
+
+#[test]
 fn direction_filters_rules() {
     let mut response_rule = replace_user_agent_rule();
     response_rule.rewrite_direction = "RESPONSE".to_string();

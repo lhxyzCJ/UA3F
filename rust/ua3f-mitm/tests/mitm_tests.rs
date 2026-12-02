@@ -466,3 +466,42 @@ fn _assert_traits() {
     _is_conn_stream::<TestStream>();
     let _ = HostnameFilter::new("*");
 }
+
+#[test]
+fn match_domain_uses_go_path_match_grammar() {
+    use ua3f_mitm::mitm::match_domain;
+
+    assert!(match_domain("*.example.com", "foo.example.com"));
+    assert!(match_domain("*.example.com", "a.b.example.com"));
+    assert!(!match_domain("*.example.com", "example.com"));
+    assert!(match_domain("api-?.example.com", "api-a.example.com"));
+    assert!(!match_domain("api-?.example.com", "api-ab.example.com"));
+    assert!(match_domain("[ab].example.com", "a.example.com"));
+
+    // Go's path.Match reports ErrBadPattern for these classes; matchDomain
+    // then falls back to exact, case-insensitive string equality.
+    for pattern in ["[a-]", "[]]", "[a-b-c]"] {
+        assert!(!match_domain(pattern, "a"), "{pattern} must not glob-match");
+        assert!(!match_domain(pattern, "-"), "{pattern} must not glob-match");
+        assert!(match_domain(pattern, pattern), "{pattern} must exact-match");
+    }
+    assert!(!match_domain("[z-a]", "m"));
+    // A reversed range is a valid (never-matching) Go pattern, not a syntax
+    // error, so there is no exact-match fallback.
+    assert!(!match_domain("[z-a]", "[z-a]"));
+}
+
+#[test]
+fn encoded_p12_has_no_friendly_name() {
+    let ca = Ca::generate().expect("generate CA");
+    let encoded = ca.encode_p12("secret-pass").expect("encode p12");
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(&encoded)
+        .expect("p12 base64");
+    // `friendlyName` is a BMPString; `UA3F` would appear as UTF-16BE.
+    let friendly_name = [0x00, b'U', 0x00, b'A', 0x00, b'3', 0x00, b'F'];
+    assert!(
+        !der.windows(friendly_name.len()).any(|window| window == friendly_name),
+        "Go's pkcs12.Modern encoder writes no friendlyName"
+    );
+}

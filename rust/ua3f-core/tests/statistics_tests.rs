@@ -1,7 +1,8 @@
 //! Port of `internal/statistics` behavior tests.
 
 use std::fs;
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use tempfile::tempdir;
 use ua3f_core::sniff::Protocol;
@@ -21,18 +22,9 @@ fn test_rewrite_record_list_dumps_by_count() {
     let list = RewriteRecordList::new(&path);
     let now = SystemTime::now();
 
-    list.add_at(
-        RewriteRecord::new("a.example", "old-a", "new-a"),
-        now,
-    );
-    list.add_at(
-        RewriteRecord::new("b.example", "old-b", "new-b"),
-        now,
-    );
-    list.add_at(
-        RewriteRecord::new("a.example", "old-a2", "new-a2"),
-        now,
-    );
+    list.add_at(RewriteRecord::new("a.example", "old-a", "new-a"), now);
+    list.add_at(RewriteRecord::new("b.example", "old-b", "new-b"), now);
+    list.add_at(RewriteRecord::new("a.example", "old-a2", "new-a2"), now);
     list.dump();
 
     assert_eq!(
@@ -51,7 +43,10 @@ fn test_pass_through_record_list_normalizes_curl_and_skips_empty() {
     list.add_at(PassThroughRecord::new("1.1.1.1", "a:80", ""), now);
     list.add_at(PassThroughRecord::new("1.1.1.1", "a:80", "curl/8.0"), now);
     list.add_at(PassThroughRecord::new("2.2.2.2", "b:443", "curl/7.1"), now);
-    list.add_at(PassThroughRecord::new("3.3.3.3", "c:80", "Mozilla/5.0"), now);
+    list.add_at(
+        PassThroughRecord::new("3.3.3.3", "c:80", "Mozilla/5.0"),
+        now,
+    );
     list.dump();
 
     assert_eq!(
@@ -98,6 +93,33 @@ fn test_connection_record_list_remove() {
 }
 
 #[test]
+fn test_connection_removal_is_event_driven() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("conn_stats");
+    let list = Arc::new(ConnectionRecordList::new(&path));
+    list.run();
+
+    let record = ConnectionRecord::new(Protocol::Tcp, "1.1.1.1", "a:80");
+    list.add(record.clone());
+    list.queue_remove(record);
+
+    // Without an event-driven remove this would only happen on the next 5 s
+    // dump tick; allow generous scheduling time but well below that.
+    let started = Instant::now();
+    loop {
+        list.dump();
+        if read_dump(&path).is_empty() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "removed connection was still listed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn test_cleanup_drops_old_records() {
     let dir = tempdir().unwrap();
     let now = SystemTime::now();
@@ -110,10 +132,7 @@ fn test_cleanup_drops_old_records() {
     rewrite.add_at(RewriteRecord::new("new.example", "a", "b"), now);
     rewrite.cleanup_at(now);
     rewrite.dump();
-    assert_eq!(
-        read_dump(rewrite.dump_file()),
-        "new.example 1 aSEQSEQb\n"
-    );
+    assert_eq!(read_dump(rewrite.dump_file()), "new.example 1 aSEQSEQb\n");
 
     let pass = PassThroughRecordList::new(dir.path().join("pass_stats"));
     pass.add_at(

@@ -188,15 +188,21 @@ impl Ca {
         let parsed = pkcs12
             .parse2(passphrase)
             .map_err(|error| MitmError::DecodePkcs12(error.to_string()))?;
-        let cert = parsed.cert.ok_or(MitmError::NotASigner)?;
-        let key = parsed.pkey.ok_or(MitmError::NotASigner)?;
+        let cert = parsed.cert.ok_or_else(|| {
+            MitmError::DecodePkcs12("pkcs12: certificate missing".to_string())
+        })?;
+        let key = parsed
+            .pkey
+            .ok_or_else(|| MitmError::DecodePkcs12("pkcs12: private key missing".to_string()))?;
         Ok(Self { cert, key })
     }
 
     /// `EncodeP12`.
     pub fn encode_p12(&self, passphrase: &str) -> Result<String, MitmError> {
+        // Go's `pkcs12.Modern.Encode` writes no `friendlyName` bag attribute.
+        // OpenSSL 3's defaults otherwise match Modern2023 (PBES2/AES-256-CBC,
+        // PBKDF2-HMAC-SHA-256, 2048 iterations, HMAC-SHA-256 MAC).
         let pkcs12 = openssl::pkcs12::Pkcs12::builder()
-            .name("UA3F")
             .pkey(&self.key)
             .cert(&self.cert)
             .build2(passphrase)
@@ -349,9 +355,19 @@ impl CertManager {
         }
     }
 
+    /// `GetCertificate` (`tls.Config.GetCertificate`): empty SNI maps to
+    /// `localhost`, unlike [`Self::get_certificate_for_host`].
+    pub fn get_certificate(&self, server_name: &str) -> Result<HostTlsConfig, MitmError> {
+        let host = if server_name.is_empty() {
+            "localhost"
+        } else {
+            server_name
+        };
+        self.get_certificate_for_host(host)
+    }
+
     /// `GetCertificateForHost`.
     pub fn get_certificate_for_host(&self, host: &str) -> Result<HostTlsConfig, MitmError> {
-        let host = if host.is_empty() { "localhost" } else { host };
         {
             let cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(config) = cache.get(host) {
@@ -488,121 +504,196 @@ fn parse_hostname_entry(input: &str) -> Result<HostnameEntry, String> {
 
 /// `matchDomain`: case-insensitive `path.Match` glob matching.
 pub fn match_domain(pattern: &str, server_name: &str) -> bool {
-    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
-    let name: Vec<char> = server_name.to_lowercase().chars().collect();
-    match glob_match(&pattern, &name) {
+    let pattern = pattern.to_lowercase();
+    let name = server_name.to_lowercase();
+    match go_path_match(&pattern, &name) {
         Ok(matched) => matched,
-        Err(()) => pattern.iter().collect::<String>() == name.iter().collect::<String>(),
+        // Go falls back to exact equality on `path.ErrBadPattern`.
+        Err(()) => pattern == name,
     }
 }
 
-fn glob_match(pattern: &[char], name: &[char]) -> Result<bool, ()> {
-    if pattern.is_empty() {
-        return Ok(name.is_empty());
-    }
-    match pattern[0] {
-        '*' => {
+/// Port of Go's `path.Match` (including its `ErrBadPattern` class grammar).
+fn go_path_match(pattern: &str, name: &str) -> Result<bool, ()> {
+    let mut pattern: Vec<char> = pattern.chars().collect();
+    let mut name: Vec<char> = name.chars().collect();
+
+    'pattern: while !pattern.is_empty() {
+        let star = {
+            let mut star = false;
+            while pattern.first() == Some(&'*') {
+                pattern.remove(0);
+                star = true;
+            }
+            star
+        };
+        let chunk = scan_chunk(&mut pattern);
+        if star && chunk.is_empty() {
+            // Trailing * matches the rest of the string unless it has a '/'.
+            return Ok(!name.contains(&'/'));
+        }
+
+        match match_chunk(&chunk, &name)? {
+            Some(rest) if rest.is_empty() || !pattern.is_empty() => {
+                name = rest.to_vec();
+                continue;
+            }
+            _ => {}
+        }
+
+        if star {
             let mut index = 0;
-            loop {
-                if glob_match(&pattern[1..], &name[index..])? {
-                    return Ok(true);
-                }
-                if index >= name.len() || name[index] == '/' {
-                    return Ok(false);
+            while index < name.len() && name[index] != '/' {
+                if let Some(rest) = match_chunk(&chunk, &name[index + 1..])? {
+                    if pattern.is_empty() && !rest.is_empty() {
+                        index += 1;
+                        continue;
+                    }
+                    name = rest.to_vec();
+                    continue 'pattern;
                 }
                 index += 1;
             }
         }
-        '?' => {
-            if name.is_empty() || name[0] == '/' {
-                Ok(false)
-            } else {
-                glob_match(&pattern[1..], &name[1..])
+        return Ok(false);
+    }
+
+    Ok(name.is_empty())
+}
+
+/// Go's `scanChunk`: split off the next literal chunk, honouring classes and
+/// backslash escapes; returns whether a `*` preceded it.
+fn scan_chunk(pattern: &mut Vec<char>) -> Vec<char> {
+    let mut inrange = false;
+    let mut index = 0;
+    while index < pattern.len() {
+        match pattern[index] {
+            '\\' => {
+                if index + 1 < pattern.len() {
+                    index += 1;
+                }
+            }
+            '[' => inrange = true,
+            ']' => inrange = false,
+            '*' if !inrange => break,
+            _ => {}
+        }
+        index += 1;
+    }
+    let chunk = pattern[..index].to_vec();
+    pattern.drain(..index);
+    chunk
+}
+
+/// Go's `matchChunk`: consumes one chunk, validating the pattern even after
+/// the name has already failed to match.
+fn match_chunk<'a>(chunk: &[char], name: &'a [char]) -> Result<Option<&'a [char]>, ()> {
+    let mut failed = false;
+    let mut chunk_index = 0;
+    let mut name_index = 0;
+
+    while chunk_index < chunk.len() {
+        if !failed && name_index >= name.len() {
+            failed = true;
+        }
+        match chunk[chunk_index] {
+            '[' => {
+                let mut target = '\0';
+                if !failed {
+                    target = name[name_index];
+                    name_index += 1;
+                }
+                chunk_index += 1;
+
+                let mut negated = false;
+                if chunk_index < chunk.len() && chunk[chunk_index] == '^' {
+                    negated = true;
+                    chunk_index += 1;
+                }
+
+                let mut matched = false;
+                let mut ranges = 0;
+                loop {
+                    if chunk_index < chunk.len() && chunk[chunk_index] == ']' && ranges > 0 {
+                        chunk_index += 1;
+                        break;
+                    }
+                    let (low, next) = get_esc(chunk, chunk_index)?;
+                    chunk_index = next;
+                    let mut high = low;
+                    if chunk_index < chunk.len() && chunk[chunk_index] == '-' {
+                        let (end, next) = get_esc(chunk, chunk_index + 1)?;
+                        high = end;
+                        chunk_index = next;
+                    }
+                    if low <= target && target <= high {
+                        matched = true;
+                    }
+                    ranges += 1;
+                }
+                if matched == negated {
+                    failed = true;
+                }
+            }
+            '?' => {
+                if !failed {
+                    if name[name_index] == '/' {
+                        failed = true;
+                    }
+                    name_index += 1;
+                }
+                chunk_index += 1;
+            }
+            '\\' => {
+                chunk_index += 1;
+                if chunk_index >= chunk.len() {
+                    return Err(());
+                }
+                if !failed {
+                    if chunk[chunk_index] != name[name_index] {
+                        failed = true;
+                    }
+                    name_index += 1;
+                }
+                chunk_index += 1;
+            }
+            literal => {
+                if !failed {
+                    if literal != name[name_index] {
+                        failed = true;
+                    }
+                    name_index += 1;
+                }
+                chunk_index += 1;
             }
         }
-        '[' => {
-            if name.is_empty() {
-                return Ok(false);
-            }
-            let (matched, rest) = match_class(&pattern[1..], name[0])?;
-            if matched {
-                glob_match(rest, &name[1..])
-            } else {
-                Ok(false)
-            }
-        }
-        '\\' => {
-            if pattern.len() < 2 {
-                return Err(());
-            }
-            if !name.is_empty() && name[0] == pattern[1] {
-                glob_match(&pattern[2..], &name[1..])
-            } else {
-                Ok(false)
-            }
-        }
-        literal => {
-            if !name.is_empty() && name[0] == literal {
-                glob_match(&pattern[1..], &name[1..])
-            } else {
-                Ok(false)
-            }
-        }
+    }
+
+    if failed {
+        Ok(None)
+    } else {
+        Ok(Some(&name[name_index..]))
     }
 }
 
-fn match_class(pattern: &[char], target: char) -> Result<(bool, &[char]), ()> {
-    let mut index = 0;
-    let negated = pattern.first() == Some(&'^');
-    if negated {
-        index += 1;
+/// Go's `getEsc`: one (possibly escaped) class member; rejects `-`, `]`, an
+/// unterminated escape, or a member at the very end of the chunk.
+fn get_esc(chunk: &[char], mut index: usize) -> Result<(char, usize), ()> {
+    if index >= chunk.len() || chunk[index] == '-' || chunk[index] == ']' {
+        return Err(());
     }
-
-    let mut matched = false;
-    let mut first = true;
-    loop {
-        if index >= pattern.len() {
+    if chunk[index] == '\\' {
+        index += 1;
+        if index >= chunk.len() {
             return Err(());
         }
-        let current = pattern[index];
-        if current == ']' && !first {
-            index += 1;
-            break;
-        }
-        first = false;
-
-        let (start, next) = if current == '\\' {
-            if index + 1 >= pattern.len() {
-                return Err(());
-            }
-            (pattern[index + 1], index + 2)
-        } else {
-            (current, index + 1)
-        };
-
-        if next < pattern.len() && pattern[next] == '-' && next + 1 < pattern.len() && pattern[next + 1] != ']' {
-            let end = if pattern[next + 1] == '\\' {
-                if next + 2 >= pattern.len() {
-                    return Err(());
-                }
-                pattern[next + 2]
-            } else {
-                pattern[next + 1]
-            };
-            let advance = if pattern[next + 1] == '\\' { next + 3 } else { next + 2 };
-            if start <= target && target <= end {
-                matched = true;
-            }
-            index = advance;
-        } else {
-            if start == target {
-                matched = true;
-            }
-            index = next;
-        }
     }
-
-    Ok((matched != negated, &pattern[index..]))
+    let value = chunk[index];
+    let next = index + 1;
+    if next >= chunk.len() {
+        return Err(());
+    }
+    Ok((value, next))
 }
 
 /// A byte stream that first replays the bytes already peeked during sniffing.
@@ -796,7 +887,7 @@ impl MiddleMan {
 
         let host_config = self
             .cert_manager
-            .get_certificate_for_host(server_name)
+            .get_certificate(server_name)
             .map_err(|source| MitmError::Certificate {
                 host: server_name.to_string(),
                 source: Box::new(source),

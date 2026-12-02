@@ -123,7 +123,11 @@ impl Rewriter for RuleRewriter {
                         &metadata.dest_addr(),
                         &format!("decision.Action.Execute: {error}"),
                     );
-                    break;
+                    // Go's body stages use the action's `continue` return
+                    // value even when it also returned an error.
+                    if !action.continue_on_error() {
+                        break;
+                    }
                 }
             }
         }
@@ -236,7 +240,11 @@ impl Rewriter for RuleRewriter {
                         &metadata.dest_addr(),
                         &format!("decision.Action.Execute: {error}"),
                     );
-                    break;
+                    // Go's body stages use the action's `continue` return
+                    // value even when it also returned an error.
+                    if !action.continue_on_error() {
+                        break;
+                    }
                 }
             }
         }

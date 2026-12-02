@@ -45,14 +45,14 @@ mirrors the Go package graph so the map stays readable.
 ### A3 — Port order
 
 **Decision:** Follow the analyze waves, but inside a wave do dependency-free
-units first and defer kernel-side units. Concretely: wave 0 (`config`, `sniff`)
-done; then wave 1 `common` → `log` → `daemon`; the two `bpf` units are deferred
-until the eBPF toolchain (clang `bpf` target + `aya`) is set up; then the rule
+units first. Concretely: wave 0 (`config`, `sniff`) done; then wave 1
+`common` → `log` → `daemon`; the two `bpf` units were ported later with
+`aya` 0.16 (A22) after the rest of wave 1 unblocked the servers; then the rule
 engine, rewrite, statistics/mitm, netfilter/netlink, servers, api, cli.
 
 **Reason:** `common`/`log` are imported by almost everything and unblock the
-rest; eBPF work has a different toolchain and can land later without blocking
-user-space code.
+rest; eBPF work needs a different toolchain and landed once aya 0.16 was
+validated without blocking the user-space port.
 
 ### A4 — Config behavior
 
@@ -281,9 +281,11 @@ instead of the Go standard library; it preserves Go's header canonicalization
 on write and its framing rules (chunked, Content-Length, close-delimited
 bodies, `CONNECT` targets).
 
-`TryOffload`/`DeleteOffload` into the BPF sockmap are deferred (needs the `bpf`
-wave). MitM interception is wired in `serve_conn_link` before the streams are
-split (see A21).
+`TryOffload`/`DeleteOffload` use the sockmap from A22: raw fds and `SO_COOKIE`
+values are captured before the streams are split, successful offloads are
+recorded in `ConnLink`, and the peer cookies are removed after both copy tasks
+finish. MitM interception is wired in `serve_conn_link` before the streams are
+split (see A21); MitM-terminated TLS streams are never offloaded.
 
 ## A20. Netfilter via system binaries, vendored nfqueue, and the remaining modes
 
@@ -305,10 +307,9 @@ one-to-one: each owns a `Firewall` (nft/iptables hooks), reuses `BaseServer`
 where Go does, and exposes `Server`/`Restartable`. The `desync` injector uses
 raw `SOCK_RAW` sockets and `sendto` with `SO_MARK`/`SO_PRIORITY`, and the
 `netlink` helper's TCP-timestamp stripper parses/rebuilds raw TCP options.
-Two Go features are explicitly not ported: the tc/sockmap eBPF programs (the
-`bpf` wave stays `[!]`; enabling `l3-rewrite.bpf-offload` returns a clear
-error) and the `ua3f cert` helper subcommand (the Rust MitM generates its CA
-in-process through `openssl`; `-g` template generation remains).
+The `ua3f cert` helper subcommand remains unported (the Rust MitM generates its
+CA in-process through `openssl`; `-g` template generation remains). The tc and
+sockmap eBPF units are implemented in A22.
 
 ## A21. Review fixes and documented deviations
 
@@ -343,3 +344,54 @@ deviations that remain deliberate:
   bool flags cannot be negated with `--flag=false` (clap limitation);
   SOCKS5 replies use the RFC spelling where Go is loose (`0xFF` no-acceptable-
   methods, reply for unsupported CMD).
+
+## A22. eBPF offload: aya, committed objects, TCX fallback, sockmap
+
+**Question:** how are the two Go eBPF units ported without a clang toolchain and
+without changing the C programs?
+
+**Decision:** keep the Go-built ELF objects and load them with `aya = "0.16"`:
+
+* The tc object sections are named `tc/egress`, which aya rejects. Committed
+  copies under `ua3f-netfilter/obj/` are produced once with
+  `llvm-objcopy --rename-section tc/egress=classifier` for both the little- and
+  big-endian objects; `cfg(target_endian)` selects `tc_bpfel.o`/`tc_bpfeb.o`
+  at compile time. The sockmap object is unmodified. `aya::include_bytes_aligned!`
+  embeds the objects with the 8-byte alignment the loader requires.
+* `EbpfLoader::override_global("target_ttl", &ttl, true)` replaces the Go
+  `targetTTL.Set` call. Every selected program is explicitly `load()`ed before
+  `attach()` (required by aya 0.16).
+* Interface selection mirrors `tc.NewTC`: `getifaddrs(3)` for names/flags/IPv4,
+  `/sys/class/net/<name>/type` for ARPHRD_ETHER/ARPHRD_PPP and
+  `/proc/net/route` for 0.0.0.0/0 routes. `lo` and `br-lan` are skipped
+  silently; the other skip messages and the "Eligible interface" log match Go.
+* Attach first uses TCX (`TcAttach::Tcx`) on kernel >= 6.6. If any attach
+  fails, the links created so far are detached and the code retries with
+  classic `cls_bpf` (`qdisc_add_clsact`, EEXIST ignored, `TcAttach::Netlink`).
+  Older kernels go straight to cls_bpf. Links stay in the aya program data, so
+  `close()`/drop detaches every program; no explicit filter delete is needed.
+* `l3-rewrite.bpf-offload` makes `NetlinkServer::start` load/attach tc and
+  return without firewall/NFQUEUE setup; `close` drops the loader.
+* The sockmap loader attaches `stream_parser` then `stream_verdict` to the
+  `sockhash` fd (`SkSkb::attach`, which uses `BPF_LINK_CREATE` on >= 6.10 and
+  `BPF_PROG_ATTACH` otherwise). `Add`/`Delete` use `SockHash<_, u64>` and
+  `HashMap<_, u64, u64>` keyed by `getsockopt(SO_COOKIE)` values and roll back
+  partial inserts like Go. Top-level `bpf-offload` aborts startup on load or
+  attach failure; the same `Arc<Sockmap>` is installed on the HTTP, SOCKS5,
+  TPROXY and REDIRECT base servers (NFQUEUE does not use it, as in Go).
+  `BaseServer` offloads Direct mode immediately and the non-HTTP fallback after
+  draining the sniff buffer; failures are logged and the userspace copy path
+  still runs. Cookies (not fds) are used for deletion, so cleanup is safe after
+  the split read/write halves have closed the socket.
+* Tests: `cargo test -p ua3f-netfilter` loads both objects without attaching,
+  exercises sockmap `Add`/`Delete` with real socket cookies, and covers the
+  iface/default-route helpers; `tests/tc_attach.rs` is an ignored, root-only
+  test that creates a dummy interface, verifies five TCX attachments and their
+  detach, then repeats the attach/detach through the classic `cls_bpf` path.
+  `ua3f-server` tests cover the netlink firewall path and base connection loop
+  unchanged.
+
+Known limitations: loading requires `CAP_BPF`/`CAP_NET_ADMIN` (or root), as in
+Go; TCX filter ordering uses aya defaults (the Go code also uses default
+ordering); the netlink fallback attaches with `ETH_P_ALL` because aya does not
+expose the protocol field (the programs ignore non-IPv4 traffic).

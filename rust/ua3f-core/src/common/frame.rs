@@ -1,11 +1,7 @@
 //! Port of `internal/common/frame.go`: a decoded NFQUEUE layer-2 Ethernet
 //! frame (Ethernet + IPv4/IPv6 + TCP) with optional fragmentation.
 
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use super::packet::{NfAttribute, PacketError};
+use super::packet::{decode_ip_layer, zero_tcp_header, NfAttribute, PacketError};
 use super::wire::{
     self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, WireError, ETHERTYPE_IPV4,
     ETHERTYPE_IPV6,
@@ -39,18 +35,41 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
+/// Returns `crypto/rand`-quality OS randomness, matching Go's `crypto/rand`
+/// use for fragmentation choices.
+fn os_random_u32() -> u32 {
+    let mut bytes = [0u8; 4];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: `bytes` is a valid writable buffer of the given length.
+        let result =
+            unsafe { libc::getrandom(bytes.as_mut_ptr().cast::<libc::c_void>(), bytes.len(), 0) };
+        if result == bytes.len() as isize {
+            return u32::from_ne_bytes(bytes);
+        }
+    }
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if file.read_exact(&mut bytes).is_ok() {
+            return u32::from_ne_bytes(bytes);
+        }
+    }
+    0
+}
+
 fn random_below(bound: u32) -> u32 {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
-    let mut state = nanos ^ COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-    state ^= state >> 12;
-    state ^= state << 25;
-    state ^= state >> 27;
-    let value = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
-    ((value >> 32) as u32) % bound.max(1)
+    let bound = bound.max(1);
+    if bound == 1 {
+        return 0;
+    }
+    let range = u64::from(u32::MAX) + 1;
+    let limit = range - (range % u64::from(bound));
+    loop {
+        let value = u64::from(os_random_u32());
+        if value < limit {
+            return (value % u64::from(bound)) as u32;
+        }
+    }
 }
 
 impl Frame {
@@ -59,69 +78,54 @@ impl Frame {
         let data = &attribute.payload;
         let ethernet = EthernetHeader::parse(data)?;
 
-        let (ipv4, ipv6, tcp_offset, is_ipv6, src_ip, dst_ip) = match ethernet.ethertype {
-            ETHERTYPE_IPV4 => {
-                let ipv4 = Ipv4Header::parse(&data[EthernetHeader::LEN..])?;
-                if ipv4.protocol != wire::PROTO_TCP {
-                    return Err(PacketError::Wire(WireError::UnsupportedProtocol(
-                        ipv4.protocol,
-                    )));
-                }
-                let tcp_offset = EthernetHeader::LEN + ipv4.header_len();
-                (
-                    Some(ipv4.clone()),
-                    None,
-                    tcp_offset,
-                    false,
-                    IpAddr::V4(ipv4.src),
-                    IpAddr::V4(ipv4.dst),
-                )
-            }
-            ETHERTYPE_IPV6 => {
-                let ipv6 = Ipv6Header::parse(&data[EthernetHeader::LEN..])?;
-                if ipv6.next_header != wire::PROTO_TCP {
-                    return Err(PacketError::Wire(WireError::UnsupportedProtocol(
-                        ipv6.next_header,
-                    )));
-                }
-                (
-                    None,
-                    Some(ipv6.clone()),
-                    EthernetHeader::LEN + Ipv6Header::LEN,
-                    true,
-                    IpAddr::V6(ipv6.src),
-                    IpAddr::V6(ipv6.dst),
-                )
+        let ip_data = &data[EthernetHeader::LEN..];
+        let version = ip_data.first().map(|byte| byte >> 4).unwrap_or(0);
+        match ethernet.ethertype {
+            ETHERTYPE_IPV4 if version == 4 => {}
+            ETHERTYPE_IPV6 if version == 6 => {}
+            ETHERTYPE_IPV4 | ETHERTYPE_IPV6 => {
+                return Err(PacketError::Wire(WireError::UnsupportedVersion(version)));
             }
             other => return Err(PacketError::Wire(WireError::UnsupportedEtherType(other))),
-        };
-
-        if tcp_offset > data.len() {
-            return Err(PacketError::Wire(WireError::TooShort {
-                need: tcp_offset,
-                have: data.len(),
-            }));
         }
-        let tcp = TcpHeader::parse(&data[tcp_offset..])?;
-        let payload_offset = tcp_offset + tcp.header_len();
-        let payload = if payload_offset <= data.len() {
-            data[payload_offset..].to_vec()
+
+        let ip = decode_ip_layer(ip_data)?;
+        let transport_offset = EthernetHeader::LEN + ip.transport_offset;
+        let payload_end = EthernetHeader::LEN + ip.payload_end;
+        let empty_transport = ip.transport_offset >= ip.payload_end;
+
+        // `NewFrame` uses a parser without `IgnoreUnsupported`: an unsupported
+        // transport/extension is an error, but an empty IP payload still stops
+        // the parser successfully with a zero TCP layer.
+        if !empty_transport && (ip.fragmented || ip.next_header != wire::PROTO_TCP) {
+            return Err(PacketError::Wire(WireError::UnsupportedProtocol(
+                ip.next_header,
+            )));
+        }
+        let tcp = if empty_transport {
+            zero_tcp_header()
+        } else {
+            TcpHeader::parse(&data[transport_offset..payload_end])?
+        };
+        let payload_offset = transport_offset + tcp.header_len();
+        let payload = if payload_offset <= payload_end {
+            data[payload_offset..payload_end].to_vec()
         } else {
             Vec::new()
         };
 
-        let src_addr = format!("{}:{}", src_ip, tcp.src_port);
-        let dst_addr = format!("{}:{}", dst_ip, tcp.dst_port);
+        let src_addr = format!("{}:{}", ip.src_ip, tcp.src_port);
+        let dst_addr = format!("{}:{}", ip.dst_ip, tcp.dst_port);
 
         Ok(Self {
             attribute,
             ethernet,
-            ipv4,
-            ipv6,
+            ipv4: ip.ipv4,
+            ipv6: ip.ipv6,
             tcp,
             src_addr,
             dst_addr,
-            is_ipv6,
+            is_ipv6: ip.is_ipv6,
             payload,
         })
     }
@@ -170,10 +174,7 @@ impl Frame {
     }
 
     /// Splits the TCP payload into fragments (`SerializeFragments`).
-    pub fn serialize_fragments(
-        &self,
-        cfg: &FragmentConfig,
-    ) -> Result<Vec<Vec<u8>>, WireError> {
+    pub fn serialize_fragments(&self, cfg: &FragmentConfig) -> Result<Vec<Vec<u8>>, WireError> {
         if !cfg.enable {
             return Ok(vec![self.serialize()?]);
         }

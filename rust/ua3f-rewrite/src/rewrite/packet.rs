@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use ua3f_core::common::metadata::go_string_from_bytes;
 use ua3f_core::common::{Metadata, RewriteDecision, Rewriter, Rule};
 use ua3f_core::config::{Config, RewriteMode};
 use ua3f_core::log::{log_debug_with_addr, log_error_with_addr, log_info_with_addr};
@@ -122,7 +123,11 @@ impl PacketRewriter {
         let (positions, unterminated) = find_user_agent_in_payload(payload);
 
         if unterminated {
-            log_info_with_addr(src_addr, dst_addr, "Unterminated User-Agent found, not rewriting");
+            log_info_with_addr(
+                src_addr,
+                dst_addr,
+                "Unterminated User-Agent found, not rewriting",
+            );
             return (true, false, false);
         }
 
@@ -138,25 +143,33 @@ impl PacketRewriter {
                 continue;
             }
 
-            let original_ua = String::from_utf8_lossy(&payload[value_start..value_end]).into_owned();
-            log_info_with_addr(src_addr, dst_addr, &format!("Original User-Agent: {original_ua}"));
+            // Keep the raw bytes for the Valve comparison and only build the
+            // string view regexp2 sees (`[]rune(string(bytes))`: each invalid
+            // byte becomes one U+FFFD) for matching, logging and recording.
+            let original_bytes = &payload[value_start..value_end];
+            let original_ua = go_string_from_bytes(original_bytes);
+            log_info_with_addr(
+                src_addr,
+                dst_addr,
+                &format!("Original User-Agent: {original_ua}"),
+            );
 
-            if original_ua == "Valve/Steam HTTP Client 1.0" {
+            if original_bytes == b"Valve/Steam HTTP Client 1.0" {
                 return (true, false, true);
             }
 
             if !self.should_rewrite_ua(src_addr, dst_addr, &original_ua) {
                 if let Some(recorder) = &self.recorder {
                     recorder.add_record(Record::PassThrough(PassThroughRecord::new(
-                        src_addr, dst_addr, &original_ua,
+                        src_addr,
+                        dst_addr,
+                        &original_ua,
                     )));
                 }
                 return (true, false, false);
             }
 
-            if let Some(replacement) =
-                self.build_replacement(src_addr, dst_addr, &original_ua, n)
-            {
+            if let Some(replacement) = self.build_replacement(src_addr, dst_addr, &original_ua, n) {
                 payload[value_start..value_end].copy_from_slice(&replacement);
                 modified = true;
             }
@@ -256,7 +269,9 @@ fn index_fold_ascii(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             .iter()
             .skip(1)
             .enumerate()
-            .all(|(offset, &expected)| to_lower_ascii(haystack[index + 1 + offset]) == to_lower_ascii(expected))
+            .all(|(offset, &expected)| {
+                to_lower_ascii(haystack[index + 1 + offset]) == to_lower_ascii(expected)
+            })
         {
             return Some(index);
         }
@@ -287,7 +302,10 @@ fn find_user_agent_in_payload(payload: &[u8]) -> (Vec<(usize, usize)>, bool) {
             return (Vec::new(), true);
         }
 
-        let Some(relative_end) = payload[value_start..].iter().position(|&byte| byte == b'\r') else {
+        let Some(relative_end) = payload[value_start..]
+            .iter()
+            .position(|&byte| byte == b'\r')
+        else {
             return (Vec::new(), true);
         };
         let value_end = value_start + relative_end;

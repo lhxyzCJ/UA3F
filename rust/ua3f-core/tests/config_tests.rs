@@ -1,8 +1,8 @@
 //! Port of `internal/config/config_test.go`.
 
 use ua3f_core::config::{
-    from_yaml_str, generate_template_config_to, ConfigError, RewriteMode, ServerMode,
-    Settings, DEFAULT_TTL,
+    from_file, from_yaml_str, generate_template_config_to, parse_rule_list_json, ConfigError,
+    RewriteMode, ServerMode, Settings, DEFAULT_TTL,
 };
 
 fn assert_err(yaml: &str) {
@@ -812,4 +812,598 @@ fn test_config_error_messages() {
     let err = from_yaml_str("port: 0").expect_err("port 0 should fail");
     let message = err.to_string();
     assert!(message.contains("config validation failed"), "{message}");
+}
+
+// ---------------------------------------------------------------------------
+// Viper-compatible YAML key handling (B6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_yaml_keys_are_case_insensitive() {
+    let cfg = from_yaml_str(
+        r#"
+Port: 9090
+SERVER-MODE: HTTP
+LOG-LEVEL: DEBUG
+l3-rewrite:
+  TTL: true
+  TTL-VALUE: 128
+DESYNC:
+  REORDER: true
+  INJECT-TTL: 7
+"#,
+    )
+    .expect("capitalised YAML keys should be accepted");
+
+    assert_eq!(cfg.port, 9090);
+    assert_eq!(cfg.server_mode, ServerMode::Http);
+    assert_eq!(cfg.log_level, "debug");
+    assert!(cfg.ttl);
+    assert_eq!(cfg.l3_rewrite.ttl_value, 128);
+    assert!(cfg.desync.reorder);
+    assert_eq!(cfg.desync.inject_ttl, 7);
+}
+
+#[test]
+fn test_yaml_sequence_keys_are_case_insensitive() {
+    let cfg = from_yaml_str(
+        r#"
+Header-Rewrite:
+  - Type: HEADER-KEYWORD
+    Match-Header: User-Agent
+    Match-Value: Android
+    Action: DIRECT
+"#,
+    )
+    .expect("rule keys should be lowercased too");
+
+    assert_eq!(cfg.header_rules.len(), 1);
+    assert_eq!(cfg.header_rules[0].rule_type, "HEADER-KEYWORD");
+    assert_eq!(cfg.header_rules[0].match_header, "User-Agent");
+    assert_eq!(cfg.header_rules[0].match_value, "Android");
+}
+
+#[test]
+fn test_yaml_dotted_keys_expand_to_nested_maps() {
+    let cfg = from_yaml_str(
+        r#"
+l3-rewrite.ttl-value: 128
+l3-rewrite.ttl: true
+desync.reorder: true
+desync.reorder-bytes: 42
+mitm.enabled: true
+"#,
+    )
+    .expect("dotted keys should expand");
+
+    assert_eq!(cfg.l3_rewrite.ttl_value, 128);
+    assert!(cfg.l3_rewrite.ttl);
+    assert!(cfg.desync.reorder);
+    assert_eq!(cfg.desync.reorder_bytes, 42);
+    assert!(cfg.mitm.enabled);
+}
+
+#[test]
+fn test_yaml_dotted_key_beats_explicit_nested_mapping() {
+    for yaml in [
+        "l3-rewrite:\n  ttl-value: 64\nl3-rewrite.ttl-value: 128\n",
+        "l3-rewrite.ttl-value: 128\nl3-rewrite:\n  ttl-value: 64\n",
+        "l3-rewrite:\n  ttl: true\n  ttl-value: 64\nl3-rewrite.ttl-value: 128\n",
+    ] {
+        let cfg = from_yaml_str(yaml).expect("dotted/nested merge should parse");
+        assert_eq!(cfg.l3_rewrite.ttl_value, 128, "yaml: {yaml}");
+    }
+}
+
+#[test]
+fn test_yaml_dotted_key_through_null_section_is_ignored() {
+    // Viper's nested lookup stops at a nil section, so the dotted key is not
+    // promoted into that section.
+    let cfg = from_yaml_str("desync: null\ndesync.reorder: true\n")
+        .expect("null section with dotted sibling should parse");
+    assert!(!cfg.desync.reorder);
+}
+
+// ---------------------------------------------------------------------------
+// Go strconv/mapstructure weak decoding (G4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_go_strconv_integer_syntax() {
+    let cases = [
+        ("port: \"0x1F90\"", 8080),
+        ("port: \"0b11111100000\"", 2016),
+        ("port: \"0o17600\"", 8064),
+        ("port: \"8_080\"", 8080),
+        ("port: \"0_17720\"", 8144),
+        ("port: \"0x_1F90\"", 8080),
+        ("port: \"+8080\"", 8080),
+        ("port: 1e3", 1000),
+        ("port: true", 1),
+    ];
+    for (yaml, expected) in cases {
+        let cfg = from_yaml_str(yaml).unwrap_or_else(|error| panic!("{yaml}: {error}"));
+        assert_eq!(cfg.port as i64, expected, "yaml: {yaml}");
+    }
+
+    for yaml in [
+        "port: \"08080\"",               // legacy octal with digit 8
+        "port: \" 8080\"",               // no whitespace trimming
+        "port: \"8080 \"",               // no whitespace trimming
+        "port: \"1e3\"",                 // ParseInt does not accept floats
+        "port: \"8080.0\"",              // ParseInt does not accept floats
+        "port: \"80 80\"",               // inner whitespace
+        "port: \"9223372036854775808\"", // ParseInt overflow
+    ] {
+        let result = from_yaml_str(yaml);
+        assert!(
+            matches!(result, Err(ConfigError::Unmarshal(_))),
+            "{yaml} should fail to unmarshal, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_go_strconv_bool_syntax() {
+    let cases = [
+        ("user-agent-partial-replace: \"T\"", true),
+        ("user-agent-partial-replace: \"TRUE\"", true),
+        ("user-agent-partial-replace: \"True\"", true),
+        ("user-agent-partial-replace: \"F\"", false),
+        ("user-agent-partial-replace: \"\"", false),
+        ("user-agent-partial-replace: 2.5", true),
+    ];
+    for (yaml, expected) in cases {
+        let cfg = from_yaml_str(yaml).unwrap_or_else(|error| panic!("{yaml}: {error}"));
+        assert_eq!(cfg.user_agent_partial_replace, expected, "yaml: {yaml}");
+    }
+
+    for yaml in [
+        "user-agent-partial-replace: \" true \"",
+        "user-agent-partial-replace: \"yes\"",
+        "user-agent-partial-replace: \"TrUe\"",
+        "user-agent-partial-replace: \"2\"",
+    ] {
+        let result = from_yaml_str(yaml);
+        assert!(
+            matches!(result, Err(ConfigError::Unmarshal(_))),
+            "{yaml} should fail to unmarshal, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_go_uint_truncation_and_string_overflow() {
+    let cases = [
+        ("desync:\n  inject-ttl: 257\n", 1u8),
+        ("desync:\n  inject-ttl: -2\n", 254),
+        ("desync:\n  inject-ttl: -1.9\n", 255),
+        ("desync:\n  inject-ttl: 1.9\n", 1),
+        ("desync:\n  inject-ttl: \"\"\n", 0),
+        ("desync:\n  inject-ttl: true\n", 1),
+    ];
+    for (yaml, expected) in cases {
+        let cfg = from_yaml_str(yaml).unwrap_or_else(|error| panic!("{yaml}: {error}"));
+        assert_eq!(cfg.desync.inject_ttl, expected, "yaml: {yaml}");
+    }
+
+    let cases = [
+        ("desync:\n  reorder-bytes: -2\n", 4_294_967_294u32),
+        ("desync:\n  reorder-bytes: 4294967296\n", 0),
+        (
+            "desync:\n  reorder-bytes: 9223372036854775807\n",
+            4_294_967_295,
+        ),
+        ("desync:\n  reorder-bytes: 1500.9\n", 1500),
+        ("desync:\n  reorder-bytes: 1e20\n", 0),
+        ("desync:\n  reorder-bytes: \"1500\"\n", 1500),
+    ];
+    for (yaml, expected) in cases {
+        let cfg = from_yaml_str(yaml).unwrap_or_else(|error| panic!("{yaml}: {error}"));
+        assert_eq!(cfg.desync.reorder_bytes, expected, "yaml: {yaml}");
+    }
+
+    for yaml in [
+        "desync:\n  inject-ttl: \"256\"\n",
+        "desync:\n  inject-ttl: \"-2\"\n",
+        "desync:\n  reorder-bytes: \"4294967296\"\n",
+        "l3-rewrite:\n  ttl-value: \"+128\"\n",
+    ] {
+        let result = from_yaml_str(yaml);
+        assert!(
+            matches!(result, Err(ConfigError::Unmarshal(_))),
+            "{yaml} should fail to unmarshal, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_go_uint_hex_and_underscore_syntax() {
+    let cases = [
+        ("l3-rewrite:\n  ttl-value: \"0x80\"\n", 128u8),
+        ("l3-rewrite:\n  ttl-value: \"0x_80\"\n", 128),
+        ("l3-rewrite:\n  ttl-value: \"1_28\"\n", 128),
+        ("l3-rewrite:\n  ttl-value: 0x80\n", 128),
+        ("l3-rewrite:\n  ttl-value: true\n", 1),
+        ("l3-rewrite:\n  ttl-value: 255\n", 255),
+    ];
+    for (yaml, expected) in cases {
+        let cfg = from_yaml_str(yaml).unwrap_or_else(|error| panic!("{yaml}: {error}"));
+        assert_eq!(cfg.l3_rewrite.ttl_value, expected, "yaml: {yaml}");
+    }
+}
+
+#[test]
+fn test_numbers_decode_to_strings_like_go() {
+    let cases = [
+        ("user-agent: 1.0\n", "1"),
+        ("user-agent: 1e3\n", "1000"),
+        (
+            "user-agent: 1.2345678901234567e20\n",
+            "123456789012345670000",
+        ),
+        ("user-agent: 1e-10\n", "0.0000000001"),
+        ("user-agent: -0.0\n", "-0"),
+        ("user-agent: false\n", "0"),
+        ("user-agent: 123\n", "123"),
+    ];
+    for (yaml, expected) in cases {
+        let cfg = from_yaml_str(yaml).unwrap_or_else(|error| panic!("{yaml}: {error}"));
+        assert_eq!(cfg.user_agent, expected, "yaml: {yaml}");
+    }
+}
+
+#[test]
+fn test_single_rule_mapping_is_accepted_as_one_rule() {
+    let cfg = from_yaml_str("header-rewrite: {type: FINAL, action: DIRECT}\n")
+        .expect("a single rule mapping should decode as a one-element list");
+    assert_eq!(cfg.header_rules.len(), 1);
+    assert_eq!(cfg.header_rules[0].rule_type, "FINAL");
+    assert_eq!(cfg.header_rules[0].action, "DIRECT");
+    assert!(cfg.header_rules_present);
+}
+
+#[test]
+fn test_port_raw_values_and_go_conversions() {
+    let cases = [
+        ("port: 9999999999\n", "max"),
+        ("port: 9223372036854775808\n", "min"),
+        ("port: -1.9\n", "min"),
+        ("port: \"\"\n", "required"),
+        ("port: false\n", "required"),
+    ];
+    for (yaml, tag) in cases {
+        let error = from_yaml_str(yaml).expect_err("port should be rejected");
+        assert!(
+            error.to_string().contains(&format!("'{tag}' tag")),
+            "{yaml}: {error}"
+        );
+    }
+}
+
+#[test]
+fn test_ttl_value_uint_range_validation() {
+    for (yaml, tag) in [
+        ("l3-rewrite:\n  ttl-value: 0\n", "min"),
+        ("l3-rewrite:\n  ttl-value: 256\n", "max"),
+        ("l3-rewrite:\n  ttl-value: 257\n", "max"),
+        ("l3-rewrite:\n  ttl-value: -1\n", "max"),
+        ("l3-rewrite:\n  ttl-value: -1.9\n", "max"),
+        ("l3-rewrite:\n  ttl-value: 18446744073709551615\n", "max"),
+    ] {
+        let error = from_yaml_str(yaml).expect_err("ttl-value should be rejected");
+        assert!(
+            error.to_string().contains(&format!("'{tag}' tag")),
+            "{yaml}: {error}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// YAML merge keys, BOM and multiple documents (G5/G6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_yaml_merge_keys() {
+    let cfg = from_yaml_str(
+        r#"
+base: &base
+  server-mode: HTTP
+  port: 18180
+<<: *base
+bind-address: 127.0.0.1
+"#,
+    )
+    .expect("merge key should be resolved");
+    assert_eq!(cfg.server_mode, ServerMode::Http);
+    assert_eq!(cfg.port, 18180);
+
+    let cfg = from_yaml_str(
+        r#"
+defaults: &defaults
+  ttl: true
+  ttl-value: 128
+l3-rewrite:
+  <<: *defaults
+  ttl: false
+"#,
+    )
+    .expect("nested merge key should be resolved");
+    assert!(!cfg.l3_rewrite.ttl);
+    assert_eq!(cfg.l3_rewrite.ttl_value, 128);
+}
+
+#[test]
+fn test_yaml_bom_and_multiple_documents() {
+    let cfg = from_yaml_str("\u{feff}port: 7777\n").expect("BOM should be ignored");
+    assert_eq!(cfg.port, 7777);
+
+    let cfg = from_yaml_str("port: 7777\n---\nport: 8888\n")
+        .expect("only the first document should be read");
+    assert_eq!(cfg.port, 7777);
+
+    let cfg = from_yaml_str("\u{feff}---\nserver-mode: HTTP\n---\nport: 8888\n")
+        .expect("BOM plus multiple documents should parse");
+    assert_eq!(cfg.server_mode, ServerMode::Http);
+    assert_eq!(cfg.port, 1080);
+}
+
+// ---------------------------------------------------------------------------
+// Extension-based config parsing (G7)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_config_formats_are_selected_by_extension() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let yaml = dir.path().join("config.yaml");
+    std::fs::write(&yaml, "port: 7001\nserver-mode: HTTP\n").expect("write yaml");
+    let cfg = from_file(&yaml).expect("yaml should parse");
+    assert_eq!(cfg.port, 7001);
+    assert_eq!(cfg.server_mode, ServerMode::Http);
+
+    let yml = dir.path().join("config.yml");
+    std::fs::write(&yml, "port: 7002\n").expect("write yml");
+    assert_eq!(from_file(&yml).expect("yml should parse").port, 7002);
+
+    let json = dir.path().join("config.json");
+    std::fs::write(
+        &json,
+        r#"{"Port": 7003, "SERVER-MODE": "HTTP", "l3-rewrite": {"TTL-VALUE": 128}}"#,
+    )
+    .expect("write json");
+    let cfg = from_file(&json).expect("json should parse");
+    assert_eq!(cfg.port, 7003);
+    assert_eq!(cfg.server_mode, ServerMode::Http);
+    assert_eq!(cfg.l3_rewrite.ttl_value, 128);
+
+    let toml = dir.path().join("config.toml");
+    std::fs::write(
+        &toml,
+        "port = 7004\nserver-mode = \"HTTP\"\n[l3-rewrite]\nttl-value = 128\n",
+    )
+    .expect("write toml");
+    let cfg = from_file(&toml).expect("toml should parse");
+    assert_eq!(cfg.port, 7004);
+    assert_eq!(cfg.server_mode, ServerMode::Http);
+    assert_eq!(cfg.l3_rewrite.ttl_value, 128);
+}
+
+#[test]
+fn test_unknown_config_extension_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let txt = dir.path().join("config.txt");
+    std::fs::write(&txt, "port: 7005\n").expect("write txt");
+    let error = from_file(&txt).expect_err("txt should be rejected");
+    assert_eq!(error.to_string(), "Unsupported Config Type \"txt\"");
+
+    // Viper compares the extension case-sensitively.
+    let upper = dir.path().join("config.YAML");
+    std::fs::write(&upper, "port: 7006\n").expect("write uppercase yaml");
+    let error = from_file(&upper).expect_err("uppercase extension should be rejected");
+    assert_eq!(error.to_string(), "Unsupported Config Type \"YAML\"");
+
+    let none = dir.path().join("config");
+    std::fs::write(&none, "port: 7007\n").expect("write extensionless");
+    let error = from_file(&none).expect_err("extensionless file should be rejected");
+    assert_eq!(error.to_string(), "Unsupported Config Type \"\"");
+}
+
+#[test]
+fn test_empty_json_file_is_rejected_but_empty_yaml_and_toml_are_not() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let yaml = dir.path().join("empty.yaml");
+    std::fs::write(&yaml, "").expect("write yaml");
+    assert_eq!(
+        from_file(&yaml).expect("empty yaml should parse").port,
+        1080
+    );
+
+    let toml = dir.path().join("empty.toml");
+    std::fs::write(&toml, "").expect("write toml");
+    assert_eq!(
+        from_file(&toml).expect("empty toml should parse").port,
+        1080
+    );
+
+    let json = dir.path().join("empty.json");
+    std::fs::write(&json, "").expect("write json");
+    let result = from_file(&json);
+    assert!(
+        matches!(result, Err(ConfigError::Json(_))),
+        "empty json should fail: {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Validation aggregation and tags (G16)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_port_validation_reports_max_for_large_values() {
+    let error = from_yaml_str("port: 70000\n").expect_err("port should be rejected");
+    let message = error.to_string();
+    assert!(message.contains("'Config.Port'"), "{message}");
+    assert!(message.contains("'Port'"), "{message}");
+    assert!(message.contains("'max' tag"), "{message}");
+}
+
+#[test]
+fn test_validation_collects_all_failures() {
+    let error = from_yaml_str(
+        r#"
+bind-address: not-an-ip
+port: 70000
+log-level: TRACE
+rewrite-mode: INVALID
+l3-rewrite:
+  ttl-value: 256
+header-rewrite:
+  - null
+"#,
+    )
+    .expect_err("all invalid values should be rejected");
+    let message = error.to_string();
+
+    for needle in [
+        "Config.BindAddress",
+        "Config.Port",
+        "Config.LogLevel",
+        "Config.RewriteMode",
+        "Config.L3Rewrite.TTLValue",
+        "Config.HeaderRules[0].Type",
+        "Config.HeaderRules[0].Action",
+    ] {
+        assert!(message.contains(needle), "missing {needle} in {message}");
+    }
+    // BindAddress, Port, LogLevel, RewriteMode, TTLValue, Type, Action.
+    assert_eq!(message.lines().count(), 7, "{message}");
+}
+
+#[test]
+fn test_server_mode_empty_reports_required() {
+    let error = from_yaml_str("server-mode: \"\"\n").expect_err("empty mode should fail");
+    assert!(error.to_string().contains("'required' tag"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// /config rule-list presence (G17)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_api_json_distinguishes_absent_and_empty_rule_lists() {
+    let cfg = from_yaml_str("header-rewrite: []\nbody-rewrite: []\nurl-redirect: []\n")
+        .expect("empty lists should parse");
+    let json = cfg.to_api_json();
+    assert_eq!(json["HeaderRules"], serde_json::json!([]));
+    assert_eq!(json["BodyRules"], serde_json::json!([]));
+    assert_eq!(json["URLRedirectRules"], serde_json::json!([]));
+
+    let cfg = from_yaml_str("header-rewrite: null\n").expect("null list should parse");
+    let json = cfg.to_api_json();
+    assert!(json["HeaderRules"].is_null());
+    assert!(json["BodyRules"].is_null());
+    assert!(json["URLRedirectRules"].is_null());
+
+    let cfg = from_yaml_str("").expect("defaults");
+    let json = cfg.to_api_json();
+    assert!(json["HeaderRules"].is_null());
+
+    let cfg = from_yaml_str("header-rewrite:\n  - type: FINAL\n    action: DIRECT\n")
+        .expect("rule list should parse");
+    let json = cfg.to_api_json();
+    let rules = json["HeaderRules"]
+        .as_array()
+        .expect("present rules should be an array");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0]["type"], "FINAL");
+}
+
+// ---------------------------------------------------------------------------
+// JSON rule-list compatibility with encoding/json (D3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_json_rule_list_matches_go_encoding_json() {
+    // Top-level `null` is an empty list, not an error.
+    assert!(parse_rule_list_json("null").expect("null list").is_empty());
+    assert!(parse_rule_list_json("[]").expect("empty list").is_empty());
+
+    // Object keys are case-insensitive and accept both spellings.
+    for json in [
+        r#"[{"TYPE":"FINAL","ACTION":"DIRECT"}]"#,
+        r#"[{"type":"FINAL","action":"DIRECT"}]"#,
+        r#"[{"Type":"FINAL","Action":"DIRECT"}]"#,
+    ] {
+        let rules = parse_rule_list_json(json).expect("case-insensitive keys");
+        assert_eq!(rules.len(), 1, "{json}");
+        assert_eq!(rules[0].rule_type, "FINAL", "{json}");
+        assert_eq!(rules[0].action, "DIRECT", "{json}");
+    }
+
+    let rules = parse_rule_list_json(
+        r#"[{
+            "type": "HEADER-KEYWORD",
+            "MatchHeader": "User-Agent",
+            "match_header": "ignored-duplicate",
+            "match-header": "User-Agent",
+            "MATCH_VALUE": "Android",
+            "action": "REPLACE",
+            "Rewrite_Header": "User-Agent",
+            "rewrite-value": "FFF",
+            "Continue": true
+        }]"#,
+    )
+    .expect("alias keys");
+    assert_eq!(rules[0].match_header, "User-Agent");
+    assert_eq!(rules[0].match_value, "Android");
+    assert_eq!(rules[0].rewrite_header, "User-Agent");
+    assert_eq!(rules[0].rewrite_value, "FFF");
+    assert!(rules[0].continue_);
+
+    // `null` string/bool fields decode to their zero values.
+    let rules = parse_rule_list_json(
+        r#"[{"type":"FINAL","action":"DIRECT","match_value":null,
+            "match_header":null,"continue":null,"enabled":null}]"#,
+    )
+    .expect("null fields");
+    assert_eq!(rules[0].match_value, "");
+    assert_eq!(rules[0].match_header, "");
+    assert!(!rules[0].continue_);
+    assert_eq!(rules[0].enabled, None);
+
+    // Unknown keys are ignored like encoding/json.
+    let rules =
+        parse_rule_list_json(r#"[{"type":"FINAL","action":"DIRECT","extra":123}]"#).expect("extra");
+    assert_eq!(rules[0].rule_type, "FINAL");
+
+    // Go panics on `[null]`; we return a clear error instead.
+    let error = parse_rule_list_json("[null]").expect_err("null element must fail");
+    assert!(error.to_string().contains("rule must be a JSON object"), "{error}");
+
+    // An object where a slice is expected is an error.
+    assert!(parse_rule_list_json(r#"{"type":"FINAL"}"#).is_err());
+}
+
+#[test]
+fn test_yaml_rule_keys_accept_json_spellings() {
+    let cfg = from_yaml_str(
+        r#"
+header-rewrite:
+  - Type: FINAL
+    Action: DIRECT
+    MatchHeader: null
+    match_value: null
+    Continue: null
+    Enabled: null
+"#,
+    )
+    .expect("YAML aliases should parse");
+    assert_eq!(cfg.header_rules.len(), 1);
+    assert_eq!(cfg.header_rules[0].rule_type, "FINAL");
+    assert_eq!(cfg.header_rules[0].match_header, "");
+    assert_eq!(cfg.header_rules[0].match_value, "");
+    assert!(!cfg.header_rules[0].continue_);
+    assert_eq!(cfg.header_rules[0].enabled, None);
 }

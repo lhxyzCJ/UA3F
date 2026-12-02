@@ -42,7 +42,9 @@ impl Action for Add {
 
     fn execute(&self, metadata: &mut Metadata) -> Result<bool, BoxError> {
         let name = HeaderName::from_bytes(self.header.as_bytes())?;
-        let value = HeaderValue::from_str(&self.value)?;
+        // Go's `Header.Add` stores the configured string verbatim; `from_bytes`
+        // accepts UTF-8/obs-text while still rejecting CR/LF.
+        let value = HeaderValue::from_bytes(self.value.as_bytes())?;
 
         match self.direction {
             Direction::Request => {

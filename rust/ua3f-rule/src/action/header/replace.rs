@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use http::header::{HeaderName, HeaderValue};
+use ua3f_core::common::metadata::header_value_to_string;
 use ua3f_core::common::{Action, ActionType, BoxError, Direction, Metadata};
 use ua3f_core::log::log_info_with_addr;
 use ua3f_core::statistics::{Record, Recorder, RewriteRecord};
@@ -42,7 +43,9 @@ impl Action for Replace {
 
     fn execute(&self, metadata: &mut Metadata) -> Result<bool, BoxError> {
         let name = HeaderName::from_bytes(self.header.as_bytes())?;
-        let value = HeaderValue::from_str(&self.value)?;
+        // Go's `Header.Set` stores the configured string verbatim; `from_bytes`
+        // accepts UTF-8/obs-text while still rejecting CR/LF.
+        let value = HeaderValue::from_bytes(self.value.as_bytes())?;
 
         // The Go code sets the header before it checks the original value, so a
         // missing header is still created here; only the record/log below are
@@ -53,9 +56,8 @@ impl Action for Replace {
                 let original = request
                     .headers
                     .get(&name)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
+                    .map(header_value_to_string)
+                    .unwrap_or_default();
                 request.headers.insert(name, value);
                 original
             }
@@ -64,9 +66,8 @@ impl Action for Replace {
                 let original = response
                     .headers
                     .get(&name)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
+                    .map(header_value_to_string)
+                    .unwrap_or_default();
                 response.headers.insert(name, value);
                 original
             }

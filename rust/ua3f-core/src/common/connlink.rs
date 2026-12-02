@@ -11,7 +11,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -33,7 +33,12 @@ fn shutdown_fd(fd: RawFd, how: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn socket_cookie(fd: RawFd) -> io::Result<u64> {
+/// Returns the Linux `SO_COOKIE` value for `fd` (`socookie` in Go).
+///
+/// The BPF sockmap uses the cookie as a stable key that outlives the file
+/// descriptor, which is what makes cleanup after the streams have been split
+/// and dropped safe.
+pub fn socket_cookie(fd: RawFd) -> io::Result<u64> {
     let mut cookie: u64 = 0;
     let mut length = std::mem::size_of::<u64>() as libc::socklen_t;
     let rc = unsafe {
@@ -219,7 +224,7 @@ pub struct ConnLink {
 
     pub skipped: bool,
     /// Whether this link was offloaded to the BPF sockmap.
-    pub offloaded: bool,
+    offloaded: AtomicBool,
 }
 
 impl Default for ConnLink {
@@ -247,7 +252,7 @@ impl ConnLink {
             l_cookie: 0,
             r_cookie: 0,
             skipped: false,
-            offloaded: false,
+            offloaded: AtomicBool::new(false),
         }
     }
 
@@ -258,7 +263,8 @@ impl ConnLink {
 
     /// Updates the detected protocol (called while sniffing).
     pub fn set_protocol(&self, protocol: Protocol) {
-        self.protocol.store(protocol_to_u8(protocol), Ordering::Relaxed);
+        self.protocol
+            .store(protocol_to_u8(protocol), Ordering::Relaxed);
     }
 
     /// Creates a link whose first sniff is awaited by other tasks.
@@ -416,6 +422,17 @@ impl ConnLink {
         Ok(self.r_cookie)
     }
 
+    /// Whether the connection was offloaded to the BPF sockmap
+    /// (`ConnLink.Offloaded`).
+    pub fn is_offloaded(&self) -> bool {
+        self.offloaded.load(Ordering::Relaxed)
+    }
+
+    /// Records a successful sockmap offload (`c.Offloaded = true`).
+    pub fn set_offloaded(&self, offloaded: bool) {
+        self.offloaded.store(offloaded, Ordering::Relaxed);
+    }
+
     /// Copies client → server until EOF, then half-closes both directions
     /// (`CopyLR`).
     pub async fn copy_lr(&mut self) -> io::Result<u64> {
@@ -497,7 +514,6 @@ impl fmt::Debug for ConnLink {
             .finish_non_exhaustive()
     }
 }
-
 
 fn protocol_to_u8(protocol: Protocol) -> u8 {
     match protocol {

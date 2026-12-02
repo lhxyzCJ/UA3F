@@ -30,8 +30,12 @@ pub struct HttpRequest {
     pub tls: bool,
     /// Whether the body used chunked transfer encoding (`Request.TransferEncoding`).
     pub chunked: bool,
-    /// Trailing headers from a chunked body.
+    /// Trailing headers from a chunked body (declared names are seeded with
+    /// empty values, matching Go's `Request.Trailer`).
     pub trailers: http::HeaderMap,
+    /// `http.Request.Close`: the connection must be closed after the response
+    /// (`Connection: close`, or HTTP/1.0 without keep-alive).
+    pub close: bool,
 }
 
 impl HttpRequest {
@@ -47,6 +51,7 @@ impl HttpRequest {
             tls: false,
             chunked: false,
             trailers: http::HeaderMap::new(),
+            close: false,
         }
     }
 
@@ -63,25 +68,40 @@ impl HttpRequest {
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: StatusCode,
+    /// Upstream status reason phrase (`http.Response.Status` text after the
+    /// numeric code). Empty falls back to the canonical reason.
+    pub status_text: String,
     pub version: Version,
     pub headers: HeaderMap,
     /// Response body; `None` means `http.NoBody`.
     pub body: Option<Vec<u8>>,
     /// Whether the body used chunked transfer encoding.
     pub chunked: bool,
-    /// Trailing headers from a chunked body.
+    /// Trailing headers from a chunked body (declared names are seeded with
+    /// empty values, matching Go's `Response.Trailer`).
     pub trailers: http::HeaderMap,
+    /// `http.Response.Close`: the connection must be closed after writing.
+    pub close: bool,
+    /// The body runs to EOF (no `Content-Length`/`Transfer-Encoding`).
+    pub close_delimited: bool,
+    /// The response answers a HEAD request (body suppressed, framing headers
+    /// preserved).
+    pub is_head: bool,
 }
 
 impl HttpResponse {
     pub fn new(status: StatusCode) -> Self {
         Self {
             status,
+            status_text: status.canonical_reason().unwrap_or("").to_string(),
             version: Version::HTTP_11,
             headers: HeaderMap::new(),
             body: None,
             chunked: false,
             trailers: http::HeaderMap::new(),
+            close: false,
+            close_delimited: false,
+            is_head: false,
         }
     }
 }
@@ -119,7 +139,10 @@ impl Metadata {
     /// Sets the request and invalidates the cached destination address.
     pub fn update_request(&mut self, request: HttpRequest) {
         self.request = Some(request);
-        *self.dest_addr.get_mut().unwrap_or_else(|error| error.into_inner()) = String::new();
+        *self
+            .dest_addr
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner()) = String::new();
     }
 
     /// Sets the response.
@@ -143,21 +166,32 @@ impl Metadata {
 
     /// `Metadata.DestPort`.
     pub fn dest_port(&self) -> String {
+        // Go returns the ConnLink port unconditionally (even when empty) and
+        // returns an empty string for requests with an explicit port.
         if let Some(conn_link) = &self.conn_link {
-            let port = conn_link.r_port();
-            if !port.is_empty() {
-                return port;
-            }
+            return conn_link.r_port();
         }
         if let Some(request) = &self.request {
-            if let Some(port) = request.uri.port_u16() {
-                return port.to_string();
+            // CONNECT authority-form targets are stored in `host` (the URI is
+            // empty so the serializer can emit the authority form); Go's
+            // `Request.URL.Port()` sees the same explicit port there.
+            if request.method == Method::CONNECT && request.uri.path().is_empty() {
+                let explicit_port = request
+                    .host
+                    .parse::<http::uri::Authority>()
+                    .map(|authority| authority.port_u16().is_some())
+                    .unwrap_or(false);
+                if explicit_port {
+                    return String::new();
+                }
             }
-            return if request.uri.scheme_str() == Some("https") {
-                "443".to_string()
-            } else {
-                "80".to_string()
-            };
+            if request.uri.port_u16().is_none() {
+                return if request.uri.scheme_str() == Some("https") {
+                    "443".to_string()
+                } else {
+                    "80".to_string()
+                };
+            }
         }
         String::new()
     }
@@ -165,7 +199,10 @@ impl Metadata {
     /// `Metadata.DestAddr`, with the same caching behavior as the Go code.
     pub fn dest_addr(&self) -> String {
         {
-            let cached = self.dest_addr.lock().unwrap_or_else(|error| error.into_inner());
+            let cached = self
+                .dest_addr
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             if !cached.is_empty() {
                 return cached.clone();
             }
@@ -185,7 +222,10 @@ impl Metadata {
             if !dest.contains(':') {
                 dest = join_host_port(&dest, &self.dest_port());
             }
-            *self.dest_addr.lock().unwrap_or_else(|error| error.into_inner()) = dest.clone();
+            *self
+                .dest_addr
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = dest.clone();
         }
 
         if let Some(packet) = &self.packet {
@@ -231,7 +271,7 @@ impl Metadata {
             return String::new();
         };
         match request.headers.get(http::header::USER_AGENT) {
-            Some(value) => value.to_str().unwrap_or_default().to_string(),
+            Some(value) => header_value_to_string(value),
             None => {
                 request
                     .headers
@@ -277,12 +317,11 @@ impl Metadata {
         };
 
         request.body = Some(new_body.clone());
-        request
-            .headers
-            .remove(http::header::TRANSFER_ENCODING);
+        request.headers.remove(http::header::TRANSFER_ENCODING);
         request.headers.insert(
             http::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&new_body.len().to_string()).unwrap_or(HeaderValue::from_static("0")),
+            HeaderValue::from_str(&new_body.len().to_string())
+                .unwrap_or(HeaderValue::from_static("0")),
         );
     }
 
@@ -322,12 +361,11 @@ impl Metadata {
         };
 
         response.body = Some(new_body.clone());
-        response
-            .headers
-            .remove(http::header::TRANSFER_ENCODING);
+        response.headers.remove(http::header::TRANSFER_ENCODING);
         response.headers.insert(
             http::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&new_body.len().to_string()).unwrap_or(HeaderValue::from_static("0")),
+            HeaderValue::from_str(&new_body.len().to_string())
+                .unwrap_or(HeaderValue::from_static("0")),
         );
     }
 
@@ -343,12 +381,59 @@ impl Metadata {
     }
 }
 
+/// Converts raw header bytes to the string Go observes (`string(bytes)`).
+///
+/// Go strings are byte strings; code that ranges over them (regexp2, `strings.Map`
+/// via `strings.ToLower`) decodes UTF-8 and maps **each invalid byte** to
+/// `U+FFFD` (Go's `[]rune(string(bytes))`). `String::from_utf8_lossy` instead
+/// emits one replacement character per maximal invalid subsequence, so this
+/// helper walks the `Utf8Error` boundaries and emits one `U+FFFD` per byte.
+pub fn go_string_from_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => {
+            let mut out = String::with_capacity(bytes.len());
+            let mut rest = bytes;
+            loop {
+                match std::str::from_utf8(rest) {
+                    Ok(text) => {
+                        out.push_str(text);
+                        break;
+                    }
+                    Err(error) => {
+                        let valid = error.valid_up_to();
+                        // The valid prefix is known-good UTF-8.
+                        out.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or_default());
+                        let invalid = error.error_len().unwrap_or(rest.len() - valid);
+                        for _ in 0..invalid {
+                            out.push('\u{FFFD}');
+                        }
+                        rest = &rest[valid + invalid..];
+                        if rest.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// The Go string for an incoming header value (`Header.Get`).
+///
+/// `HeaderValue::to_str` only accepts visible ASCII, but bytes `0x80-0xFF`
+/// (obs-text, including UTF-8) are legal header bytes and Go returns them
+/// verbatim. This keeps those bytes instead of collapsing to `""`.
+pub fn header_value_to_string(value: &HeaderValue) -> String {
+    go_string_from_bytes(value.as_bytes())
+}
+
 fn content_encoding(headers: &HeaderMap) -> String {
     headers
         .get(http::header::CONTENT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string()
+        .map(header_value_to_string)
+        .unwrap_or_default()
 }
 
 fn join_host_port(host: &str, port: &str) -> String {

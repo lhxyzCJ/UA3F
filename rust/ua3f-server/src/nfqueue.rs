@@ -126,12 +126,28 @@ impl NfqueueServer {
             }
         }));
     }
+
+    fn start_inner(&mut self) -> Result<(), ServerError> {
+        self.firewall
+            .setup(&self.base.cfg, self)
+            .map_err(|error| ServerError::Message(error.to_string()))?;
+        self.base.recorder.start();
+        let base = self.base.clone();
+        let marks = self.marks;
+        let handler: PacketHandler =
+            Arc::new(move |packet: &mut Packet| handle_packet(&base, &marks, packet));
+        self.nfq.set_handler(handler);
+        self.nfq.start()?;
+        self.start_watch();
+        Ok(())
+    }
 }
 
 fn handle_packet(base: &BaseServer, marks: &Marks, packet: &mut Packet) -> NfqVerdict {
-    // Go also accepts when `packet.TCP == nil`; `Packet::new` rejects non-TCP
-    // payloads and `nfq.rs` accepts those unparsable packets, so this handler
-    // only ever sees TCP segments (the queue rules match TCP only).
+    // Go's `packet.TCP == nil` guard never fires after a successful NewPacket
+    // (the TCP layer is pre-allocated); non-TCP packets arrive with a zero TCP
+    // layer/empty payload and fall through to the normal mark/cache handling.
+    // `nfq.rs` accepts malformed packets that `Packet::new` rejects.
     if base.cfg.rewrite_mode == RewriteMode::Direct {
         return NfqVerdict::accept();
     }
@@ -141,9 +157,16 @@ fn handle_packet(base: &BaseServer, marks: &Marks, packet: &mut Packet) -> NfqVe
             packet.src_addr,
             packet.dst_addr
         );
+        // Go still runs the cache-hit verdict through `getNextMark` with
+        // `NeedCache: true`; it does not jump straight to the NotHTTP mark.
+        let result = ua3f_core::common::RewriteDecision {
+            need_cache: true,
+            ..Default::default()
+        };
+        let (set_mark, next_mark) = next_mark(packet, &result, marks, base);
         return NfqVerdict {
             payload: None,
-            ct_mark: Some(marks.not_http),
+            ct_mark: set_mark.then_some(next_mark),
             accept: true,
         };
     }
@@ -156,17 +179,39 @@ fn handle_packet(base: &BaseServer, marks: &Marks, packet: &mut Packet) -> NfqVe
         }
     }
     let payload = if result.modified {
-        metadata
+        // Go accepts the original packet and writes no conntrack mark when
+        // serialization fails; computing the mark here would poison the
+        // sniff state machine.
+        let serialized = metadata
             .packet
             .as_ref()
-            .and_then(|packet| packet.serialize().ok())
+            .map(|modified| modified.serialize());
+        match serialized {
+            Some(Ok(bytes)) => Some(bytes),
+            Some(Err(error)) => {
+                log::error!(
+                    "serializeIPPacket error={error} src={} dst={}",
+                    packet.src_addr,
+                    packet.dst_addr
+                );
+                return NfqVerdict::accept();
+            }
+            None => {
+                log::error!(
+                    "serializeIPPacket error=rewriter removed the packet src={} dst={}",
+                    packet.src_addr,
+                    packet.dst_addr
+                );
+                return NfqVerdict::accept();
+            }
+        }
     } else {
         None
     };
     let (set_mark, next_mark) = next_mark(packet, &result, marks, base);
     NfqVerdict {
         payload,
-        ct_mark: if set_mark { Some(next_mark) } else { None },
+        ct_mark: set_mark.then_some(next_mark),
         accept: true,
     }
 }
@@ -356,17 +401,12 @@ fn detect_nfqueue_position(fw: &Firewall) -> Option<i32> {
 
 impl Server for NfqueueServer {
     fn start(&mut self) -> Result<(), ServerError> {
-        self.firewall
-            .setup(&self.base.cfg, self)
-            .map_err(|error| ServerError::Message(error.to_string()))?;
-        self.base.recorder.start();
-        let base = self.base.clone();
-        let marks = self.marks;
-        let handler: PacketHandler =
-            Arc::new(move |packet: &mut Packet| handle_packet(&base, &marks, packet));
-        self.nfq.set_handler(handler);
-        self.nfq.start()?;
-        self.start_watch();
+        if let Err(error) = self.start_inner() {
+            // The firewall was installed before the queue could be opened;
+            // roll it back so a failed start never leaves rules behind.
+            let _ = self.close();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -434,6 +474,14 @@ mod tests {
         (server, mock)
     }
 
+    /// Compare an iptables command ignoring the optional `--wait` suffix
+    /// (go-iptables appends it when supported).
+    fn has_command(lines: &[String], expected: &str) -> bool {
+        lines
+            .iter()
+            .any(|line| line.strip_suffix(" --wait").unwrap_or(line) == expected)
+    }
+
     #[test]
     fn iptables_setup_queues_established_traffic() {
         let (server, mock) = build();
@@ -442,10 +490,14 @@ mod tests {
             .setup(&server.base_config(), &server)
             .expect("setup");
         let lines = mock.command_lines();
-        assert!(lines.contains(&"iptables -t mangle -N UA3F".to_string()));
-        assert!(lines.contains(&"iptables -t mangle -A POSTROUTING -p tcp -j UA3F".to_string()));
-        assert!(lines.contains(
-            &"iptables -t mangle -A UA3F -m conntrack --ctdir ORIGINAL --ctstate ESTABLISHED -m length --length 41:0xffff -j NFQUEUE --queue-num 10201 --queue-bypass".to_string()
+        assert!(has_command(&lines, "iptables -t mangle -N UA3F"));
+        assert!(has_command(
+            &lines,
+            "iptables -t mangle -A POSTROUTING -p tcp -j UA3F"
+        ));
+        assert!(has_command(
+            &lines,
+            "iptables -t mangle -A UA3F -m conntrack --ctdir ORIGINAL --ctstate ESTABLISHED -m length --length 41:0xffff -j NFQUEUE --queue-num 10201 --queue-bypass"
         ));
     }
 
@@ -474,7 +526,7 @@ mod tests {
             .expect("setup");
         let lines = mock.command_lines();
         assert!(
-            lines.contains(&"iptables -t mangle -I POSTROUTING 1 -p tcp -j UA3F".to_string()),
+            has_command(&lines, "iptables -t mangle -I POSTROUTING 1 -p tcp -j UA3F"),
             "lines={lines:?}"
         );
     }
@@ -496,5 +548,137 @@ mod tests {
         assert!(verdict.accept);
         assert!(verdict.payload.is_none());
         assert!(verdict.ct_mark.is_none());
+    }
+
+    fn ct_attr(ty: u32, value: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&8u16.to_ne_bytes());
+        out.extend_from_slice(&(ty as u16).to_ne_bytes());
+        out.extend_from_slice(&value.to_be_bytes());
+        out
+    }
+
+    fn tcp_packet(mark: Option<u32>) -> Packet {
+        let mut payload = vec![0u8; 40];
+        payload[0] = 0x45;
+        payload[2..4].copy_from_slice(&40u16.to_be_bytes());
+        payload[8] = 64;
+        payload[9] = 6;
+        payload[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        payload[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        payload[20..22].copy_from_slice(&1234u16.to_be_bytes());
+        payload[22..24].copy_from_slice(&80u16.to_be_bytes());
+        payload[32] = 0x50; // TCP data offset 5
+        let ct = mark.map(|mark| ct_attr(8, mark));
+        Packet::new(ua3f_core::common::NfAttribute {
+            payload,
+            ct,
+            packet_id: 1,
+        })
+        .expect("packet")
+    }
+
+    /// Exercise the cache-hit path and return the verdict's conntrack mark.
+    fn cache_hit_mark(mark: Option<u32>) -> Option<u32> {
+        let (server, _mock) = build();
+        let mut packet = tcp_packet(mark);
+        server.base.cache.insert(packet.dst_addr.clone(), ());
+        let verdict = handle_packet(&server.base, &server.marks, &mut packet);
+        assert!(verdict.accept);
+        assert!(verdict.payload.is_none());
+        verdict.ct_mark
+    }
+
+    #[test]
+    fn cache_hit_without_a_mark_uses_the_sniff_mark() {
+        assert_eq!(cache_hit_mark(None), Some(10201));
+    }
+
+    #[test]
+    fn cache_hit_preserves_http_and_not_http_marks() {
+        assert_eq!(cache_hit_mark(Some(201)), None);
+        assert_eq!(cache_hit_mark(Some(202)), None);
+    }
+
+    #[test]
+    fn cache_hit_other_mark_becomes_not_http() {
+        assert_eq!(cache_hit_mark(Some(5000)), Some(201));
+    }
+
+    /// Rewriter that claims a modification but leaves a packet that cannot be
+    /// serialized (no IPv4 or IPv6 header).
+    struct BrokenSerializationRewriter;
+
+    impl ua3f_core::common::Rewriter for BrokenSerializationRewriter {
+        fn rewrite_request(
+            &self,
+            metadata: &mut ua3f_core::common::Metadata,
+        ) -> ua3f_core::common::RewriteDecision {
+            if let Some(packet) = metadata.packet.as_mut() {
+                packet.ipv4 = None;
+                packet.ipv6 = None;
+            }
+            ua3f_core::common::RewriteDecision {
+                modified: true,
+                ..Default::default()
+            }
+        }
+
+        fn rewrite_response(
+            &self,
+            _metadata: &mut ua3f_core::common::Metadata,
+        ) -> ua3f_core::common::RewriteDecision {
+            ua3f_core::common::RewriteDecision::default()
+        }
+
+        fn serve_request(&self) -> bool {
+            false
+        }
+
+        fn serve_response(&self) -> bool {
+            false
+        }
+
+        fn header_rules(&self) -> Vec<Arc<dyn ua3f_core::common::Rule>> {
+            Vec::new()
+        }
+
+        fn body_rules(&self) -> Vec<Arc<dyn ua3f_core::common::Rule>> {
+            Vec::new()
+        }
+
+        fn redirect_rules(&self) -> Vec<Arc<dyn ua3f_core::common::Rule>> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn serialization_failure_accepts_without_writing_a_mark() {
+        let (mut server, _mock) = build();
+        server.base.rewriter = Arc::new(BrokenSerializationRewriter);
+        // Even an existing sniff mark would have advanced to 202 on success.
+        let mut packet = tcp_packet(Some(10201));
+        let verdict = handle_packet(&server.base, &server.marks, &mut packet);
+        assert!(verdict.accept);
+        assert!(verdict.payload.is_none());
+        assert_eq!(verdict.ct_mark, None);
+    }
+
+    #[test]
+    fn start_failure_cleans_up_the_firewall() {
+        let (mut server, mock) = build();
+        server
+            .nfq
+            .set_test_queue_failure(crate::nfq::TestQueueFailure::Conntrack);
+        assert!(server.start().is_err());
+        let lines = mock.command_lines();
+        let cleanup_count = lines
+            .iter()
+            .filter(|line| line.contains("iptables -t mangle -D POSTROUTING -p tcp -j UA3F"))
+            .count();
+        assert!(
+            cleanup_count >= 2,
+            "cleanup must run at setup and after the failed start: {lines:?}"
+        );
     }
 }

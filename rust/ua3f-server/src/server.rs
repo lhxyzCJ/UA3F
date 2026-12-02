@@ -6,6 +6,7 @@ use ua3f_core::common::Server;
 use ua3f_core::config::{Config, ServerMode};
 use ua3f_core::statistics::Recorder;
 use ua3f_mitm::mitm::MiddleMan;
+use ua3f_netfilter::bpf::Sockmap;
 use ua3f_rewrite::rewrite::new_rewriter;
 
 use crate::desync::DesyncServer;
@@ -24,28 +25,25 @@ pub fn new_server(cfg: Arc<Config>) -> Result<Box<dyn Server>, String> {
     let middle_man = MiddleMan::new(&cfg)
         .map_err(|error| format!("mitm.NewMiddleMan: {error}"))?
         .map(Arc::new);
-    if cfg.bpf_offload {
-        // Go `sockmap.NewSockmap` returns an error when the BPF program cannot
-        // be loaded and `server.NewServer` aborts; the Rust port has no loader
-        // yet, so refuse to start instead of silently degrading.
-        return Err(
-            "BPF sockmap offload is not ported yet, please disable bpf-offload".to_string(),
-        );
-    }
+    // `sockmap.NewSockmap`: a load/attach failure aborts startup, exactly like
+    // the Go server. Disabled offload returns `None` without touching BPF.
+    let sockmap = Sockmap::new(cfg.bpf_offload)
+        .map_err(|error| format!("sockmap.NewSockmap: {error}"))?
+        .map(Arc::new);
 
     match cfg.server_mode {
-        ServerMode::Http => Ok(Box::new(HttpServer::new(
-            cfg, rewriter, recorder, middle_man,
-        ))),
-        ServerMode::Socks5 => Ok(Box::new(Socks5Server::new(
-            cfg, rewriter, recorder, middle_man,
-        ))),
-        ServerMode::Tproxy => Ok(Box::new(TproxyServer::new(
-            cfg, rewriter, recorder, middle_man,
-        ))),
-        ServerMode::Redirect => Ok(Box::new(RedirectServer::new(
-            cfg, rewriter, recorder, middle_man,
-        ))),
+        ServerMode::Http => Ok(Box::new(
+            HttpServer::new(cfg, rewriter, recorder, middle_man).with_sockmap(sockmap),
+        )),
+        ServerMode::Socks5 => Ok(Box::new(
+            Socks5Server::new(cfg, rewriter, recorder, middle_man).with_sockmap(sockmap),
+        )),
+        ServerMode::Tproxy => Ok(Box::new(
+            TproxyServer::new(cfg, rewriter, recorder, middle_man).with_sockmap(sockmap),
+        )),
+        ServerMode::Redirect => Ok(Box::new(
+            RedirectServer::new(cfg, rewriter, recorder, middle_man).with_sockmap(sockmap),
+        )),
         ServerMode::Nfqueue => Ok(Box::new(NfqueueServer::new(cfg, rewriter, recorder))),
     }
 }

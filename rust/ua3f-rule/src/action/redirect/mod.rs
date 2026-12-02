@@ -1,10 +1,11 @@
 //! Port of `internal/rule/action/redirect/`: URL redirect actions.
 //!
 //! The Go code writes the redirect response straight to the client
-//! `net.Conn`; the Rust port writes through [`ConnLink::write_l`]. Redirecting
-//! to another host needs an HTTP client with the `SO_MARK` socket option and is
-//! deferred (it is documented in `MAP.md`).
+//! `net.Conn`; the Rust port writes through [`ConnLink::write_l`]. Redirects
+//! to another host use the client in [`client`], whose dialer sets `SO_MARK`
+//! like Go's `sendRequest`.
 
+pub mod client;
 pub mod redirect_302;
 pub mod redirect_307;
 pub mod redirect_header;
@@ -25,8 +26,11 @@ pub enum RedirectError {
     #[error("url.Parse: {0}")]
     Url(String),
 
-    #[error("redirect to another host is not ported yet")]
-    CrossHost,
+    #[error("sendRequest: {0}")]
+    Request(String),
+
+    #[error("response body: {0}")]
+    ResponseBody(String),
 
     #[error(transparent)]
     Io(#[from] std::io::Error),

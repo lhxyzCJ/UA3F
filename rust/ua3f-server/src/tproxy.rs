@@ -18,10 +18,11 @@ use ua3f_core::config::Config;
 use ua3f_core::sniff::Protocol;
 use ua3f_core::statistics::Recorder;
 use ua3f_mitm::mitm::MiddleMan;
+use ua3f_netfilter::bpf::Sockmap;
 use ua3f_netfilter::{
     interface_addrs, sidecar, Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner,
-    SystemRunner, SC, IPT_RULE_IGNORE_IP, IPT_RULE_IGNORE_LAN, IPT_RULE_IGNORE_PORTS,
-    IPT_RULE_IGNORE_REPLY, LANSET, SKIP_IPSET,
+    SystemRunner, IPT_RULE_IGNORE_IP, IPT_RULE_IGNORE_LAN, IPT_RULE_IGNORE_PORTS,
+    IPT_RULE_IGNORE_REPLY, LANSET, SC, SKIP_IPSET,
 };
 use ua3f_rewrite::rewrite::new_rewriter;
 
@@ -38,6 +39,26 @@ const TPROXY_ROUTE_TABLE: u16 = 0x1c9;
 const TPROXY_SIDECAR_MARK: &str = "7894";
 
 const FAKE_IPS: &[&str] = &["198.18.0.0/16", "28.0.0.1/8", "198.18.0.1/15"];
+
+/// Linux `SOMAXCONN`; Go's `net.Listen` falls back to it when
+/// `/proc/sys/net/core/somaxconn` cannot be read or parsed.
+const FALLBACK_LISTEN_BACKLOG: i32 = 4096;
+
+/// Effective listener backlog used by Go's `net.Listen`: the kernel
+/// `somaxconn` value (`maxListenerBacklog`).
+pub(crate) fn listen_backlog() -> i32 {
+    listen_backlog_from("/proc/sys/net/core/somaxconn")
+}
+
+fn listen_backlog_from(path: &str) -> i32 {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return FALLBACK_LISTEN_BACKLOG;
+    };
+    match contents.trim().parse::<i32>() {
+        Ok(backlog) if (1..(1 << 16)).contains(&backlog) => backlog,
+        _ => FALLBACK_LISTEN_BACKLOG,
+    }
+}
 
 /// `tproxy.Server`.
 pub struct TproxyServer {
@@ -109,6 +130,12 @@ impl TproxyServer {
         }
     }
 
+    /// Installs the shared BPF sockmap (Go passes `sm` to `tproxy.New`).
+    pub fn with_sockmap(mut self, sockmap: Option<Arc<Sockmap>>) -> Self {
+        self.base.sockmap = sockmap;
+        self
+    }
+
     pub fn firewall(&self) -> &Arc<Firewall> {
         &self.firewall
     }
@@ -139,12 +166,16 @@ impl TproxyServer {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        let addr: std::net::SocketAddr =
-            format!("0.0.0.0:{}", self.base.cfg.port).parse().map_err(|error| {
-                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid address: {error}"))
+        let addr: std::net::SocketAddr = format!("0.0.0.0:{}", self.base.cfg.port)
+            .parse()
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid address: {error}"),
+                )
             })?;
         socket.bind(&addr.into())?;
-        socket.listen(1024)?;
+        socket.listen(listen_backlog())?;
         socket.set_nonblocking(true)?;
         let listener: std::net::TcpListener = socket.into();
         self.listener = Some(listener);
@@ -195,7 +226,10 @@ impl TproxyServer {
 
     fn start_accept(&mut self) -> io::Result<()> {
         let Some(listener) = self.listener.take() else {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "listener is nil"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "listener is nil",
+            ));
         };
         let (done_tx, done_rx) = oneshot::channel();
         self.done = Some(done_tx);
@@ -243,6 +277,17 @@ impl TproxyServer {
         self.start_accept()?;
         self.start_watch();
         Ok(())
+    }
+
+    fn start_inner(&mut self) -> Result<(), ServerError> {
+        self.firewall
+            .setup(&self.base.cfg, self)
+            .map_err(|error| ServerError::Message(error.to_string()))?;
+        if self.listener.is_none() {
+            self.bind()?;
+        }
+        self.base.recorder.start();
+        self.start_with_listener()
     }
 }
 
@@ -430,8 +475,20 @@ impl FirewallHooks for TproxyServer {
                 TABLE,
                 CHAIN_SIDECAR,
                 &[
-                    "-p", "tcp", "-m", "mark", "--mark", &mark, "-j", "TPROXY", "--on-ip",
-                    "127.0.0.1", "--on-port", &port, "--tproxy-mark", TPROXY_SIDECAR_MARK,
+                    "-p",
+                    "tcp",
+                    "-m",
+                    "mark",
+                    "--mark",
+                    &mark,
+                    "-j",
+                    "TPROXY",
+                    "--on-ip",
+                    "127.0.0.1",
+                    "--on-port",
+                    &port,
+                    "--tproxy-mark",
+                    TPROXY_SIDECAR_MARK,
                 ],
             )?;
         }
@@ -447,7 +504,11 @@ impl FirewallHooks for TproxyServer {
         ipt.append(TABLE, CHAIN_PRE, IPT_RULE_IGNORE_IP)?;
         ipt.append(TABLE, CHAIN_PRE, IPT_RULE_IGNORE_PORTS)?;
         let mark = self.so_mark.to_string();
-        ipt.append(TABLE, CHAIN_PRE, &["-m", "mark", "--mark", &mark, "-j", "RETURN"])?;
+        ipt.append(
+            TABLE,
+            CHAIN_PRE,
+            &["-m", "mark", "--mark", &mark, "-j", "RETURN"],
+        )?;
         for ignore in &self.ignore_marks {
             ipt.append(
                 TABLE,
@@ -464,16 +525,34 @@ impl FirewallHooks for TproxyServer {
             TABLE,
             CHAIN_PRE,
             &[
-                "-p", "tcp", "-m", "mark", "--mark", &tproxy_mark, "-j", "TPROXY", "--on-ip",
-                "127.0.0.1", "--on-port", &port,
+                "-p",
+                "tcp",
+                "-m",
+                "mark",
+                "--mark",
+                &tproxy_mark,
+                "-j",
+                "TPROXY",
+                "--on-ip",
+                "127.0.0.1",
+                "--on-port",
+                &port,
             ],
         )?;
         ipt.append(
             TABLE,
             CHAIN_PRE,
             &[
-                "-p", "tcp", "-j", "TPROXY", "--on-ip", "127.0.0.1", "--on-port", &port,
-                "--tproxy-mark", &tproxy_mark,
+                "-p",
+                "tcp",
+                "-j",
+                "TPROXY",
+                "--on-ip",
+                "127.0.0.1",
+                "--on-port",
+                &port,
+                "--tproxy-mark",
+                &tproxy_mark,
             ],
         )?;
         // OUTPUT chain
@@ -483,7 +562,11 @@ impl FirewallHooks for TproxyServer {
         }
         ipt.append(TABLE, CHAIN_OUT, IPT_RULE_IGNORE_IP)?;
         ipt.append(TABLE, CHAIN_OUT, IPT_RULE_IGNORE_PORTS)?;
-        ipt.append(TABLE, CHAIN_OUT, &["-m", "mark", "--mark", &mark, "-j", "RETURN"])?;
+        ipt.append(
+            TABLE,
+            CHAIN_OUT,
+            &["-m", "mark", "--mark", &mark, "-j", "RETURN"],
+        )?;
         let inject_mark = SO_INJECT_MARK.to_string();
         ipt.append(
             TABLE,
@@ -509,7 +592,15 @@ impl FirewallHooks for TproxyServer {
             TABLE,
             CHAIN_OUT,
             &[
-                "-p", "tcp", "-m", "owner", "--gid-owner", &gid, "-j", "MARK", "--set-mark",
+                "-p",
+                "tcp",
+                "-m",
+                "owner",
+                "--gid-owner",
+                &gid,
+                "-j",
+                "MARK",
+                "--set-mark",
                 &tproxy_mark,
             ],
         )?;
@@ -537,14 +628,13 @@ impl FirewallHooks for TproxyServer {
 
 impl Server for TproxyServer {
     fn start(&mut self) -> Result<(), ServerError> {
-        self.firewall
-            .setup(&self.base.cfg, self)
-            .map_err(|error| ServerError::Message(error.to_string()))?;
-        if self.listener.is_none() {
-            self.bind()?;
+        if let Err(error) = self.start_inner() {
+            // A listener or accept-loop failure after `Firewall.Setup` must
+            // not leave the TPROXY rules/routes installed.
+            let _ = self.close();
+            return Err(error);
         }
-        self.base.recorder.start();
-        self.start_with_listener()
+        Ok(())
     }
 
     fn close(&mut self) -> Result<(), ServerError> {
@@ -577,7 +667,8 @@ impl Server for TproxyServer {
             self.base.recorder.clone(),
             new_middle_man,
             self.firewall.runner().clone(),
-        );
+        )
+        .with_sockmap(self.base.sockmap.clone());
         new_server.listener = inherited_listener;
         new_server.start()?;
         Ok(Box::new(new_server))
@@ -627,5 +718,65 @@ mod tests {
         assert!(script.contains("tproxy ip to 127.0.0.1:1126 counter accept"));
         assert!(script.contains("tproxy ip6 to [::1]:1126 counter accept"));
         assert!(script.contains("mark set 457"));
+    }
+
+    #[test]
+    fn bind_failure_rolls_back_the_firewall() {
+        let occupied = std::net::TcpListener::bind("0.0.0.0:0").expect("occupy port");
+        let port = occupied.local_addr().expect("addr").port();
+        let mock: Arc<MockRunner> = Arc::new(MockRunner::new());
+        let runner: Arc<dyn Runner> = mock.clone();
+        let cfg = Config {
+            port: i32::from(port),
+            ..Default::default()
+        };
+        let recorder = Arc::new(Recorder::new());
+        let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+        let mut server = TproxyServer::with_runner_and_backend(
+            Arc::new(cfg),
+            rewriter,
+            recorder,
+            None,
+            runner,
+            Some(Backend::Nft),
+        );
+        let result = Server::start(&mut server);
+        assert!(result.is_err(), "port {port} must still be occupied");
+        drop(occupied);
+        let scripts = mock
+            .invocations()
+            .iter()
+            .filter_map(|invocation| invocation.stdin.clone())
+            .collect::<Vec<String>>()
+            .join("\n");
+        assert!(
+            scripts.contains("delete table inet UA3F"),
+            "cleanup must run after a failed bind: {scripts}"
+        );
+    }
+
+    #[test]
+    fn listen_backlog_reads_and_validates_somaxconn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("somaxconn");
+        let path = path.to_str().expect("path");
+
+        std::fs::write(path, "2048\n").expect("write somaxconn");
+        assert_eq!(listen_backlog_from(path), 2048);
+
+        for invalid in ["0\n", "-1\n", "nonsense\n", "70000\n"] {
+            std::fs::write(path, invalid).expect("write somaxconn");
+            assert_eq!(
+                listen_backlog_from(path),
+                FALLBACK_LISTEN_BACKLOG,
+                "invalid value {invalid:?}"
+            );
+        }
+
+        assert_eq!(
+            listen_backlog_from("/nonexistent/somaxconn"),
+            FALLBACK_LISTEN_BACKLOG
+        );
+        assert!(listen_backlog() > 0);
     }
 }

@@ -14,8 +14,8 @@ use ua3f_core::config::{Config, RewriteMode, Rule};
 use ua3f_core::sniff::Protocol;
 use ua3f_core::statistics::Recorder;
 use ua3f_mitm::mitm::{Ca, CertManager, MiddleMan};
-use ua3f_server::base::BaseServer;
 use ua3f_rewrite::rewrite::new_rewriter;
+use ua3f_server::base::BaseServer;
 
 struct TestStream(DuplexStream);
 
@@ -92,7 +92,9 @@ async fn run_link(
     client_request: Vec<u8>,
     upstream_response: Vec<u8>,
 ) -> (Vec<u8>, Vec<u8>) {
-    let http_mode = client_request.windows(4).any(|window| window == b"\r\n\r\n");
+    let http_mode = client_request
+        .windows(4)
+        .any(|window| window == b"\r\n\r\n");
     let expected_upstream_len = client_request.len();
     let (mut client_side, middle_client) = tokio::io::duplex(64 * 1024);
     let (middle_server, mut upstream_side) = tokio::io::duplex(64 * 1024);
@@ -117,8 +119,7 @@ async fn run_link(
                 Ok(0) => break,
                 Ok(read) => {
                     received.extend_from_slice(&buffer[..read]);
-                    let headers_done =
-                        received.windows(4).any(|window| window == b"\r\n\r\n");
+                    let headers_done = received.windows(4).any(|window| window == b"\r\n\r\n");
                     if (http_mode && headers_done)
                         || (!http_mode && received.len() >= expected_upstream_len)
                     {
@@ -161,7 +162,9 @@ async fn run_link(
         tokio::time::timeout(Duration::from_secs(10), upstream),
         tokio::time::timeout(Duration::from_secs(10), client),
     );
-    let upstream_request = upstream_request.expect("upstream timeout").expect("upstream");
+    let upstream_request = upstream_request
+        .expect("upstream timeout")
+        .expect("upstream");
     let response = response.expect("client timeout").expect("client");
     let _ = tokio::time::timeout(Duration::from_secs(10), server_task).await;
     (upstream_request, response)
@@ -212,8 +215,14 @@ async fn rule_mode_rewrites_request_user_agent() {
     .await;
 
     let request_text = String::from_utf8_lossy(&upstream_request).to_lowercase();
-    assert!(request_text.contains("user-agent: fff"), "request: {request_text}");
-    assert!(!request_text.contains("curl/8.0"), "request: {request_text}");
+    assert!(
+        request_text.contains("user-agent: fff"),
+        "request: {request_text}"
+    );
+    assert!(
+        !request_text.contains("curl/8.0"),
+        "request: {request_text}"
+    );
     assert!(String::from_utf8_lossy(&response).contains("200 OK"));
 }
 
@@ -241,8 +250,14 @@ async fn rule_mode_rewrites_response_header() {
 
     assert!(String::from_utf8_lossy(&upstream_request).contains("GET / HTTP/1.1"));
     let response_text = String::from_utf8_lossy(&response).to_lowercase();
-    assert!(response_text.contains("server: ua3f"), "response: {response_text}");
-    assert!(!response_text.contains("nginx"), "response: {response_text}");
+    assert!(
+        response_text.contains("server: ua3f"),
+        "response: {response_text}"
+    );
+    assert!(
+        !response_text.contains("nginx"),
+        "response: {response_text}"
+    );
 }
 
 #[tokio::test]
@@ -279,18 +294,23 @@ async fn rule_mode_rejects_matching_request() {
 
     let mut client_buffer = Vec::new();
     let mut buffer = [0u8; 1024];
-    let client_read = tokio::time::timeout(Duration::from_secs(5), client_side.read(&mut buffer)).await;
+    let client_read =
+        tokio::time::timeout(Duration::from_secs(5), client_side.read(&mut buffer)).await;
     if let Ok(Ok(read)) = client_read {
         client_buffer.extend_from_slice(&buffer[..read]);
     }
     assert!(client_buffer.is_empty(), "client should see no response");
 
     let mut upstream_buffer = Vec::new();
-    let upstream_read = tokio::time::timeout(Duration::from_secs(5), upstream_side.read(&mut buffer)).await;
+    let upstream_read =
+        tokio::time::timeout(Duration::from_secs(5), upstream_side.read(&mut buffer)).await;
     if let Ok(Ok(read)) = upstream_read {
         upstream_buffer.extend_from_slice(&buffer[..read]);
     }
-    assert!(upstream_buffer.is_empty(), "upstream should receive nothing");
+    assert!(
+        upstream_buffer.is_empty(),
+        "upstream should receive nothing"
+    );
     let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
 }
 
@@ -322,7 +342,8 @@ async fn tls_client_hello_without_mitm_is_forwarded_raw() {
     let client_hello = vec![
         0x16, 0x03, 0x01, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x2b, 0x03, 0x03, 0xaa, 0xbb, 0xcc, 0xdd,
     ];
-    let (upstream_request, response) = run_link(server, client_hello.clone(), client_hello.clone()).await;
+    let (upstream_request, response) =
+        run_link(server, client_hello.clone(), client_hello.clone()).await;
     assert_eq!(upstream_request, client_hello);
     assert_eq!(response, client_hello);
 }
@@ -343,7 +364,10 @@ async fn global_mode_rewrites_user_agent() {
     .await;
 
     let request_text = String::from_utf8_lossy(&upstream_request).to_lowercase();
-    assert!(request_text.contains("user-agent: ua3f/1.0"), "request: {request_text}");
+    assert!(
+        request_text.contains("user-agent: ua3f/1.0"),
+        "request: {request_text}"
+    );
 }
 
 #[tokio::test]
@@ -428,13 +452,13 @@ async fn mitm_intercepts_tls_and_forwards_plaintext_http() {
     let ca = Arc::new(Ca::generate().expect("ca"));
     let p12 = ca.encode_p12("ua3f").expect("p12");
     let mut cfg = Config {
-        rewrite_mode: RewriteMode::Direct,
+        rewrite_mode: RewriteMode::Global,
         ..Default::default()
     };
     cfg.mitm.enabled = true;
     cfg.mitm.ca_p12_base64 = p12;
     cfg.mitm.ca_passphrase = "ua3f".to_string();
-    cfg.mitm.hostname = "example.com".to_string();
+    cfg.mitm.hostname = "example.com:0".to_string();
     cfg.mitm.insecure_skip_verify = true;
     let middle_man = MiddleMan::new(&cfg).expect("middle man").expect("enabled");
 
@@ -481,8 +505,9 @@ async fn mitm_intercepts_tls_and_forwards_plaintext_http() {
 
     let (client_side, middle_client) = tokio::io::duplex(64 * 1024);
     let upstream_conn = TcpStream::connect(upstream_addr).await.expect("connect");
+    let server_for_task = server.clone();
     let server_task = tokio::spawn(async move {
-        server
+        server_for_task
             .serve_conn_link(
                 Box::new(TestStream(middle_client)),
                 Box::new(TcpConn::new(upstream_conn).expect("tcp")),
@@ -529,4 +554,499 @@ async fn mitm_intercepts_tls_and_forwards_plaintext_http() {
     );
     drop(tls_client);
     let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    // Go caches the destination when the ClientHello is detected; a later
+    // Global-mode connection to the same address is raw-forwarded.
+    assert!(
+        server.cache.contains_key(&upstream_addr.to_string()),
+        "intercepted destination must be in the cache"
+    );
+}
+
+/// Builds a MitM-enabled config whose CA is `ca`.
+fn mitm_config(ca: &Ca, mode: RewriteMode, hostname: &str) -> Config {
+    let p12 = ca.encode_p12("ua3f").expect("p12");
+    let mut cfg = Config {
+        rewrite_mode: mode,
+        ..Default::default()
+    };
+    cfg.mitm.enabled = true;
+    cfg.mitm.ca_p12_base64 = p12;
+    cfg.mitm.ca_passphrase = "ua3f".to_string();
+    cfg.mitm.hostname = if hostname.contains(':') {
+        hostname.to_string()
+    } else {
+        // The test upstream listens on an ephemeral port; `:0` matches any
+        // port (Go's hostname filter defaults to 443 only).
+        format!("{hostname}:0")
+    };
+    cfg.mitm.insecure_skip_verify = true;
+    cfg
+}
+
+fn server_with_mitm(
+    cfg: Config,
+    rewriter: Arc<dyn ua3f_core::common::Rewriter>,
+    recorder: Arc<Recorder>,
+) -> Arc<BaseServer> {
+    let middle_man = MiddleMan::new(&cfg).expect("middle man").expect("enabled");
+    Arc::new(BaseServer::new(
+        Arc::new(cfg),
+        rewriter,
+        recorder,
+        Some(Arc::new(middle_man)),
+    ))
+}
+
+fn tls_client_connector(ca: &Ca) -> tokio_rustls::TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            ca.cert_der().expect("ca der"),
+        ))
+        .expect("trust root");
+    let client_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(client_config))
+}
+
+/// A TLS server that accepts one connection, reads a plaintext request and
+/// answers `ok`, returning the request text.
+async fn spawn_tls_upstream(
+    ca: &Arc<Ca>,
+    hostname: &'static str,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+    let cert_manager = CertManager::new(ca.clone());
+    let accept_config = cert_manager
+        .get_certificate_for_host(hostname)
+        .expect("certificate");
+    let acceptor = tokio_rustls::TlsAcceptor::from(accept_config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut tls = acceptor.accept(stream).await.expect("tls accept");
+        let mut buffer = [0u8; 4096];
+        let read = tls.read(&mut buffer).await.expect("read request");
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .expect("write response");
+        String::from_utf8_lossy(&buffer[..read]).to_string()
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn direct_mode_never_intercepts_tls() {
+    // The upstream presents a certificate from a different CA than the MitM
+    // CA. If Direct mode intercepted, the client (trusting only the upstream
+    // CA) would reject the substituted certificate.
+    let mitm_ca = Arc::new(Ca::generate().expect("mitm ca"));
+    let upstream_ca = Arc::new(Ca::generate().expect("upstream ca"));
+    let cfg = mitm_config(&mitm_ca, RewriteMode::Direct, "example.com");
+    let recorder = Arc::new(Recorder::new());
+    let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+    let server = server_with_mitm(cfg, rewriter, recorder);
+
+    let (upstream_addr, upstream) = spawn_tls_upstream(&upstream_ca, "example.com").await;
+    let (client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let upstream_conn = TcpStream::connect(upstream_addr).await.expect("connect");
+    let server_for_task = server.clone();
+    let server_task = tokio::spawn(async move {
+        server_for_task
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TcpConn::new(upstream_conn).expect("tcp")),
+                "127.0.0.1:1111".to_string(),
+                upstream_addr.to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    let connector = tls_client_connector(&upstream_ca);
+    let domain = rustls::pki_types::ServerName::try_from("example.com").expect("server name");
+    let mut tls_client = tokio::time::timeout(
+        Duration::from_secs(10),
+        connector.connect(domain, client_side),
+    )
+    .await
+    .expect("client handshake timeout")
+    .expect("Direct mode must relay the upstream certificate");
+    tls_client
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await
+        .expect("write request");
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 1024];
+    let read = tokio::time::timeout(Duration::from_secs(10), tls_client.read(&mut buffer))
+        .await
+        .expect("response timeout")
+        .expect("read response");
+    response.extend_from_slice(&buffer[..read]);
+    assert!(
+        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK"),
+        "response: {:?}",
+        String::from_utf8_lossy(&response)
+    );
+    let upstream_request = upstream.await.expect("upstream");
+    assert!(upstream_request.starts_with("GET / HTTP/1.1"));
+    drop(tls_client);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    assert!(
+        !server.cache.contains_key(&upstream_addr.to_string()),
+        "Direct mode must not cache/intercept"
+    );
+}
+
+#[tokio::test]
+async fn rule_mode_intercepts_even_when_destination_is_cached() {
+    let ca = Arc::new(Ca::generate().expect("ca"));
+    let mut cfg = mitm_config(&ca, RewriteMode::Rule, "example.com");
+    cfg.header_rules = vec![replace_rule(
+        "HEADER-KEYWORD",
+        "User-Agent",
+        "curl",
+        "User-Agent",
+        "FFF",
+        "REQUEST",
+    )];
+    let recorder = Arc::new(Recorder::new());
+    let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+    let server = server_with_mitm(cfg, rewriter, recorder);
+
+    let (upstream_addr, upstream) = spawn_tls_upstream(&ca, "example.com").await;
+    // A previous connection would have populated the cache; Rule mode must
+    // ignore it and run rules again.
+    server.cache.insert(upstream_addr.to_string(), ());
+
+    let (client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let upstream_conn = TcpStream::connect(upstream_addr).await.expect("connect");
+    let server_for_task = server.clone();
+    let server_task = tokio::spawn(async move {
+        server_for_task
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TcpConn::new(upstream_conn).expect("tcp")),
+                "127.0.0.1:1111".to_string(),
+                upstream_addr.to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    let connector = tls_client_connector(&ca);
+    let domain = rustls::pki_types::ServerName::try_from("example.com").expect("server name");
+    let mut tls_client = tokio::time::timeout(
+        Duration::from_secs(10),
+        connector.connect(domain, client_side),
+    )
+    .await
+    .expect("client handshake timeout")
+    .expect("client tls");
+    tls_client
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/8.0\r\n\r\n")
+        .await
+        .expect("write request");
+    let mut buffer = [0u8; 1024];
+    let _ = tokio::time::timeout(Duration::from_secs(10), tls_client.read(&mut buffer))
+        .await
+        .expect("response timeout")
+        .expect("read response");
+
+    let upstream_request = upstream.await.expect("upstream");
+    let request_text = upstream_request.to_lowercase();
+    assert!(
+        request_text.contains("user-agent: fff"),
+        "Rule mode must intercept a cached destination: {request_text:?}"
+    );
+    assert!(
+        !request_text.contains("curl/8.0"),
+        "request: {request_text:?}"
+    );
+    drop(tls_client);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+}
+
+#[tokio::test]
+async fn global_mode_cache_hit_forwards_raw_tls() {
+    let ca = Arc::new(Ca::generate().expect("ca"));
+    let cfg = mitm_config(&ca, RewriteMode::Global, "example.com");
+    let recorder = Arc::new(Recorder::new());
+    let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+    let server = server_with_mitm(cfg, rewriter, recorder);
+    server.cache.insert("127.0.0.1:2222".to_string(), ());
+
+    let client_hello = vec![
+        0x16, 0x03, 0x01, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x2b, 0x03, 0x03, 0xaa, 0xbb, 0xcc, 0xdd,
+    ];
+    let (upstream_request, response) =
+        run_link(server, client_hello.clone(), client_hello.clone()).await;
+    assert_eq!(
+        upstream_request, client_hello,
+        "cached Global host must be raw TLS"
+    );
+    assert_eq!(response, client_hello);
+}
+
+#[tokio::test]
+async fn global_mode_server_first_is_forwarded_before_client_sniff() {
+    let ca = Arc::new(Ca::generate().expect("ca"));
+    let cfg = mitm_config(&ca, RewriteMode::Global, "example.com");
+    let recorder = Arc::new(Recorder::new());
+    let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+    let server = server_with_mitm(cfg, rewriter, recorder);
+
+    let (mut client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let (middle_server, mut upstream_side) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TestStream(middle_server)),
+                "127.0.0.1:1111".to_string(),
+                "127.0.0.1:2222".to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    // The server speaks first (SMTP/MySQL/SSH-style greeting).
+    upstream_side
+        .write_all(b"220 smtp.example ESMTP ready\r\n")
+        .await
+        .expect("write greeting");
+    let mut buffer = [0u8; 1024];
+    let read = tokio::time::timeout(Duration::from_secs(5), client_side.read(&mut buffer))
+        .await
+        .expect("server-first greeting must not be blocked by ClientHello sniffing")
+        .expect("read greeting");
+    assert_eq!(&buffer[..read], b"220 smtp.example ESMTP ready\r\n");
+
+    client_side
+        .write_all(b"HELO client.example\r\n")
+        .await
+        .expect("write client data");
+    let read = tokio::time::timeout(Duration::from_secs(5), upstream_side.read(&mut buffer))
+        .await
+        .expect("client bytes must be relayed")
+        .expect("read client data");
+    assert_eq!(&buffer[..read], b"HELO client.example\r\n");
+
+    drop(client_side);
+    drop(upstream_side);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+}
+
+/// Minimal ClientHello with an SNI but without the extensions modern rustls
+/// requires, so the server-side handshake fails after the sniffer accepts it.
+fn minimal_client_hello(sni: &str) -> Vec<u8> {
+    let sni_bytes = sni.as_bytes();
+    let mut entry = vec![0x00];
+    entry.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+    entry.extend_from_slice(sni_bytes);
+    let mut list = Vec::new();
+    list.extend_from_slice(&(entry.len() as u16).to_be_bytes());
+    list.extend_from_slice(&entry);
+    let mut extension = vec![0x00, 0x00];
+    extension.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    extension.extend_from_slice(&list);
+    let mut extensions = Vec::new();
+    extensions.extend_from_slice(&(extension.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(&extension);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x00; 32]);
+    body.push(0x00);
+    body.extend_from_slice(&[0x00, 0x02]);
+    body.extend_from_slice(&[0x00, 0x2f]);
+    body.push(0x01);
+    body.push(0x00);
+    body.extend_from_slice(&extensions);
+
+    let mut handshake = vec![0x01];
+    let len = body.len();
+    handshake.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+    handshake.extend_from_slice(&body);
+
+    let mut record = vec![0x16, 0x03, 0x01];
+    let len = handshake.len();
+    record.extend_from_slice(&[(len >> 8) as u8, len as u8]);
+    record.extend_from_slice(&handshake);
+    record
+}
+
+#[tokio::test]
+async fn mitm_handshake_failure_relays_raw_client_hello() {
+    let ca = Arc::new(Ca::generate().expect("ca"));
+    let cfg = mitm_config(&ca, RewriteMode::Global, "example.com");
+    let recorder = Arc::new(Recorder::new());
+    let rewriter = new_rewriter(&cfg, Some(recorder.clone())).expect("rewriter");
+    let server = server_with_mitm(cfg, rewriter, recorder);
+
+    // Raw upstream endpoint: assert the sniffed ClientHello is replayed.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = listener.local_addr().expect("addr");
+    let client_hello = minimal_client_hello("example.com");
+    let expected = client_hello.clone();
+    let upstream = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while received.len() < expected.len() {
+            let read = stream.read(&mut buffer).await.expect("read");
+            if read == 0 {
+                break;
+            }
+            received.extend_from_slice(&buffer[..read]);
+        }
+        received
+    });
+
+    let (mut client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let upstream_conn = TcpStream::connect(upstream_addr).await.expect("connect");
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TcpConn::new(upstream_conn).expect("tcp")),
+                "127.0.0.1:1111".to_string(),
+                upstream_addr.to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    client_side
+        .write_all(&client_hello)
+        .await
+        .expect("write client hello");
+    let received = tokio::time::timeout(Duration::from_secs(10), upstream)
+        .await
+        .expect("upstream timeout")
+        .expect("upstream");
+    assert_eq!(
+        received, client_hello,
+        "fail-open must replay the sniffed ClientHello to the upstream"
+    );
+    drop(client_side);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+}
+
+/// Records what the rewriter observes for intercepted requests.
+struct RecordingRewriter {
+    seen: std::sync::Mutex<Vec<(Protocol, bool, String)>>,
+}
+
+impl ua3f_core::common::Rewriter for RecordingRewriter {
+    fn rewrite_request(
+        &self,
+        metadata: &mut ua3f_core::common::Metadata,
+    ) -> ua3f_core::common::RewriteDecision {
+        let protocol = metadata
+            .conn_link
+            .as_ref()
+            .map(|link| link.protocol())
+            .unwrap_or(Protocol::Tcp);
+        let tls = metadata
+            .request
+            .as_ref()
+            .map(|request| request.tls)
+            .unwrap_or(false);
+        self.seen
+            .lock()
+            .expect("seen lock")
+            .push((protocol, tls, metadata.url()));
+        ua3f_core::common::RewriteDecision::default()
+    }
+
+    fn rewrite_response(
+        &self,
+        _metadata: &mut ua3f_core::common::Metadata,
+    ) -> ua3f_core::common::RewriteDecision {
+        ua3f_core::common::RewriteDecision::default()
+    }
+
+    fn serve_request(&self) -> bool {
+        true
+    }
+
+    fn serve_response(&self) -> bool {
+        false
+    }
+
+    fn header_rules(&self) -> Vec<Arc<dyn ua3f_core::common::Rule>> {
+        Vec::new()
+    }
+
+    fn body_rules(&self) -> Vec<Arc<dyn ua3f_core::common::Rule>> {
+        Vec::new()
+    }
+
+    fn redirect_rules(&self) -> Vec<Arc<dyn ua3f_core::common::Rule>> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn mitm_request_is_https_and_records_https_protocol() {
+    let ca = Arc::new(Ca::generate().expect("ca"));
+    let cfg = mitm_config(&ca, RewriteMode::Global, "example.com");
+    let recorder = Arc::new(Recorder::new());
+    let rewriter = Arc::new(RecordingRewriter {
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let server = server_with_mitm(cfg, rewriter.clone(), recorder);
+
+    let (upstream_addr, upstream) = spawn_tls_upstream(&ca, "example.com").await;
+    let (client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let upstream_conn = TcpStream::connect(upstream_addr).await.expect("connect");
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TcpConn::new(upstream_conn).expect("tcp")),
+                "127.0.0.1:1111".to_string(),
+                upstream_addr.to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    let connector = tls_client_connector(&ca);
+    let domain = rustls::pki_types::ServerName::try_from("example.com").expect("server name");
+    let mut tls_client = tokio::time::timeout(
+        Duration::from_secs(10),
+        connector.connect(domain, client_side),
+    )
+    .await
+    .expect("client handshake timeout")
+    .expect("client tls");
+    tls_client
+        .write_all(b"GET /path HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await
+        .expect("write request");
+    let mut buffer = [0u8; 1024];
+    let _ = tokio::time::timeout(Duration::from_secs(10), tls_client.read(&mut buffer))
+        .await
+        .expect("response timeout")
+        .expect("read response");
+    let _ = upstream.await.expect("upstream");
+    drop(tls_client);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+
+    let seen = rewriter.seen.lock().expect("seen lock").clone();
+    assert_eq!(seen.len(), 1, "decrypted request must be parsed as HTTP");
+    let (protocol, tls, url) = &seen[0];
+    assert_eq!(
+        *protocol,
+        Protocol::Https,
+        "ConnLink protocol must become HTTPS"
+    );
+    assert!(*tls, "request.tls must be true");
+    assert_eq!(
+        url, "https://example.com/path",
+        "Metadata::url must be https"
+    );
 }

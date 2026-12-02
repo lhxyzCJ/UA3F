@@ -2,24 +2,38 @@
 
 use std::convert::Infallible;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::ws::{rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::ws::{
+    rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade,
+};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any, get};
 use axum::{Json, Router};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_stream::wrappers::UnboundedReceiverStream;
+use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::timeout::TimeoutLayer;
 
 use ua3f_core::common::{Restartable, Rewriter, Server, ServerError};
-use ua3f_core::config::{Config, ConfigError};
+use ua3f_core::config::{Config, ConfigError, RewriteMode, ServerMode};
 use ua3f_core::log::Broadcaster;
+
+/// Go's `http.Server.WriteTimeout` (covers handler/response latency; streaming
+/// bodies need their own deadline).
+const API_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Go's `http.Server.WriteTimeout` ends the chunked `/logs` stream after 30 s.
+const LOGS_STREAM_DEADLINE: Duration = Duration::from_secs(30);
+/// Go sets a per-message 10 s write deadline on `/logs` WebSockets.
+const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Loads a fresh [`Config`] from the same sources the process started with
 /// (`config.ReloadFromFile` in Go).
@@ -103,15 +117,24 @@ impl ApiState {
     }
 
     pub fn set_server(&self, server: SharedServer) {
-        *self.server.try_lock().expect("server handle not set during startup") = Some(server);
+        *self
+            .server
+            .try_lock()
+            .expect("server handle not set during startup") = Some(server);
     }
 
     pub fn set_desync(&self, desync: SharedRestartable) {
-        *self.desync.try_lock().expect("desync handle not set during startup") = Some(desync);
+        *self
+            .desync
+            .try_lock()
+            .expect("desync handle not set during startup") = Some(desync);
     }
 
     pub fn set_helper(&self, helper: SharedRestartable) {
-        *self.helper.try_lock().expect("helper handle not set during startup") = Some(helper);
+        *self
+            .helper
+            .try_lock()
+            .expect("helper handle not set during startup") = Some(helper);
     }
 }
 
@@ -124,11 +147,7 @@ pub struct ApiServer {
 
 impl ApiServer {
     /// `api.New`.
-    pub fn new(
-        version: impl Into<String>,
-        cfg: Config,
-        log_broadcaster: Arc<Broadcaster>,
-    ) -> Self {
+    pub fn new(version: impl Into<String>, cfg: Config, log_broadcaster: Arc<Broadcaster>) -> Self {
         Self {
             state: Arc::new(ApiState::new(version, cfg, log_broadcaster)),
             shutdown: None,
@@ -149,7 +168,7 @@ impl ApiServer {
 
         let addr = cfg.api_server.clone();
         let router = router(self.state.clone());
-        let listener = tokio::net::TcpListener::bind(&addr)
+        let listener = bind_listener(&addr)
             .await
             .map_err(|source| ApiError::Listen {
                 addr: addr.clone(),
@@ -161,11 +180,14 @@ impl ApiServer {
 
         log::info!("api-server started addr={addr}");
         let handle = tokio::spawn(async move {
-            let result = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
+            let result = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
             if let Err(error) = result {
                 log::error!("api-server serve error: {error}");
             }
@@ -224,24 +246,76 @@ impl ApiServer {
 }
 
 /// The chi router from `routes.go`.
+///
+/// Go registers every endpoint with `r.Get` only except for the pprof
+/// handlers (`HandleFunc` matches every method). Axum's `get` also answers
+/// `HEAD`, so each GET route gets an explicit HEAD handler returning Go's
+/// chi 405 (`Allow: GET`) instead.
 pub fn router(state: Arc<ApiState>) -> Router {
     Router::new()
-        .route("/version", get(version))
-        .route("/config", get(config))
-        .route("/rules", get(rules))
-        .route("/rules/header", get(header_rules))
-        .route("/rules/body", get(body_rules))
-        .route("/rules/redirect", get(redirect_rules))
-        .route("/logs", get(logs))
-        .route("/restart", get(restart))
-        .route("/debug/pprof", get(pprof_not_implemented))
-        .route("/debug/pprof/{*rest}", get(pprof_not_implemented))
+        .route("/version", get(version).head(method_not_allowed))
+        .route("/config", get(config).head(method_not_allowed))
+        .route("/rules", get(rules).head(method_not_allowed))
+        .route("/rules/header", get(header_rules).head(method_not_allowed))
+        .route("/rules/body", get(body_rules).head(method_not_allowed))
+        .route(
+            "/rules/redirect",
+            get(redirect_rules).head(method_not_allowed),
+        )
+        .route("/logs", get(logs).head(method_not_allowed))
+        .route("/restart", get(restart).head(method_not_allowed))
+        .route("/debug/pprof", any(pprof_redirect))
+        .route("/debug/pprof/cmdline", any(pprof_cmdline))
+        .route("/debug/pprof/symbol", any(pprof_symbol))
+        .route("/debug/pprof/{*rest}", any(pprof_not_implemented))
+        .method_not_allowed_fallback(method_not_allowed)
+        .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
         ))
+        // Go: ReadTimeout 10s, ReadHeaderTimeout 5s, WriteTimeout 30s,
+        // IdleTimeout 60s. `axum::serve` does not expose per-connection read,
+        // header-read or idle deadlines; the 30 s layer covers handler and
+        // response-start latency, and the streaming handlers below carry their
+        // own write deadlines.
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            API_WRITE_TIMEOUT,
+        ))
+        .layer(CatchPanicLayer::custom(panic_response))
         .layer(middleware::from_fn(logging_middleware))
         .with_state(state)
+}
+
+/// Normalizes Go's empty-host listen address (`":9000"`) to the IPv6
+/// unspecified address, which is dual-stack on Linux just like `net.Listen`.
+fn normalize_bind_addr(addr: &str) -> String {
+    match addr.strip_prefix(':') {
+        Some(port) if port.parse::<u16>().is_ok() => format!("[::]:{port}"),
+        _ => addr.to_string(),
+    }
+}
+
+/// Binds like `net.Listen("tcp", addr)`: an empty host listens on all
+/// interfaces (IPv6 dual-stack first, then the IPv4 wildcard as Go's
+/// `favoriteAddrFamily` fallback does).
+async fn bind_listener(addr: &str) -> io::Result<tokio::net::TcpListener> {
+    let normalized = normalize_bind_addr(addr);
+    match tokio::net::TcpListener::bind(&normalized).await {
+        Ok(listener) => Ok(listener),
+        Err(error) => {
+            if let Some(port) = addr.strip_prefix(':') {
+                if port.parse::<u16>().is_ok() {
+                    log::warn!(
+                        "api-server dual-stack bind failed, falling back to IPv4 addr={normalized} error={error}"
+                    );
+                    return tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await;
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 async fn version(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
@@ -253,47 +327,75 @@ async fn config(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
     Json(cfg.to_api_json())
 }
 
-/// Go returns a nil slice as JSON `null`; mirror that for empty lists. The
-/// RULE rewriter always owns non-nil rule-engine slices, so its empty engines
-/// marshal as `[]` instead.
-fn rule_list_json(rules: Vec<serde_json::Value>, rule_mode: bool) -> serde_json::Value {
-    if rules.is_empty() && !rule_mode {
+/// Go returns a nil slice as JSON `null`; mirror that for empty lists.
+///
+/// The RULE rewriter's engine returns an empty non-nil slice (`[]`) only on
+/// `rule.NewEngine`'s early return (no YAML rules and no rules JSON). When
+/// rules *were* supplied but all were disabled/invalid, the Go slice stays nil
+/// and marshals as `null`. GLOBAL/DIRECT/PACKET rewriters always return nil.
+fn rule_list_json(
+    rules: Vec<serde_json::Value>,
+    rule_mode: bool,
+    supplied: bool,
+) -> serde_json::Value {
+    if !rule_mode || (rules.is_empty() && supplied) {
         serde_json::Value::Null
     } else {
         serde_json::Value::Array(rules)
     }
 }
 
+/// Whether each rule set was supplied to `rule.NewEngine` (non-empty YAML list
+/// or non-empty `*-json` string), which is what decides nil-vs-empty when the
+/// resulting engine slices are empty.
+fn supplied_rule_flags(cfg: &Config) -> (bool, bool, bool) {
+    (
+        !cfg.header_rules_json.is_empty() || !cfg.header_rules.is_empty(),
+        !cfg.body_rules_json.is_empty() || !cfg.body_rules.is_empty(),
+        !cfg.url_redirect_json.is_empty() || !cfg.url_redirect_rules.is_empty(),
+    )
+}
+
+/// The RULE rewriter is only in use outside NFQUEUE mode; the packet
+/// rewriter returns nil slices like GLOBAL/DIRECT.
+fn is_rule_mode_config(cfg: &Config) -> bool {
+    cfg.rewrite_mode == RewriteMode::Rule && cfg.server_mode != ServerMode::Nfqueue
+}
+
 async fn rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
-    let rule_mode = is_rule_mode(&state);
+    let cfg = state.current_config();
+    let rule_mode = is_rule_mode_config(&cfg);
+    let (header_supplied, body_supplied, redirect_supplied) = supplied_rule_flags(&cfg);
     let (header, body, redirect) = rule_lists(&state).await;
     Json(json!({
-        "header": rule_list_json(header, rule_mode),
-        "body": rule_list_json(body, rule_mode),
-        "redirect": rule_list_json(redirect, rule_mode),
+        "header": rule_list_json(header, rule_mode, header_supplied),
+        "body": rule_list_json(body, rule_mode, body_supplied),
+        "redirect": rule_list_json(redirect, rule_mode, redirect_supplied),
     }))
 }
 
-fn is_rule_mode(state: &ApiState) -> bool {
-    state.current_config().rewrite_mode == ua3f_core::config::RewriteMode::Rule
-}
-
 async fn header_rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
-    let rule_mode = is_rule_mode(&state);
+    let cfg = state.current_config();
+    let rule_mode = is_rule_mode_config(&cfg);
+    let (supplied, _, _) = supplied_rule_flags(&cfg);
     let (header, _, _) = rule_lists(&state).await;
-    Json(rule_list_json(header, rule_mode))
+    Json(rule_list_json(header, rule_mode, supplied))
 }
 
 async fn body_rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
-    let rule_mode = is_rule_mode(&state);
+    let cfg = state.current_config();
+    let rule_mode = is_rule_mode_config(&cfg);
+    let (_, supplied, _) = supplied_rule_flags(&cfg);
     let (_, body, _) = rule_lists(&state).await;
-    Json(rule_list_json(body, rule_mode))
+    Json(rule_list_json(body, rule_mode, supplied))
 }
 
 async fn redirect_rules(State(state): State<Arc<ApiState>>) -> Json<serde_json::Value> {
-    let rule_mode = is_rule_mode(&state);
+    let cfg = state.current_config();
+    let rule_mode = is_rule_mode_config(&cfg);
+    let (_, _, supplied) = supplied_rule_flags(&cfg);
     let (_, _, redirect) = rule_lists(&state).await;
-    Json(rule_list_json(redirect, rule_mode))
+    Json(rule_list_json(redirect, rule_mode, supplied))
 }
 
 async fn rule_lists(
@@ -335,8 +437,13 @@ async fn rule_lists(
 
 async fn restart(State(state): State<Arc<ApiState>>) -> Response {
     match restart_system(&state).await {
-        Ok(()) => (StatusCode::OK, "success").into_response(),
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+        // Go calls WriteHeader(200) before writing the body, so no
+        // Content-Type is sniffed.
+        Ok(()) => Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::from("success"))
+            .expect("valid static response"),
+        Err(error) => http_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
 }
 
@@ -389,6 +496,93 @@ async fn restart_system(state: &ApiState) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// `net/http.Error`: text/plain + nosniff + trailing newline.
+fn http_error(status: StatusCode, message: impl AsRef<str>) -> Response {
+    let mut response = (status, format!("{}\n", message.as_ref())).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// chi's method-not-allowed response for a `Get`-only route: 405, empty body,
+/// and `Allow: GET` (chi has no implicit HEAD).
+async fn method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, HeaderValue::from_static("GET"))],
+    )
+        .into_response()
+}
+
+/// chi defaults to `http.NotFound`.
+async fn not_found() -> Response {
+    http_error(StatusCode::NOT_FOUND, "404 page not found")
+}
+
+/// chi `middleware.Recoverer`: log the panic and return an empty 500.
+fn panic_response(error: Box<dyn std::any::Any + Send>) -> Response {
+    let message = if let Some(message) = error.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = error.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_string()
+    };
+    log::error!("api-server panic: {message}");
+    Response::builder()
+        .status(StatusCode::INTERNAL_SERVER_ERROR)
+        .body(Body::empty())
+        .expect("valid static response")
+}
+
+/// `/debug/pprof` → 301 `/debug/pprof/` (`http.Redirect`).
+async fn pprof_redirect() -> Response {
+    Response::builder()
+        .status(StatusCode::MOVED_PERMANENTLY)
+        .header(header::LOCATION, "/debug/pprof/")
+        .body(Body::empty())
+        .expect("valid static response")
+}
+
+/// Minimal `pprof.Cmdline`: NUL-joined argv, no trailing newline.
+async fn pprof_cmdline() -> Response {
+    let mut body = Vec::new();
+    for (index, argument) in std::env::args_os().enumerate() {
+        if index > 0 {
+            body.push(0);
+        }
+        body.extend_from_slice(argument.to_string_lossy().as_bytes());
+    }
+    pprof_text_response(body)
+}
+
+/// Minimal `pprof.Symbol`: only the symbol-count line (the Rust port does not
+/// resolve PCs to Go function names).
+async fn pprof_symbol() -> Response {
+    pprof_text_response(b"num_symbols: 1\n".to_vec())
+}
+
+fn pprof_text_response(body: Vec<u8>) -> Response {
+    let mut response = Response::new(Body::from(body));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// The remaining pprof surface (index, profile, trace) is a Go runtime
+/// feature; the Rust port documents it as an intentional 501.
 async fn pprof_not_implemented() -> Response {
     (
         StatusCode::NOT_IMPLEMENTED,
@@ -399,29 +593,47 @@ async fn pprof_not_implemented() -> Response {
 
 async fn logs(
     State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     match ws {
         Ok(ws) => ws.on_upgrade(move |socket| handle_websocket(socket, state)),
-        Err(_) => handle_chunked(state),
+        Err(rejection) => {
+            // Go checks `websocket.IsWebSocketUpgrade` (case-insensitive
+            // `Upgrade: websocket`) before calling `Upgrade`; only requests
+            // that actually attempt an upgrade get the 400/426 rejection.
+            // A plain GET still streams logs as a chunked response.
+            let attempts_upgrade = headers
+                .get(header::UPGRADE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+            if attempts_upgrade {
+                rejection.into_response()
+            } else {
+                handle_chunked(state)
+            }
+        }
     }
 }
 
 async fn handle_websocket(mut socket: WebSocket, state: Arc<ApiState>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    spawn_broadcast_forwarder(
-        state.log_broadcaster.clone(),
-        tx,
-        state.shutting_down(),
-    );
+    spawn_broadcast_forwarder(state.log_broadcaster.clone(), tx, state.shutting_down());
 
     loop {
         tokio::select! {
             message = rx.recv() => {
                 let Some(message) = message else { break };
                 let text = String::from_utf8_lossy(&message).into_owned();
-                if socket.send(Message::Text(text.into())).await.is_err() {
-                    break;
+                // Go: conn.SetWriteDeadline(now + 10s) per message.
+                match tokio::time::timeout(
+                    WEBSOCKET_WRITE_TIMEOUT,
+                    socket.send(Message::Text(text.into())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => break,
                 }
             }
             incoming = socket.recv() => {
@@ -439,8 +651,14 @@ fn handle_chunked(state: Arc<ApiState>) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
     let receiver = state.log_broadcaster.subscribe();
     let shutting_down = state.shutting_down();
+    // Go's WriteTimeout is a 30 s deadline on the connection, so a chunked
+    // `/logs` stream ends after that long rather than running until the client
+    // disconnects.
+    let deadline = std::time::Instant::now() + LOGS_STREAM_DEADLINE;
     tokio::task::spawn_blocking(move || {
-        while !shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        while std::time::Instant::now() < deadline
+            && !shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+        {
             match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
                 Ok(message) => {
                     if tx.send(Ok(Bytes::from(message))).is_err() {
@@ -515,32 +733,34 @@ async fn auth_middleware(
     if authorized {
         next.run(request).await
     } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"error":"unauthorized"}"#,
-        )
-            .into_response()
+        http_error(StatusCode::UNAUTHORIZED, r#"{"error":"unauthorized"}"#)
     }
 }
 
 fn extract_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    let mut token = None;
     if let Some(authorization) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
     {
-        if let Some(token) = authorization.strip_prefix("Bearer ") {
-            return Some(token.to_string());
-        }
         if !authorization.is_empty() {
-            return Some(authorization.to_string());
+            // Go only strips the prefix when len(auth) > 7; the literal
+            // "Bearer " is itself a token and can match such a secret.
+            token = if authorization.len() > 7 && authorization.starts_with("Bearer ") {
+                Some(authorization[7..].to_string())
+            } else {
+                Some(authorization.to_string())
+            };
         }
     }
 
-    let query = query?;
-    form_urlencoded::parse(query.as_bytes())
-        .find(|(key, _)| key == "secret")
-        .map(|(_, value)| value.into_owned())
+    if token.as_deref().unwrap_or_default().is_empty() {
+        let query = query?;
+        token = form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "secret")
+            .map(|(_, value)| value.into_owned());
+    }
+    token
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -550,7 +770,8 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.ct_eq(right).into()
 }
 
-/// `slogMiddleware`.
+/// `slogMiddleware` plus chi `RealIP`: True-Client-IP / X-Real-IP /
+/// X-Forwarded-For override the socket remote when they carry a valid IP.
 async fn logging_middleware(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
@@ -560,13 +781,40 @@ async fn logging_middleware(request: Request, next: Next) -> Response {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
+    let remote = forwarded_ip(request.headers())
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0.to_string())
+        })
+        .unwrap_or_default();
 
     let response = next.run(request).await;
     log::info!(
-        "api-server request method={method} path={path} user-agent={user_agent} status={}",
+        "api-server request method={method} path={path} remote={remote} user-agent={user_agent} status={}",
         response.status().as_u16()
     );
     response
+}
+
+/// chi `middleware.RealIP`: only the first present header is considered, and
+/// an invalid value is ignored (it does not fall through to the next header).
+fn forwarded_ip(headers: &HeaderMap) -> Option<String> {
+    let first = |name: &'static str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+    };
+
+    let candidate = first("true-client-ip")
+        .or_else(|| first("x-real-ip"))
+        .or_else(|| first("x-forwarded-for").map(|value| value.split(',').next().unwrap_or("")));
+
+    candidate
+        .filter(|value| value.parse::<IpAddr>().is_ok())
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -577,8 +825,8 @@ mod tests {
     use axum::http::Request as HttpRequest;
     use tower::ServiceExt;
 
-    use ua3f_core::common::ServerError;
-    use ua3f_core::config::{Rule, RewriteMode};
+    use ua3f_core::common::{Metadata, RewriteDecision, Rule as CommonRule, ServerError};
+    use ua3f_core::config::{RewriteMode, Rule};
 
     struct StubServer {
         rewriter: Option<Arc<dyn Rewriter>>,
@@ -607,6 +855,40 @@ mod tests {
         }
     }
 
+    /// A rewriter that panics in `header_rules`, used to exercise the
+    /// panic-recovery layer.
+    struct PanicRewriter;
+
+    impl Rewriter for PanicRewriter {
+        fn rewrite_request(&self, _metadata: &mut Metadata) -> RewriteDecision {
+            RewriteDecision::default()
+        }
+
+        fn rewrite_response(&self, _metadata: &mut Metadata) -> RewriteDecision {
+            RewriteDecision::default()
+        }
+
+        fn serve_request(&self) -> bool {
+            false
+        }
+
+        fn serve_response(&self) -> bool {
+            false
+        }
+
+        fn header_rules(&self) -> Vec<Arc<dyn CommonRule>> {
+            panic!("header_rules panic")
+        }
+
+        fn body_rules(&self) -> Vec<Arc<dyn CommonRule>> {
+            Vec::new()
+        }
+
+        fn redirect_rules(&self) -> Vec<Arc<dyn CommonRule>> {
+            Vec::new()
+        }
+    }
+
     fn test_state(cfg: Config) -> Arc<ApiState> {
         let broadcaster = Arc::new(Broadcaster::new());
         Arc::new(ApiState::new("test-version", cfg, broadcaster))
@@ -616,14 +898,14 @@ mod tests {
         Config {
             rewrite_mode: RewriteMode::Rule,
             header_rules: vec![Rule {
-            rule_type: "HEADER-KEYWORD".to_string(),
-            match_header: "User-Agent".to_string(),
-            match_value: "curl".to_string(),
-            action: "REPLACE".to_string(),
-            rewrite_header: "User-Agent".to_string(),
-            rewrite_value: "FFF".to_string(),
-            rewrite_direction: "REQUEST".to_string(),
-            ..Default::default()
+                rule_type: "HEADER-KEYWORD".to_string(),
+                match_header: "User-Agent".to_string(),
+                match_value: "curl".to_string(),
+                action: "REPLACE".to_string(),
+                rewrite_header: "User-Agent".to_string(),
+                rewrite_value: "FFF".to_string(),
+                rewrite_direction: "REQUEST".to_string(),
+                ..Default::default()
             }],
             ..Default::default()
         }
@@ -653,6 +935,17 @@ mod tests {
             .unwrap();
         let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, value)
+    }
+
+    async fn send(state: Arc<ApiState>, request: HttpRequest<Body>) -> Response {
+        router(state).oneshot(request).await.unwrap()
+    }
+
+    async fn response_body(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
     }
 
     #[tokio::test]
@@ -690,14 +983,129 @@ mod tests {
         assert_eq!(value["header"][0]["type"], "HEADER-KEYWORD");
         assert_eq!(value["header"][0]["header"], "User-Agent");
         assert_eq!(value["header"][0]["action"]["type"], "REPLACE");
-        // The RULE rewriter owns non-nil empty engines, so empty lists are
-        // `[]`; GLOBAL/DIRECT return nil and marshal as `null`.
+        // No body/redirect rules were supplied, so Go's engine early-returns a
+        // non-nil empty slice and JSON is `[]`; GLOBAL/DIRECT return nil and
+        // marshal as `null`.
         assert_eq!(value["body"], serde_json::json!([]));
         assert_eq!(value["redirect"], serde_json::json!([]));
 
         let (status, value) = get_json(state, "/rules/header").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value.as_array().unwrap().len(), 1);
+    }
+
+    async fn state_with_cfg_and_rewriter(cfg: Config) -> Arc<ApiState> {
+        let state = test_state(cfg.clone());
+        let rewriter = ua3f_rewrite::rewrite::new_rewriter(&cfg, None).unwrap();
+        let server: SharedServer = Arc::new(AsyncMutex::new(Box::new(StubServer {
+            rewriter: Some(rewriter),
+            restarts: Arc::new(AtomicUsize::new(0)),
+        })));
+        state.set_server(server);
+        state
+    }
+
+    #[tokio::test]
+    async fn rules_keep_go_nil_slice_when_supplied_rules_are_all_filtered() {
+        // A non-empty YAML rule list whose only rule is disabled: Go's engine
+        // leaves the slice nil, so `/rules/body` is `null` (not `[]`).
+        let cfg = Config {
+            rewrite_mode: RewriteMode::Rule,
+            body_rules: vec![Rule {
+                enabled: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let state = state_with_cfg_and_rewriter(cfg).await;
+        let (status, value) = get_json(state.clone(), "/rules/body").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(value.is_null());
+
+        let (_, value) = get_json(state, "/rules").await;
+        assert!(value["body"].is_null());
+        assert_eq!(value["header"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn rules_supplied_empty_json_is_null_not_empty_array() {
+        // `header-rewrite-json: "[]"` is still "rules supplied", so an empty
+        // engine marshals as nil -> null.
+        let cfg = Config {
+            rewrite_mode: RewriteMode::Rule,
+            header_rules_json: "[]".to_string(),
+            ..Default::default()
+        };
+        let state = state_with_cfg_and_rewriter(cfg).await;
+        let (status, value) = get_json(state, "/rules/header").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(value.is_null());
+    }
+
+    #[tokio::test]
+    async fn packet_rewriter_returns_null_rule_lists() {
+        // NFQUEUE uses PacketRewriter, whose rule slices are always nil even
+        // when rewrite-mode is RULE and rules are configured.
+        let cfg = Config {
+            server_mode: ua3f_core::config::ServerMode::Nfqueue,
+            rewrite_mode: RewriteMode::Rule,
+            ..Default::default()
+        };
+        let state = state_with_cfg_and_rewriter(cfg).await;
+        let (status, value) = get_json(state, "/rules").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(value["header"].is_null());
+        assert!(value["body"].is_null());
+        assert!(value["redirect"].is_null());
+
+        let cfg = Config {
+            server_mode: ua3f_core::config::ServerMode::Nfqueue,
+            rewrite_mode: RewriteMode::Rule,
+            header_rules: vec![Rule {
+                rule_type: "HEADER-KEYWORD".to_string(),
+                match_header: "User-Agent".to_string(),
+                match_value: "curl".to_string(),
+                action: "REPLACE".to_string(),
+                rewrite_header: "User-Agent".to_string(),
+                rewrite_value: "FFF".to_string(),
+                rewrite_direction: "REQUEST".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let state = state_with_cfg_and_rewriter(cfg).await;
+        let (status, value) = get_json(state.clone(), "/rules").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(value["header"].is_null());
+        assert!(value["body"].is_null());
+        assert!(value["redirect"].is_null());
+
+        let (status, value) = get_json(state, "/rules/header").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(value.is_null());
+    }
+
+    #[tokio::test]
+    async fn packet_rewriter_ignores_supplied_json_and_invalid_rules() {
+        // `header-rewrite-json: "[]"` and all-invalid rules are still
+        // "supplied"; NFQUEUE must stay nil in both cases.
+        let cfg = Config {
+            server_mode: ua3f_core::config::ServerMode::Nfqueue,
+            rewrite_mode: RewriteMode::Rule,
+            header_rules_json: "[]".to_string(),
+            body_rules: vec![Rule {
+                rule_type: "UNKNOWN".to_string(),
+                action: "DIRECT".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let state = state_with_cfg_and_rewriter(cfg).await;
+        let (status, value) = get_json(state, "/rules").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(value["header"].is_null());
+        assert!(value["body"].is_null());
+        assert!(value["redirect"].is_null());
     }
 
     #[tokio::test]
@@ -718,6 +1126,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            response_body(response).await,
+            b"{\"error\":\"unauthorized\"}\n"
+        );
 
         let response = router(state.clone())
             .oneshot(
@@ -744,6 +1170,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bearer_prefix_edge_cases_match_go() {
+        // Go only strips "Bearer " when len(auth) > 7, so the literal 7-byte
+        // header value is the token.
+        let state = test_state(Config {
+            api_server_secret: "Bearer ".to_string(),
+            ..Default::default()
+        });
+        let response = send(
+            state,
+            HttpRequest::builder()
+                .uri("/version")
+                .header(header::AUTHORIZATION, "Bearer ")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // A non-empty header token suppresses the query fallback even when the
+        // header token itself does not match.
+        let state = test_state(Config {
+            api_server_secret: "s3cret".to_string(),
+            ..Default::default()
+        });
+        let response = send(
+            state.clone(),
+            HttpRequest::builder()
+                .uri("/version?secret=s3cret")
+                .header(header::AUTHORIZATION, "Bearer ")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // Six-byte "Bearer" is taken verbatim.
+        let state = test_state(Config {
+            api_server_secret: "Bearer".to_string(),
+            ..Default::default()
+        });
+        let response = send(
+            state,
+            HttpRequest::builder()
+                .uri("/version")
+                .header(header::AUTHORIZATION, "Bearer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn empty_host_listen_address_is_normalized() {
+        assert_eq!(normalize_bind_addr(":19113"), "[::]:19113");
+        assert_eq!(normalize_bind_addr("127.0.0.1:19113"), "127.0.0.1:19113");
+        assert_eq!(normalize_bind_addr("[::1]:19113"), "[::1]:19113");
+        assert_eq!(normalize_bind_addr(":not-a-port"), ":not-a-port");
+    }
+
+    #[tokio::test]
     async fn restart_reloads_config_and_restarts_the_server() {
         let (state, restarts) = stub_state_with_rewriter();
         let new_cfg = Config {
@@ -763,6 +1250,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        // Go writes the status before the body, so no Content-Type is sniffed.
+        assert!(response.headers().get(header::CONTENT_TYPE).is_none());
+        assert_eq!(response_body(response).await, b"success");
         assert_eq!(restarts.load(Ordering::SeqCst), 1);
         assert_eq!(state.current_config().port, 9999);
     }
@@ -780,6 +1270,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+        let body = response_body(response).await;
+        assert!(body.ends_with(b"\n"));
+        assert!(String::from_utf8_lossy(&body).contains("api-server has no config loader"));
     }
 
     #[tokio::test]
@@ -795,5 +1302,183 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn pprof_redirect_and_minimal_go_shaped_handlers() {
+        let state = test_state(Config::default());
+
+        let response = send(
+            state.clone(),
+            HttpRequest::builder()
+                .uri("/debug/pprof")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("/debug/pprof/")
+        );
+
+        let response = send(
+            state.clone(),
+            HttpRequest::builder()
+                .uri("/debug/pprof/cmdline")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+        let mut expected = Vec::new();
+        for (index, argument) in std::env::args_os().enumerate() {
+            if index > 0 {
+                expected.push(0);
+            }
+            expected.extend_from_slice(argument.to_string_lossy().as_bytes());
+        }
+        assert_eq!(response_body(response).await, expected);
+
+        let response = send(
+            state,
+            HttpRequest::builder()
+                .uri("/debug/pprof/symbol")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_body(response).await, b"num_symbols: 1\n");
+    }
+
+    #[tokio::test]
+    async fn unknown_path_and_get_only_methods_match_chi() {
+        let state = test_state(Config::default());
+
+        let response = send(
+            state.clone(),
+            HttpRequest::builder()
+                .uri("/does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(response_body(response).await, b"404 page not found\n");
+
+        for method in ["HEAD", "POST"] {
+            let response = send(
+                state.clone(),
+                HttpRequest::builder()
+                    .method(method)
+                    .uri("/version")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} /version"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ALLOW)
+                    .and_then(|value| value.to_str().ok()),
+                Some("GET"),
+                "{method} /version Allow"
+            );
+            assert!(
+                response_body(response).await.is_empty(),
+                "{method} /version body"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn panic_is_recovered_as_an_empty_500() {
+        let state = test_state(Config::default());
+        let server: SharedServer = Arc::new(AsyncMutex::new(Box::new(StubServer {
+            rewriter: Some(Arc::new(PanicRewriter)),
+            restarts: Arc::new(AtomicUsize::new(0)),
+        })));
+        state.set_server(server);
+
+        let response = send(
+            state.clone(),
+            HttpRequest::builder()
+                .uri("/rules")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(response_body(response).await.is_empty());
+
+        // The router still serves subsequent requests.
+        let response = send(
+            state,
+            HttpRequest::builder()
+                .uri("/version")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn forwarded_ip_follows_chi_realip_precedence() {
+        let mut headers = HeaderMap::new();
+        headers.insert("true-client-ip", HeaderValue::from_static("203.0.113.9"));
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.7"));
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.0.2.1, 192.0.2.2"),
+        );
+        assert_eq!(forwarded_ip(&headers), Some("203.0.113.9".to_string()));
+
+        headers.remove("true-client-ip");
+        assert_eq!(forwarded_ip(&headers), Some("198.51.100.7".to_string()));
+
+        headers.remove("x-real-ip");
+        assert_eq!(forwarded_ip(&headers), Some("192.0.2.1".to_string()));
+
+        // An invalid first header is ignored entirely, like chi's RealIP.
+        headers.insert("true-client-ip", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(forwarded_ip(&headers), None);
     }
 }

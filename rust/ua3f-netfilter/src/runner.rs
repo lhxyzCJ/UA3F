@@ -5,9 +5,14 @@
 //! (see DECISIONS A20); a [`Runner`] abstraction keeps the command generation
 //! testable without touching a live firewall.
 
+use std::fmt;
 use std::io;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Per-invocation responder used by [`MockRunner::with_responder`].
+pub type MockResponder =
+    dyn Fn(&str, &[String], Option<&str>) -> io::Result<RunOutput> + Send + Sync;
 
 /// Result of running an external command.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,12 +60,7 @@ impl Runner for SystemRunner {
         })
     }
 
-    fn run_with_stdin(
-        &self,
-        program: &str,
-        args: &[String],
-        stdin: &str,
-    ) -> io::Result<RunOutput> {
+    fn run_with_stdin(&self, program: &str, args: &[String], stdin: &str) -> io::Result<RunOutput> {
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -102,12 +102,25 @@ impl Invocation {
 }
 
 /// Records invocations and answers with a configurable result.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MockRunner {
     invocations: Mutex<Vec<Invocation>>,
     stdout: Mutex<String>,
     stderr: Mutex<String>,
     status: Mutex<Option<i32>>,
+    responder: Mutex<Option<Arc<MockResponder>>>,
+}
+
+impl fmt::Debug for MockRunner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MockRunner")
+            .field(
+                "invocations",
+                &self.invocations.lock().expect("invocations"),
+            )
+            .field("status", &self.status.lock().expect("status"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl MockRunner {
@@ -117,6 +130,7 @@ impl MockRunner {
             stdout: Mutex::new(String::new()),
             stderr: Mutex::new(String::new()),
             status: Mutex::new(Some(0)),
+            responder: Mutex::new(None),
         }
     }
 
@@ -130,6 +144,17 @@ impl MockRunner {
     pub fn with_failure(self, status: i32, stderr: &str) -> Self {
         *self.status.lock().expect("status") = Some(status);
         *self.stderr.lock().expect("stderr") = stderr.to_string();
+        self
+    }
+
+    /// Answer each invocation through `responder`, which receives the program,
+    /// arguments and stdin (for `run_with_stdin`). Takes precedence over
+    /// [`Self::with_stdout`]/[`Self::with_failure`].
+    pub fn with_responder<F>(self, responder: F) -> Self
+    where
+        F: Fn(&str, &[String], Option<&str>) -> io::Result<RunOutput> + Send + Sync + 'static,
+    {
+        *self.responder.lock().expect("responder") = Some(Arc::new(responder));
         self
     }
 
@@ -161,30 +186,34 @@ impl MockRunner {
                 stdin,
             });
     }
-}
 
-impl Runner for MockRunner {
-    fn run(&self, program: &str, args: &[String]) -> io::Result<RunOutput> {
-        self.record(program, args, None);
+    fn respond(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> io::Result<RunOutput> {
+        let responder = self.responder.lock().expect("responder").clone();
+        if let Some(responder) = responder {
+            return responder(program, args, stdin);
+        }
         Ok(RunOutput {
             status: *self.status.lock().expect("status"),
             stdout: self.stdout.lock().expect("stdout").clone(),
             stderr: self.stderr.lock().expect("stderr").clone(),
         })
     }
+}
 
-    fn run_with_stdin(
-        &self,
-        program: &str,
-        args: &[String],
-        stdin: &str,
-    ) -> io::Result<RunOutput> {
+impl Runner for MockRunner {
+    fn run(&self, program: &str, args: &[String]) -> io::Result<RunOutput> {
+        self.record(program, args, None);
+        self.respond(program, args, None)
+    }
+
+    fn run_with_stdin(&self, program: &str, args: &[String], stdin: &str) -> io::Result<RunOutput> {
         self.record(program, args, Some(stdin.to_string()));
-        Ok(RunOutput {
-            status: *self.status.lock().expect("status"),
-            stdout: self.stdout.lock().expect("stdout").clone(),
-            stderr: self.stderr.lock().expect("stderr").clone(),
-        })
+        self.respond(program, args, Some(stdin))
     }
 }
 
@@ -212,5 +241,22 @@ mod tests {
         let output = runner.run("iptables", &[]).expect("run");
         assert!(!output.success());
         assert_eq!(output.stderr, "permission denied");
+    }
+
+    #[test]
+    fn mock_runner_responder_receives_program_args_and_stdin() {
+        let runner = MockRunner::new().with_responder(|program, args, stdin| {
+            Ok(RunOutput {
+                status: Some(0),
+                stdout: format!("{program} {} {}", args.join(" "), stdin.unwrap_or("-")),
+                stderr: String::new(),
+            })
+        });
+        let output = runner
+            .run_with_stdin("nft", &["-f".into(), "-".into()], "add table inet UA3F")
+            .expect("run");
+        assert_eq!(output.stdout, "nft -f - add table inet UA3F");
+        let output = runner.run("ubus", &["call".into()]).expect("run");
+        assert_eq!(output.stdout, "ubus call -");
     }
 }

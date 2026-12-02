@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use ua3f_core::config::{Config, ServerMode};
 use ua3f_core::daemon;
 
+use crate::iptables::Iptables;
 use crate::nftables::Nft;
 use crate::runner::{RunOutput, Runner};
 
@@ -231,10 +232,14 @@ impl Firewall {
     }
 
     pub fn dump_nftables(&self) {
-        if let Ok(output) = self
-            .runner
-            .run("nft", &["--handle".to_string(), "list".to_string(), "ruleset".to_string()])
-        {
+        if let Ok(output) = self.runner.run(
+            "nft",
+            &[
+                "--handle".to_string(),
+                "list".to_string(),
+                "ruleset".to_string(),
+            ],
+        ) {
             if output.success() {
                 log::debug!("nftables ruleset:\n{}", output.stdout);
             }
@@ -260,21 +265,12 @@ impl Firewall {
         match self.backend() {
             Some(Backend::Nft) => self.nft().add_skip_ips(&[ip.to_string()], ip.is_ipv6()),
             Some(Backend::Ipt) => {
-                let args = vec![
-                    "add".to_string(),
-                    SKIP_IPSET.to_string(),
-                    ip.to_string(),
-                    "-exist".to_string(),
-                ];
-                let output = self.runner.run("ipset", &args)?;
-                if !output.success() {
-                    return Err(NetfilterError::Command {
-                        program: "ipset".to_string(),
-                        args,
-                        stderr: output.stderr,
-                    });
-                }
-                Ok(())
+                // Go `IptAddSkipIP` constructs the set with `Exist(true)` on
+                // every call, so a missing/destroyed set is recreated with
+                // `-exist` before the add (internal/netfilter/iptables.go).
+                let ipt = Iptables::new(&self.runner);
+                ipt.ipset_create(SKIP_IPSET, "hash:ip", "inet", Some(3600), true)?;
+                ipt.ipset_add(SKIP_IPSET, &ip.to_string(), true)
             }
             None => Err(NetfilterError::NoBackend("none".to_string())),
         }
@@ -283,16 +279,26 @@ impl Firewall {
     /// Resolve the static skip domains and add them to the skip set.
     pub fn add_skip_domains(&self) -> Result<(), NetfilterError> {
         let (v4, v6) = resolve_domains(SKIP_DOMAINS);
+        self.add_skip_domains_resolved(&v4, &v6)
+    }
+
+    /// Add already-resolved skip addresses (split out so the add/error policy
+    /// can be tested without real DNS).
+    fn add_skip_domains_resolved(
+        &self,
+        v4: &[String],
+        v6: &[String],
+    ) -> Result<(), NetfilterError> {
         match self.backend() {
             Some(Backend::Nft) => {
                 if !v4.is_empty() {
-                    if let Err(error) = self.nft().add_skip_ips(&v4, false) {
+                    if let Err(error) = self.nft().add_skip_ips(v4, false) {
                         log::warn!("nft add skip ipv4 error={error}");
                         return Err(error);
                     }
                 }
                 if !v6.is_empty() {
-                    if let Err(error) = self.nft().add_skip_ips(&v6, true) {
+                    if let Err(error) = self.nft().add_skip_ips(v6, true) {
                         log::warn!("nft add skip ipv6 error={error}");
                         return Err(error);
                     }
@@ -300,28 +306,21 @@ impl Firewall {
                 Ok(())
             }
             Some(Backend::Ipt) => {
-                for addr in &v4 {
-                    let args = vec![
-                        "add".to_string(),
-                        SKIP_IPSET.to_string(),
-                        addr.clone(),
-                        "-exist".to_string(),
-                    ];
-                    self.runner.run("ipset", &args)?;
+                // Go `IptAddSkipDomains` recreates the set with `Exist(true)`
+                // before the batch, then returns the first add error. The
+                // watchers deliberately ignore that error (the ticker/chan
+                // loops only call the function), so failures never abort the
+                // watcher; they are still surfaced to callers here instead of
+                // being swallowed.
+                let ipt = Iptables::new(&self.runner);
+                ipt.ipset_create(SKIP_IPSET, "hash:ip", "inet", Some(3600), true)?;
+                for addr in v4 {
+                    ipt.ipset_add(SKIP_IPSET, addr, true)?;
                 }
-                // The ipset is IPv4-only (family inet); IPv6 entries fail in Go too.
-                for addr in &v6 {
-                    let args = vec![
-                        "add".to_string(),
-                        SKIP_IPSET.to_string(),
-                        addr.clone(),
-                        "-exist".to_string(),
-                    ];
-                    if let Ok(output) = self.runner.run("ipset", &args) {
-                        if !output.success() {
-                            log::debug!("ipset skip ipv6 error={}", output.stderr);
-                        }
-                    }
+                // The ipset is IPv4-only (family inet), so IPv6 entries fail in
+                // Go too; Go returns the error from the first failing add.
+                for addr in v6 {
+                    ipt.ipset_add(SKIP_IPSET, addr, true)?;
                 }
                 Ok(())
             }
@@ -345,17 +344,44 @@ impl Firewall {
         )?;
         self.run(
             "ip",
-            &["route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", &route_table],
+            &[
+                "route",
+                "add",
+                "local",
+                "0.0.0.0/0",
+                "dev",
+                "lo",
+                "table",
+                &route_table,
+            ],
         )?;
         if let Err(error) = self.run(
             "ip",
-            &["-6", "rule", "add", "fwmark", &fwmark, "table", &route_table],
+            &[
+                "-6",
+                "rule",
+                "add",
+                "fwmark",
+                &fwmark,
+                "table",
+                &route_table,
+            ],
         ) {
             log::info!("ip -6 rule add error={error}");
         }
         if let Err(error) = self.run(
             "ip",
-            &["-6", "route", "add", "local", "::/0", "dev", "lo", "table", &route_table],
+            &[
+                "-6",
+                "route",
+                "add",
+                "local",
+                "::/0",
+                "dev",
+                "lo",
+                "table",
+                &route_table,
+            ],
         ) {
             log::info!("ip -6 route add error={error}");
         }
@@ -366,11 +392,22 @@ impl Firewall {
     pub fn delete_tproxy_route(&self, fwmark: u16, route_table: u16) {
         let fwmark = fwmark.to_string();
         let route_table = route_table.to_string();
-        let _ = self.run("ip", &["rule", "del", "fwmark", &fwmark, "table", &route_table]);
+        let _ = self.run(
+            "ip",
+            &["rule", "del", "fwmark", &fwmark, "table", &route_table],
+        );
         let _ = self.run("ip", &["route", "flush", "table", &route_table]);
         let _ = self.run(
             "ip",
-            &["-6", "rule", "del", "fwmark", &fwmark, "table", &route_table],
+            &[
+                "-6",
+                "rule",
+                "del",
+                "fwmark",
+                &fwmark,
+                "table",
+                &route_table,
+            ],
         );
         let _ = self.run("ip", &["-6", "route", "flush", "table", &route_table]);
     }
@@ -415,7 +452,9 @@ pub fn detect_backend(cfg: &Config) -> Result<Backend, NetfilterError> {
     if ipt_available {
         return Ok(Backend::Ipt);
     }
-    Err(NetfilterError::NoBackend("unsupported or no firewall backend".to_string()))
+    Err(NetfilterError::NoBackend(
+        "unsupported or no firewall backend".to_string(),
+    ))
 }
 
 /// Resolve domains to IPv4/IPv6 string addresses (deduplicated, in order).
@@ -532,9 +571,9 @@ fn shellclash_exists() -> bool {
     let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
         return false;
     };
-    passwd.lines().any(|line| {
-        line.starts_with("shellclash:") || line.starts_with("shellcrash:")
-    })
+    passwd
+        .lines()
+        .any(|line| line.starts_with("shellclash:") || line.starts_with("shellcrash:"))
 }
 
 /// WAN nexthops from `ubus call network.interface.wan status`.
@@ -580,28 +619,27 @@ pub fn get_local_ipv4_cidrs() -> Result<Vec<String>, NetfilterError> {
 
 /// LAN device from `ubus call network.interface.lan status` (bridge members resolved).
 pub fn get_lan_device() -> Result<String, NetfilterError> {
-    let runner = crate::runner::SystemRunner;
-    let output = runner.run(
-        "ubus",
-        &[
-            "call".to_string(),
-            "network.interface.lan".to_string(),
-            "status".to_string(),
-        ],
-    )?;
+    get_lan_device_with_runner(&crate::runner::SystemRunner)
+}
+
+/// Runner-injectable form of [`get_lan_device`] (used by the server tests and
+/// by call sites that already own a [`Runner`]).
+pub fn get_lan_device_with_runner(runner: &dyn Runner) -> Result<String, NetfilterError> {
+    let lan_args = [
+        "call".to_string(),
+        "network.interface.lan".to_string(),
+        "status".to_string(),
+    ];
+    let output = runner.run("ubus", &lan_args)?;
     if !output.success() {
         return Err(NetfilterError::Command {
             program: "ubus".to_string(),
-            args: vec![
-                "call".to_string(),
-                "network.interface.lan".to_string(),
-                "status".to_string(),
-            ],
+            args: lan_args.to_vec(),
             stderr: output.stderr,
         });
     }
-    let parsed: serde_json::Value =
-        serde_json::from_str(&output.stdout).map_err(|error| NetfilterError::Parse(error.to_string()))?;
+    let parsed: serde_json::Value = serde_json::from_str(&output.stdout)
+        .map_err(|error| NetfilterError::Parse(error.to_string()))?;
     let device = parsed
         .get("device")
         .and_then(|value| value.as_str())
@@ -610,16 +648,20 @@ pub fn get_lan_device() -> Result<String, NetfilterError> {
     if device.is_empty() {
         return Err(NetfilterError::NoLanDevice);
     }
-    let output = runner.run(
-        "ubus",
-        &[
-            "call".to_string(),
-            "network.device".to_string(),
-            "status".to_string(),
-        ],
-    )?;
+    let device_args = [
+        "call".to_string(),
+        "network.device".to_string(),
+        "status".to_string(),
+    ];
+    let output = runner.run("ubus", &device_args)?;
     if !output.success() {
-        return Ok(device);
+        // Go `GetLanDevice` returns the `exec.Command` error here instead of
+        // falling back to the bridge name.
+        return Err(NetfilterError::Command {
+            program: "ubus".to_string(),
+            args: device_args.to_vec(),
+            stderr: output.stderr,
+        });
     }
     let devices: serde_json::Value = serde_json::from_str(&output.stdout)
         .map_err(|error| NetfilterError::Parse(error.to_string()))?;
@@ -648,7 +690,11 @@ pub fn get_lan_device() -> Result<String, NetfilterError> {
 
 /// Whether nftables/iptables flow offload is active (`FlowOffloadEnabled`).
 pub fn flow_offload_enabled() -> bool {
-    let runner = crate::runner::SystemRunner;
+    flow_offload_enabled_with_runner(&crate::runner::SystemRunner)
+}
+
+/// Runner-injectable form of [`flow_offload_enabled`].
+pub fn flow_offload_enabled_with_runner(runner: &dyn Runner) -> bool {
     let nft_args: Vec<String> = ["list", "chain", "inet", "fw4", "forward"]
         .iter()
         .map(|arg| (*arg).to_string())
@@ -658,7 +704,7 @@ pub fn flow_offload_enabled() -> bool {
             return true;
         }
     }
-    let ipt_args: Vec<String> = ["-t", "filter", "-L", "forward"]
+    let ipt_args: Vec<String> = ["-t", "filter", "-L", "forward", "--wait"]
         .iter()
         .map(|arg| (*arg).to_string())
         .collect();
@@ -727,9 +773,7 @@ pub fn interface_addrs() -> Result<Vec<(IpAddr, u8)>, NetfilterError> {
                             32
                         } else {
                             let mask = ifa.ifa_netmask as *const libc::sockaddr_in;
-                            (*mask).sin_addr.s_addr
-                                .to_be()
-                                .leading_ones() as u8
+                            (*mask).sin_addr.s_addr.to_be().leading_ones() as u8
                         };
                         addrs.push((IpAddr::V4(ip), prefix));
                     }
@@ -762,6 +806,31 @@ pub fn interface_addrs() -> Result<Vec<(IpAddr, u8)>, NetfilterError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::MockRunner;
+
+    fn ok(stdout: &str) -> RunOutput {
+        RunOutput {
+            status: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    fn failed(stderr: &str) -> RunOutput {
+        RunOutput {
+            status: Some(1),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    fn ubus_args(command: &[String]) -> Option<&str> {
+        if command.first().map(String::as_str) == Some("call") {
+            command.get(1).map(String::as_str)
+        } else {
+            None
+        }
+    }
 
     #[test]
     fn lan_cidrs_base_list_matches_go() {
@@ -772,13 +841,227 @@ mod tests {
     }
 
     #[test]
+    fn get_lan_device_errors_when_device_status_fails() {
+        let mock = Arc::new(MockRunner::new().with_responder(|_, args, _| {
+            Ok(match ubus_args(args) {
+                Some("network.interface.lan") => ok(r#"{"device":"br-lan"}"#),
+                Some("network.device") => failed("Command failed: Not found"),
+                _ => failed("unexpected ubus call"),
+            })
+        }));
+        let error = get_lan_device_with_runner(mock.as_ref()).expect_err("must fail");
+        match error {
+            NetfilterError::Command { program, args, .. } => {
+                assert_eq!(program, "ubus");
+                assert_eq!(args.get(1).map(String::as_str), Some("network.device"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn get_lan_device_errors_on_device_status_parse_error() {
+        let mock = Arc::new(MockRunner::new().with_responder(|_, args, _| {
+            Ok(match ubus_args(args) {
+                Some("network.interface.lan") => ok(r#"{"device":"br-lan"}"#),
+                Some("network.device") => ok("not json"),
+                _ => failed("unexpected ubus call"),
+            })
+        }));
+        let error = get_lan_device_with_runner(mock.as_ref()).expect_err("must fail");
+        assert!(matches!(error, NetfilterError::Parse(_)));
+    }
+
+    #[test]
+    fn get_lan_device_resolves_first_bridge_member() {
+        let mock = Arc::new(MockRunner::new().with_responder(|_, args, _| {
+            Ok(match ubus_args(args) {
+                Some("network.interface.lan") => ok(r#"{"device":"br-lan"}"#),
+                Some("network.device") => {
+                    ok(r#"{"br-lan":{"type":"bridge","bridge-members":["eth0","eth1"]}}"#)
+                }
+                _ => failed("unexpected ubus call"),
+            })
+        }));
+        assert_eq!(
+            get_lan_device_with_runner(mock.as_ref()).expect("device"),
+            "eth0"
+        );
+    }
+
+    #[test]
+    fn get_lan_device_returns_non_bridge_device() {
+        let mock = Arc::new(MockRunner::new().with_responder(|_, args, _| {
+            Ok(match ubus_args(args) {
+                Some("network.interface.lan") => ok(r#"{"device":"eth0"}"#),
+                Some("network.device") => ok(r#"{"eth0":{"type":"ethernet"}}"#),
+                _ => failed("unexpected ubus call"),
+            })
+        }));
+        assert_eq!(
+            get_lan_device_with_runner(mock.as_ref()).expect("device"),
+            "eth0"
+        );
+    }
+
+    #[test]
+    fn get_lan_device_errors_when_lan_status_fails() {
+        let mock = Arc::new(MockRunner::new().with_responder(|_, args, _| {
+            Ok(match ubus_args(args) {
+                Some("network.interface.lan") => failed("Command failed: Not found"),
+                _ => failed("unexpected ubus call"),
+            })
+        }));
+        let error = get_lan_device_with_runner(mock.as_ref()).expect_err("must fail");
+        assert!(matches!(error, NetfilterError::Command { .. }));
+    }
+
+    #[test]
+    fn ipt_add_skip_ip_recreates_set_before_add() {
+        let created = Arc::new(Mutex::new(false));
+        let mock = Arc::new(MockRunner::new().with_responder({
+            let created = created.clone();
+            move |program, args, _| {
+                assert_eq!(program, "ipset");
+                match args.first().map(String::as_str) {
+                    Some("create") => {
+                        assert!(
+                            args.iter().any(|arg| arg == "-exist"),
+                            "create must pass -exist, args={args:?}"
+                        );
+                        *created.lock().expect("created") = true;
+                        Ok(ok(""))
+                    }
+                    Some("add") => {
+                        if *created.lock().expect("created") {
+                            Ok(ok(""))
+                        } else {
+                            Ok(failed("The set with the given name does not exist"))
+                        }
+                    }
+                    other => panic!("unexpected ipset command: {other:?}"),
+                }
+            }
+        }));
+        let firewall = Firewall::with_backend(mock.clone(), Backend::Ipt);
+        firewall
+            .add_skip_ip("203.0.113.7".parse().expect("ip"))
+            .expect("skip ip");
+        assert_eq!(
+            mock.command_lines(),
+            vec![
+                "ipset create UA3F_SKIP_IPSET hash:ip family inet timeout 3600 -exist".to_string(),
+                "ipset add UA3F_SKIP_IPSET 203.0.113.7 -exist".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ipt_add_skip_ip_reports_add_failure() {
+        let mock = Arc::new(MockRunner::new().with_responder(|_, args, _| {
+            Ok(match args.first().map(String::as_str) {
+                Some("create") => ok(""),
+                Some("add") => failed("ipset add failed"),
+                other => panic!("unexpected ipset command: {other:?}"),
+            })
+        }));
+        let firewall = Firewall::with_backend(mock, Backend::Ipt);
+        let error = firewall
+            .add_skip_ip("203.0.113.7".parse().expect("ip"))
+            .expect_err("add must fail");
+        match error {
+            NetfilterError::Command { program, args, .. } => {
+                assert_eq!(program, "ipset");
+                assert_eq!(args.first().map(String::as_str), Some("add"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ipt_add_skip_domains_creates_set_and_checks_v4_adds() {
+        let mock = Arc::new(MockRunner::new().with_responder(|_, args, _| {
+            Ok(match args.first().map(String::as_str) {
+                Some("create") => ok(""),
+                Some("add") if args.get(2).map(String::as_str) == Some("198.51.100.1") => ok(""),
+                Some("add") => failed("ipset add failed"),
+                other => panic!("unexpected ipset command: {other:?}"),
+            })
+        }));
+        let firewall = Firewall::with_backend(mock.clone(), Backend::Ipt);
+        firewall
+            .add_skip_domains_resolved(&["198.51.100.1".to_string()], &[])
+            .expect("domains");
+        assert_eq!(
+            mock.command_lines(),
+            vec![
+                "ipset create UA3F_SKIP_IPSET hash:ip family inet timeout 3600 -exist".to_string(),
+                "ipset add UA3F_SKIP_IPSET 198.51.100.1 -exist".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ipt_add_skip_domains_does_not_ignore_v4_add_failure() {
+        let mock = Arc::new(MockRunner::new().with_responder(|_, args, _| {
+            Ok(match args.first().map(String::as_str) {
+                Some("create") => ok(""),
+                Some("add") => failed("ipset add failed"),
+                other => panic!("unexpected ipset command: {other:?}"),
+            })
+        }));
+        let firewall = Firewall::with_backend(mock, Backend::Ipt);
+        let error = firewall
+            .add_skip_domains_resolved(&["198.51.100.1".to_string()], &[])
+            .expect_err("add must fail");
+        assert!(matches!(error, NetfilterError::Command { .. }));
+    }
+
+    #[test]
+    fn ipt_add_skip_domains_reports_v6_failure_like_go() {
+        // The ipset family is inet, so Go's `set.Add` fails for IPv6 entries
+        // and `IptAddSkipDomains` returns that error. The watcher ignores it.
+        let mock = Arc::new(MockRunner::new().with_responder(|_, args, _| {
+            Ok(match args.first().map(String::as_str) {
+                Some("create") => ok(""),
+                Some("add") if args.get(2).map(String::as_str) == Some("2001:db8::1") => {
+                    failed("Syntax error: cannot parse 2001:db8::1")
+                }
+                Some("add") => ok(""),
+                other => panic!("unexpected ipset command: {other:?}"),
+            })
+        }));
+        let firewall = Firewall::with_backend(mock, Backend::Ipt);
+        let error = firewall
+            .add_skip_domains_resolved(&["198.51.100.1".to_string()], &["2001:db8::1".to_string()])
+            .expect_err("v6 add must fail");
+        assert!(matches!(error, NetfilterError::Command { .. }));
+    }
+
+    #[test]
     fn cidr_matching() {
         let (network, prefix) = parse_cidr("192.168.0.0/16").expect("cidr");
-        assert!(cidr_contains(network, prefix, "192.168.1.5".parse().expect("ip")));
-        assert!(!cidr_contains(network, prefix, "10.0.0.1".parse().expect("ip")));
+        assert!(cidr_contains(
+            network,
+            prefix,
+            "192.168.1.5".parse().expect("ip")
+        ));
+        assert!(!cidr_contains(
+            network,
+            prefix,
+            "10.0.0.1".parse().expect("ip")
+        ));
         let (network, prefix) = parse_cidr("fc00::/7").expect("cidr");
-        assert!(cidr_contains(network, prefix, "fd00::1".parse().expect("ip")));
-        assert!(!cidr_contains(network, prefix, "2001:db8::1".parse().expect("ip")));
+        assert!(cidr_contains(
+            network,
+            prefix,
+            "fd00::1".parse().expect("ip")
+        ));
+        assert!(!cidr_contains(
+            network,
+            prefix,
+            "2001:db8::1".parse().expect("ip")
+        ));
     }
 
     #[test]

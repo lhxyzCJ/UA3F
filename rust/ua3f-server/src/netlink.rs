@@ -1,10 +1,10 @@
 //! Port of `internal/server/netlink`: L3 packet modification through a helper
 //! NFQUEUE (TTL / TCP timestamp / initial window / IPv4 ID / QUIC block).
 //!
-//! The Go implementation can offload the same changes to a tc BPF program; the
-//! BPF loader is not ported yet (the Rust port returns an error when
-//! `l3-rewrite.bpf-offload` is enabled, matching the Go behaviour when the BPF
-//! program cannot be loaded).
+//! When `l3-rewrite.bpf-offload` is enabled the same modifications are done by
+//! the tc eBPF programs from [`ua3f_netfilter::bpf::tc`]; the firewall and
+//! helper NFQUEUE are then bypassed, matching the Go `Server.Start` early
+//! return.
 
 use std::sync::Arc;
 
@@ -12,7 +12,8 @@ use ua3f_core::common::wire::TcpHeader;
 use ua3f_core::common::{Packet, Restartable, Rewriter, Server, ServerError};
 use ua3f_core::config::{Config, L3RewriteConfig};
 use ua3f_netfilter::{
-    Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner, SystemRunner, HELPER_QUEUE,
+    bpf::Tc, Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner, SystemRunner,
+    HELPER_QUEUE,
 };
 
 use crate::base::SO_INJECT_MARK;
@@ -27,6 +28,9 @@ pub struct NetlinkServer {
     cfg: Arc<Config>,
     firewall: Arc<Firewall>,
     nfq: NfqServer,
+    /// Loaded only when `l3-rewrite.bpf-offload` is enabled; drops (detaches)
+    /// every tc link on close.
+    tc: Option<Tc>,
 }
 
 impl NetlinkServer {
@@ -51,6 +55,7 @@ impl NetlinkServer {
             cfg,
             firewall: Arc::new(firewall),
             nfq: NfqServer::new(HELPER_QUEUE),
+            tc: None,
         }
     }
 
@@ -228,20 +233,32 @@ impl FirewallHooks for NetlinkServer {
                 "add rule {family} {name} BLOCK_QUIC meta l4proto udp udp dport 443 counter drop"
             ));
         }
-        if l3.ttl && ua3f_netfilter::flow_offload_enabled() {
-            if let Ok(device) = ua3f_netfilter::get_lan_device() {
-                lines.push(format!(
-                    "add chain {family} {name} TTL_INGRESS {{ type filter hook ingress device \"{device}\" priority mangle; }}"
-                ));
-                lines.push(format!(
-                    "add rule {family} {name} TTL_INGRESS ip ttl set {}",
-                    ingress_ttl(l3.ttl_value)
-                ));
-            } else {
-                log::warn!("nftSetup netfilter.GetLanDevice failed");
+        nft.run_script(&lines)?;
+        if l3.ttl && ua3f_netfilter::flow_offload_enabled_with_runner(fw.runner().as_ref()) {
+            // Go `nftSetup` applies the main transaction first, then installs
+            // the ingress TTL chain separately and only logs a warning when
+            // that second transaction fails.
+            match ua3f_netfilter::get_lan_device_with_runner(fw.runner().as_ref()) {
+                Ok(device) => {
+                    let ingress = vec![
+                        format!(
+                            "add chain {family} {name} TTL_INGRESS {{ type filter hook ingress device \"{device}\" priority mangle; }}"
+                        ),
+                        format!(
+                            "add rule {family} {name} TTL_INGRESS ip ttl set {}",
+                            ingress_ttl(l3.ttl_value)
+                        ),
+                    ];
+                    if let Err(error) = nft.run_script(&ingress) {
+                        log::warn!("NftSetTTLIngress error={error}");
+                    }
+                }
+                Err(error) => {
+                    log::warn!("nftSetup netfilter.GetLanDevice error={error}");
+                }
             }
         }
-        nft.run_script(&lines)
+        Ok(())
     }
 
     fn nft_cleanup(&self, fw: &Firewall) -> Result<(), NetfilterError> {
@@ -269,7 +286,7 @@ impl FirewallHooks for NetlinkServer {
                     &l3.ttl_value.to_string(),
                 ],
             )?;
-            if ua3f_netfilter::flow_offload_enabled() {
+            if ua3f_netfilter::flow_offload_enabled_with_runner(fw.runner().as_ref()) {
                 self.nft_setup_ttl_ingress(fw, cfg)?;
             }
         }
@@ -284,7 +301,11 @@ impl FirewallHooks for NetlinkServer {
             ipt.append(TABLE, POSTROUTING, &refs)?;
         }
         if l3.block_quic {
-            ipt.append(TABLE, POSTROUTING, &["-p", "udp", "--dport", "443", "-j", "DROP"])?;
+            ipt.append(
+                TABLE,
+                POSTROUTING,
+                &["-p", "udp", "--dport", "443", "-j", "DROP"],
+            )?;
         }
         Ok(())
     }
@@ -312,7 +333,11 @@ impl FirewallHooks for NetlinkServer {
         let syn_rule = self.tcp_syn_queue_rule();
         let syn_refs: Vec<&str> = syn_rule.iter().map(|arg| arg.as_str()).collect();
         let _ = ipt.delete(TABLE, POSTROUTING, &syn_refs);
-        let _ = ipt.delete(TABLE, POSTROUTING, &["-p", "udp", "--dport", "443", "-j", "DROP"]);
+        let _ = ipt.delete(
+            TABLE,
+            POSTROUTING,
+            &["-p", "udp", "--dport", "443", "-j", "DROP"],
+        );
         if self.cfg.l3_rewrite.ttl {
             let _ = self.nft_cleanup(fw);
         }
@@ -331,23 +356,20 @@ impl NetlinkServer {
         let nft = Nft::new(fw.runner(), table.clone());
         let family = &table.family;
         let name = &table.name;
-        let mut lines: Vec<String> = vec![format!("add table {family} {name}")];
-        if l3.ttl {
-            match ua3f_netfilter::get_lan_device() {
-                Ok(device) => {
-                    lines.push(format!(
-                        "add chain {family} {name} TTL_INGRESS {{ type filter hook ingress device \"{device}\" priority mangle; }}"
-                    ));
-                    lines.push(format!(
-                        "add rule {family} {name} TTL_INGRESS ip ttl set {}",
-                        ingress_ttl(l3.ttl_value)
-                    ));
-                }
-                Err(error) => {
-                    log::warn!("NftSetTTLIngress netfilter.GetLanDevice error={error}");
-                }
-            }
-        }
+        // Go `IptSetTTLIngress` first adds the table, then resolves the LAN
+        // device and returns its error (aborting helper startup) instead of
+        // degrading silently.
+        nft.run_script(&[format!("add table {family} {name}")])?;
+        let device = ua3f_netfilter::get_lan_device_with_runner(fw.runner().as_ref())?;
+        let lines: Vec<String> = vec![
+            format!(
+                "add chain {family} {name} TTL_INGRESS {{ type filter hook ingress device \"{device}\" priority mangle; }}"
+            ),
+            format!(
+                "add rule {family} {name} TTL_INGRESS ip ttl set {}",
+                ingress_ttl(l3.ttl_value)
+            ),
+        ];
         nft.run_script(&lines)
     }
 }
@@ -393,9 +415,21 @@ impl Server for NetlinkServer {
             return Ok(());
         }
         if l3.bpf_offload {
-            return Err(ServerError::Message(
-                "BPF TC offload is not ported yet, please disable l3-rewrite.bpf-offload".to_string(),
-            ));
+            // Go `Start`: the tc offload replaces the whole firewall/NFQUEUE
+            // path and returns immediately after a successful attach.
+            match Tc::new(&l3) {
+                Ok(tc) => {
+                    self.tc = Some(tc);
+                    log::info!("BPF TC initialized successfully");
+                    return Ok(());
+                }
+                Err(error) => {
+                    log::error!(
+                        "initialize BPF TC failed, please try disable BPF offload error={error}"
+                    );
+                    return Err(ServerError::Message(format!("tc.NewTC: {error}")));
+                }
+            }
         }
         self.firewall
             .setup(&self.cfg, self)
@@ -420,6 +454,9 @@ impl Server for NetlinkServer {
     }
 
     fn close(&mut self) -> Result<(), ServerError> {
+        if let Some(mut tc) = self.tc.take() {
+            tc.close();
+        }
         let _ = self.firewall.cleanup(self);
         self.nfq.close();
         Ok(())
@@ -443,7 +480,8 @@ impl Restartable for NetlinkServer {
         // Go `Restart` closes first (firewall cleanup + queue unbind) so the
         // replacement can install its rules and bind its queue cleanly.
         Server::close(self)?;
-        let mut new_server = Self::with_runner(Arc::new(cfg.clone()), self.firewall.runner().clone());
+        let mut new_server =
+            Self::with_runner(Arc::new(cfg.clone()), self.firewall.runner().clone());
         new_server.start()?;
         Ok(Box::new(new_server))
     }
@@ -465,7 +503,62 @@ impl std::fmt::Debug for NetlinkServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ua3f_netfilter::MockRunner;
+    use ua3f_netfilter::{MockRunner, RunOutput};
+
+    fn ok(stdout: &str) -> RunOutput {
+        RunOutput {
+            status: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    fn failed(stderr: &str) -> RunOutput {
+        RunOutput {
+            status: Some(1),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    /// Runner with flow offload enabled, a valid LAN device and configurable
+    /// failures for the ingress TTL transaction / ubus device lookup.
+    fn scripted(ingress_fails: bool, lan_device_ok: bool) -> Arc<MockRunner> {
+        Arc::new(
+            MockRunner::new().with_responder(move |program, args, stdin| {
+                let output = match program {
+                    "nft" => match args.first().map(String::as_str) {
+                        Some("list") => ok("flow add @0"),
+                        Some("-f") => {
+                            let script = stdin.unwrap_or_default();
+                            if ingress_fails && script.contains("TTL_INGRESS") {
+                                failed("ingress chain rejected")
+                            } else {
+                                ok("")
+                            }
+                        }
+                        _ => ok(""),
+                    },
+                    "ubus" => match args.get(1).map(String::as_str) {
+                        Some("network.interface.lan") => ok(r#"{"device":"br-lan"}"#),
+                        Some("network.device") if lan_device_ok => {
+                            ok(r#"{"br-lan":{"type":"bridge","bridge-members":["eth0"]}}"#)
+                        }
+                        _ => failed("Command failed: Not found"),
+                    },
+                    _ => ok(""),
+                };
+                Ok(output)
+            }),
+        )
+    }
+
+    fn nft_scripts(mock: &MockRunner) -> Vec<String> {
+        mock.invocations()
+            .into_iter()
+            .filter_map(|invocation| invocation.stdin)
+            .collect()
+    }
 
     fn tcp_default() -> TcpHeader {
         TcpHeader {
@@ -504,10 +597,15 @@ mod tests {
     fn iptables_setup_installs_ttl_and_queue_rules() {
         let (server, mock) = build();
         let firewall = server.firewall().clone();
-        firewall.setup(&server.base_config(), &server).expect("setup");
+        firewall
+            .setup(&server.base_config(), &server)
+            .expect("setup");
         let lines = mock.command_lines();
-        assert!(lines.contains(&"iptables -t mangle -A POSTROUTING -m mark ! --mark 3217 -j TTL --ttl-set 64".to_string()));
-        assert!(lines.contains(&"iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN SYN -j NFQUEUE --queue-num 10301 --queue-bypass".to_string()));
+        assert!(lines.contains(
+            &"iptables -t mangle -A POSTROUTING -m mark ! --mark 3217 -j TTL --ttl-set 64 --wait"
+                .to_string()
+        ));
+        assert!(lines.contains(&"iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN SYN -j NFQUEUE --queue-num 10301 --queue-bypass --wait".to_string()));
     }
 
     #[test]
@@ -573,12 +671,94 @@ mod tests {
     }
 
     #[test]
-    fn bpf_offload_is_reported_as_unsupported() {
+    fn nft_setup_commits_core_rules_when_ingress_ttl_fails() {
+        let mock = scripted(true, true);
         let mut cfg = Config::default();
-        cfg.l3_rewrite.bpf_offload = true;
         cfg.l3_rewrite.ttl = true;
-        let mut server = NetlinkServer::with_runner(Arc::new(cfg), Arc::new(MockRunner::new()));
-        let error = server.start().expect_err("bpf offload must fail");
-        assert!(error.to_string().contains("BPF TC offload is not ported yet"));
+        cfg.l3_rewrite.ttl_value = 64;
+        let server =
+            NetlinkServer::with_runner_and_backend(Arc::new(cfg), mock.clone(), Some(Backend::Nft));
+        server
+            .firewall()
+            .setup(&server.base_config(), &server)
+            .expect("core transaction must succeed even if ingress TTL fails");
+        let scripts = nft_scripts(&mock);
+        let main = scripts
+            .iter()
+            .position(|script| script.contains("add chain inet UA3F_HELPER TTL {"))
+            .expect("main TTL chain");
+        let ingress = scripts
+            .iter()
+            .position(|script| script.contains("TTL_INGRESS"))
+            .expect("ingress chain");
+        assert!(
+            main < ingress,
+            "main transaction must be applied before ingress: {scripts:?}"
+        );
+    }
+
+    #[test]
+    fn nft_setup_skips_ingress_ttl_when_lan_device_lookup_fails() {
+        let mock = scripted(false, false);
+        let mut cfg = Config::default();
+        cfg.l3_rewrite.ttl = true;
+        let server =
+            NetlinkServer::with_runner_and_backend(Arc::new(cfg), mock.clone(), Some(Backend::Nft));
+        server
+            .firewall()
+            .setup(&server.base_config(), &server)
+            .expect("LAN lookup failure must only warn on nft");
+        let scripts = nft_scripts(&mock);
+        assert!(
+            scripts
+                .iter()
+                .any(|script| script.contains("add table inet UA3F_HELPER")),
+            "core table must still be installed: {scripts:?}"
+        );
+        assert!(
+            !scripts.iter().any(|script| script.contains("TTL_INGRESS")),
+            "ingress chain must be skipped: {scripts:?}"
+        );
+    }
+
+    #[test]
+    fn iptables_setup_aborts_when_lan_device_lookup_fails() {
+        let mock = scripted(false, false);
+        let mut cfg = Config::default();
+        cfg.l3_rewrite.ttl = true;
+        let server =
+            NetlinkServer::with_runner_and_backend(Arc::new(cfg), mock.clone(), Some(Backend::Ipt));
+        let error = server
+            .firewall()
+            .setup(&server.base_config(), &server)
+            .expect_err("Go IptSetTTLIngress returns the GetLanDevice error");
+        assert!(error.to_string().contains("ubus"), "error={error}");
+        let scripts = nft_scripts(&mock);
+        assert!(
+            scripts
+                .iter()
+                .any(|script| script.contains("add table inet UA3F_HELPER")),
+            "Go adds the nft table before resolving the device: {scripts:?}"
+        );
+    }
+
+    #[test]
+    fn iptables_setup_installs_ingress_ttl_after_lan_lookup() {
+        let mock = scripted(false, true);
+        let mut cfg = Config::default();
+        cfg.l3_rewrite.ttl = true;
+        let server =
+            NetlinkServer::with_runner_and_backend(Arc::new(cfg), mock.clone(), Some(Backend::Ipt));
+        server
+            .firewall()
+            .setup(&server.base_config(), &server)
+            .expect("setup");
+        let scripts = nft_scripts(&mock);
+        assert!(
+            scripts
+                .iter()
+                .any(|script| script.contains("TTL_INGRESS") && script.contains("\"eth0\"")),
+            "ingress chain must target the first bridge member: {scripts:?}"
+        );
     }
 }

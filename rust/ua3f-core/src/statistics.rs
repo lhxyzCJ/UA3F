@@ -40,7 +40,11 @@ pub struct RewriteRecord {
 
 impl RewriteRecord {
     /// The record as the Go call sites build it (zero time and count; `Add` fills them).
-    pub fn new(host: impl Into<String>, original_ua: impl Into<String>, mocked_ua: impl Into<String>) -> Self {
+    pub fn new(
+        host: impl Into<String>,
+        original_ua: impl Into<String>,
+        mocked_ua: impl Into<String>,
+    ) -> Self {
         Self {
             last_seen: SystemTime::now(),
             host: host.into(),
@@ -62,7 +66,11 @@ pub struct PassThroughRecord {
 }
 
 impl PassThroughRecord {
-    pub fn new(src_addr: impl Into<String>, dest_addr: impl Into<String>, ua: impl Into<String>) -> Self {
+    pub fn new(
+        src_addr: impl Into<String>,
+        dest_addr: impl Into<String>,
+        ua: impl Into<String>,
+    ) -> Self {
         Self {
             last_seen: SystemTime::now(),
             src_addr: src_addr.into(),
@@ -84,7 +92,11 @@ pub struct ConnectionRecord {
 }
 
 impl ConnectionRecord {
-    pub fn new(protocol: Protocol, src_addr: impl Into<String>, dest_addr: impl Into<String>) -> Self {
+    pub fn new(
+        protocol: Protocol,
+        src_addr: impl Into<String>,
+        dest_addr: impl Into<String>,
+    ) -> Self {
         Self {
             start_time: None,
             protocol,
@@ -124,7 +136,22 @@ impl<T> ListCore<T> {
     }
 
     fn lock_records(&self) -> std::sync::MutexGuard<'_, HashMap<String, T>> {
-        self.records.lock().unwrap_or_else(|error| error.into_inner())
+        self.records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// Writes every dump line, logging (and continuing past) per-line errors like
+/// the Go `fmt.Fprintf` loops in `rewrite.go`/`pass.go`/`conn.go`.
+fn write_dump_lines<W: Write>(writer: &mut W, lines: &[String]) {
+    for line in lines {
+        if let Err(error) = writer.write_all(line.as_bytes()) {
+            log::log_error(
+                "Dump fmt.Fprintf",
+                &[log::Attr::str("error", error.to_string())],
+            );
+        }
     }
 }
 
@@ -132,19 +159,17 @@ fn write_dump(path: &Path, lines: &[String]) {
     let file = match File::create(path) {
         Ok(file) => file,
         Err(error) => {
-            ::log::error!("os.Create error={}", error);
+            log::log_error("os.Create", &[log::Attr::str("error", error.to_string())]);
             return;
         }
     };
     let mut writer = BufWriter::new(file);
-    for line in lines {
-        if let Err(error) = writer.write_all(line.as_bytes()) {
-            ::log::error!("Dump write error={}", error);
-            break;
-        }
-    }
+    write_dump_lines(&mut writer, lines);
     if let Err(error) = writer.flush() {
-        ::log::error!("bufio.Writer.Flush error={}", error);
+        log::log_error(
+            "bufio.Writer.Flush",
+            &[log::Attr::str("error", error.to_string())],
+        );
     }
 }
 
@@ -234,7 +259,9 @@ impl RewriteRecordList {
 
     /// [`Self::cleanup`] with an explicit clock.
     pub fn cleanup_at(&self, now: SystemTime) {
-        let cutoff = now.checked_sub(CLEANUP_INTERVAL).unwrap_or(SystemTime::UNIX_EPOCH);
+        let cutoff = now
+            .checked_sub(CLEANUP_INTERVAL)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         let mut records = self.core.lock_records();
         records.retain(|_, record| !record.last_seen.lt(&cutoff));
     }
@@ -352,7 +379,9 @@ impl PassThroughRecordList {
     }
 
     pub fn cleanup_at(&self, now: SystemTime) {
-        let cutoff = now.checked_sub(CLEANUP_INTERVAL).unwrap_or(SystemTime::UNIX_EPOCH);
+        let cutoff = now
+            .checked_sub(CLEANUP_INTERVAL)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         let mut records = self.core.lock_records();
         records.retain(|_, record| !record.last_seen.lt(&cutoff));
     }
@@ -362,7 +391,8 @@ impl PassThroughRecordList {
     }
 
     pub fn dump_at(&self, _now: SystemTime) {
-        let mut records: Vec<PassThroughRecord> = self.core.lock_records().values().cloned().collect();
+        let mut records: Vec<PassThroughRecord> =
+            self.core.lock_records().values().cloned().collect();
         records.sort_by_key(|record| std::cmp::Reverse(record.count));
         let lines: Vec<String> = records
             .iter()
@@ -381,20 +411,27 @@ impl PassThroughRecordList {
 // ConnectionRecordList
 // ---------------------------------------------------------------------------
 
+/// A connection list event. Add and remove share one channel so the worker
+/// wakes immediately for either, like the Go `select` over both channels.
+enum ConnectionEvent {
+    Add(ConnectionRecord),
+    Remove(ConnectionRecord),
+}
+
 /// `statistics.ConnectionRecordList`.
 pub struct ConnectionRecordList {
     core: ListCore<ConnectionRecord>,
-    remove_sender: SyncSender<ConnectionRecord>,
-    remove_receiver: Mutex<Option<Receiver<ConnectionRecord>>>,
+    event_sender: SyncSender<ConnectionEvent>,
+    event_receiver: Mutex<Option<Receiver<ConnectionEvent>>>,
 }
 
 impl ConnectionRecordList {
     pub fn new(dump_file: impl Into<PathBuf>) -> Self {
-        let (remove_sender, remove_receiver) = sync_channel(CHANNEL_CAPACITY);
+        let (event_sender, event_receiver) = sync_channel(CHANNEL_CAPACITY);
         Self {
             core: ListCore::new(dump_file),
-            remove_sender,
-            remove_receiver: Mutex::new(Some(remove_receiver)),
+            event_sender,
+            event_receiver: Mutex::new(Some(event_receiver)),
         }
     }
 
@@ -402,14 +439,21 @@ impl ConnectionRecordList {
         &self.core.dump_file
     }
 
+    /// Queues an add through the worker channel (`Recorder.AddRecord`).
+    pub fn queue_add(&self, record: ConnectionRecord) {
+        let _ = self.event_sender.try_send(ConnectionEvent::Add(record));
+    }
+
+    /// Queues a remove through the worker channel (`Recorder.RemoveRecord`).
+    pub fn queue_remove(&self, record: ConnectionRecord) {
+        let _ = self.event_sender.try_send(ConnectionEvent::Remove(record));
+    }
+
     pub fn run(self: &Arc<Self>) {
         if self.core.started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(receiver) = self.core.receiver.lock().unwrap().take() else {
-            return;
-        };
-        let Some(remove_receiver) = self.remove_receiver.lock().unwrap().take() else {
+        let Some(event_receiver) = self.event_receiver.lock().unwrap().take() else {
             return;
         };
         let list = Arc::clone(self);
@@ -420,13 +464,11 @@ impl ConnectionRecordList {
                 let wait = next_dump
                     .min(next_cleanup)
                     .saturating_duration_since(Instant::now());
-                match receiver.recv_timeout(wait) {
-                    Ok(record) => list.add(record),
+                match event_receiver.recv_timeout(wait) {
+                    Ok(ConnectionEvent::Add(record)) => list.add(record),
+                    Ok(ConnectionEvent::Remove(record)) => list.remove(&record),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
-                }
-                while let Ok(record) = remove_receiver.try_recv() {
-                    list.remove(&record);
                 }
                 let now = Instant::now();
                 if now >= next_dump {
@@ -476,7 +518,9 @@ impl ConnectionRecordList {
     }
 
     pub fn cleanup_at(&self, now: SystemTime) {
-        let cutoff = now.checked_sub(CLEANUP_INTERVAL).unwrap_or(SystemTime::UNIX_EPOCH);
+        let cutoff = now
+            .checked_sub(CLEANUP_INTERVAL)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         let mut records = self.core.lock_records();
         records.retain(|_, record| {
             record
@@ -492,7 +536,8 @@ impl ConnectionRecordList {
 
     /// `ConnectionRecordList.Dump`: newest first, with the connection age in seconds.
     pub fn dump_at(&self, now: SystemTime) {
-        let mut records: Vec<ConnectionRecord> = self.core.lock_records().values().cloned().collect();
+        let mut records: Vec<ConnectionRecord> =
+            self.core.lock_records().values().cloned().collect();
         records.sort_by(|left, right| {
             right
                 .start_time
@@ -556,9 +601,9 @@ impl Recorder {
             pass_through_record_list: Arc::new(PassThroughRecordList::new(
                 log::get_stats_file_path("pass_stats"),
             )),
-            connection_record_list: Arc::new(ConnectionRecordList::new(
-                log::get_stats_file_path("conn_stats"),
-            )),
+            connection_record_list: Arc::new(ConnectionRecordList::new(log::get_stats_file_path(
+                "conn_stats",
+            ))),
             started: AtomicBool::new(false),
         }
     }
@@ -583,7 +628,7 @@ impl Recorder {
                 let _ = self.pass_through_record_list.core.sender.try_send(record);
             }
             Record::Connection(record) => {
-                let _ = self.connection_record_list.core.sender.try_send(record);
+                self.connection_record_list.queue_add(record);
             }
         }
     }
@@ -592,8 +637,49 @@ impl Recorder {
     pub fn remove_record(&self, record: RemoveRecord) {
         match record {
             RemoveRecord::Connection(record) => {
-                let _ = self.connection_record_list.remove_sender.try_send(record);
+                self.connection_record_list.queue_remove(record);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_dump_lines;
+    use std::io::{self, Write};
+
+    struct FailFirstWrite {
+        calls: usize,
+        written: Vec<u8>,
+    }
+
+    impl Write for FailFirstWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 1 {
+                Err(io::Error::other("first line failed"))
+            } else {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn per_line_write_errors_do_not_stop_remaining_lines() {
+        let mut writer = FailFirstWrite {
+            calls: 0,
+            written: Vec::new(),
+        };
+        let lines = vec!["first\n".to_string(), "second\n".to_string()];
+
+        write_dump_lines(&mut writer, &lines);
+
+        assert_eq!(writer.calls, 2, "every line must be attempted");
+        assert_eq!(writer.written, b"second\n");
     }
 }

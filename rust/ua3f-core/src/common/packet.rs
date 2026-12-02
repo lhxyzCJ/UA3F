@@ -7,6 +7,15 @@ use thiserror::Error;
 
 use super::wire::{self, Ipv4Header, Ipv6Header, TcpHeader, WireError};
 
+/// IPv6 next-header value for Hop-by-Hop options.
+const PROTO_HOP_BY_HOP: u8 = 0;
+/// IPv6 Hop-by-Hop Jumbo Payload option type (RFC 2675).
+const IPV6_HOP_BY_HOP_JUMBO: u8 = 0xC2;
+/// IPv4 `More Fragments` flag in the raw flags/fragment field.
+const IPV4_MORE_FRAGMENTS: u16 = 0x2000;
+/// IPv4 fragment-offset mask in the raw flags/fragment field.
+const IPV4_FRAGMENT_OFFSET: u16 = 0x1FFF;
+
 /// Netfilter queue attribute subset UA3F needs (`nfq.Attribute`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NfAttribute {
@@ -46,6 +55,248 @@ pub enum PacketError {
 
     #[error(transparent)]
     Wire(#[from] WireError),
+}
+
+/// A zero-value TCP layer, used when the packet has no decodable TCP segment
+/// (gopacket leaves the pre-allocated layer untouched with
+/// `IgnoreUnsupported`).
+pub(crate) fn zero_tcp_header() -> TcpHeader {
+    TcpHeader {
+        src_port: 0,
+        dst_port: 0,
+        seq: 0,
+        ack: 0,
+        data_offset: 0,
+        ns: false,
+        flags: 0,
+        window: 0,
+        checksum: 0,
+        urgent: 0,
+        options: Vec::new(),
+    }
+}
+
+/// The decoded network layer shared by [`Packet`] and [`Frame`].
+pub(crate) struct IpLayer {
+    pub(crate) ipv4: Option<Ipv4Header>,
+    pub(crate) ipv6: Option<Ipv6Header>,
+    pub(crate) is_ipv6: bool,
+    pub(crate) src_ip: IpAddr,
+    pub(crate) dst_ip: IpAddr,
+    /// Offset of the transport header from the start of the IP packet.
+    pub(crate) transport_offset: usize,
+    /// End of the IP payload: the declared IP length capped at the available
+    /// bytes (so Ethernet padding and trailing bytes are excluded).
+    pub(crate) payload_end: usize,
+    /// Next header after consuming an IPv6 Hop-by-Hop extension.
+    pub(crate) next_header: u8,
+    /// IPv4 packet with `MF` set or a non-zero fragment offset.
+    pub(crate) fragmented: bool,
+}
+
+/// Decodes the IPv4/IPv6 header and any IPv6 Hop-by-Hop extension.
+///
+/// This mirrors the parts of gopacket's decoders that determine the transport
+/// offset and the end of the IP payload. Malformed headers are errors (like
+/// gopacket without `IgnoreUnsupported`), while non-TCP next headers are left
+/// to the caller.
+pub(crate) fn decode_ip_layer(data: &[u8]) -> Result<IpLayer, PacketError> {
+    if data.is_empty() {
+        return Err(PacketError::Empty);
+    }
+
+    let version = (data[0] >> 4) & 0x0F;
+    match version {
+        4 => {
+            let ipv4 = Ipv4Header::parse(data)?;
+            validate_ipv4_options(&ipv4.options)?;
+
+            // gopacket treats a zero total length (TSO) as the available size.
+            let total_length = if ipv4.total_length == 0 {
+                data.len()
+            } else {
+                ipv4.total_length as usize
+            };
+            if total_length < Ipv4Header::MIN_LEN {
+                return Err(WireError::InvalidHeaderLength(total_length).into());
+            }
+            if ipv4.header_len() > total_length {
+                return Err(WireError::InvalidHeaderLength(ipv4.header_len()).into());
+            }
+
+            let payload_end = total_length.min(data.len());
+            let fragmented = ipv4.flags_fragment & IPV4_MORE_FRAGMENTS != 0
+                || ipv4.flags_fragment & IPV4_FRAGMENT_OFFSET != 0;
+            Ok(IpLayer {
+                src_ip: IpAddr::V4(ipv4.src),
+                dst_ip: IpAddr::V4(ipv4.dst),
+                transport_offset: ipv4.header_len(),
+                next_header: ipv4.protocol,
+                ipv4: Some(ipv4),
+                ipv6: None,
+                is_ipv6: false,
+                payload_end,
+                fragmented,
+            })
+        }
+        6 => {
+            let ipv6 = Ipv6Header::parse(data)?;
+            let mut next_header = ipv6.next_header;
+            let mut transport_offset = Ipv6Header::LEN;
+            let mut payload_end = Ipv6Header::LEN + ipv6.payload_length as usize;
+
+            if next_header == PROTO_HOP_BY_HOP {
+                let hop_by_hop = parse_hop_by_hop(&data[Ipv6Header::LEN..])?;
+                transport_offset += hop_by_hop.actual_length;
+                next_header = hop_by_hop.next_header;
+
+                if ipv6.payload_length != 0
+                    && (ipv6.payload_length as usize) < hop_by_hop.actual_length
+                {
+                    return Err(WireError::InvalidHeaderLength(ipv6.payload_length as usize).into());
+                }
+
+                match (ipv6.payload_length, hop_by_hop.jumbo_length) {
+                    (0, Some(jumbo_length)) => {
+                        payload_end = Ipv6Header::LEN + jumbo_length as usize;
+                    }
+                    (0, None) => {
+                        return Err(WireError::InvalidHeaderLength(0).into());
+                    }
+                    (_, Some(_)) => {
+                        return Err(
+                            WireError::InvalidHeaderLength(ipv6.payload_length as usize).into()
+                        );
+                    }
+                    (length, None) => {
+                        // The IPv6 payload length includes the Hop-by-Hop
+                        // header itself (RFC 8200), so it covers the whole
+                        // declared payload.
+                        payload_end = Ipv6Header::LEN + length as usize;
+                    }
+                }
+            } else if ipv6.payload_length == 0 {
+                return Err(WireError::InvalidHeaderLength(0).into());
+            }
+
+            Ok(IpLayer {
+                src_ip: IpAddr::V6(ipv6.src),
+                dst_ip: IpAddr::V6(ipv6.dst),
+                transport_offset,
+                next_header,
+                ipv4: None,
+                ipv6: Some(ipv6),
+                is_ipv6: true,
+                payload_end: payload_end.min(data.len()),
+                fragmented: false,
+            })
+        }
+        other => Err(PacketError::Wire(WireError::UnsupportedVersion(other))),
+    }
+}
+
+/// Validates IPv4 options the way gopacket's `IPv4.DecodeFromBytes` does.
+fn validate_ipv4_options(mut data: &[u8]) -> Result<(), PacketError> {
+    while !data.is_empty() {
+        match data[0] {
+            0 => return Ok(()),
+            1 => data = &data[1..],
+            _ => {
+                if data.len() < 2 {
+                    return Err(WireError::TooShort {
+                        need: 2,
+                        have: data.len(),
+                    }
+                    .into());
+                }
+                let option_length = data[1] as usize;
+                if option_length <= 2 {
+                    return Err(WireError::InvalidHeaderLength(option_length).into());
+                }
+                if option_length > data.len() {
+                    return Err(WireError::TooShort {
+                        need: option_length,
+                        have: data.len(),
+                    }
+                    .into());
+                }
+                data = &data[option_length..];
+            }
+        }
+    }
+    Ok(())
+}
+
+struct HopByHop {
+    actual_length: usize,
+    next_header: u8,
+    jumbo_length: Option<u32>,
+}
+
+/// Decodes an IPv6 Hop-by-Hop header, including the RFC 2675 jumbo option.
+fn parse_hop_by_hop(data: &[u8]) -> Result<HopByHop, PacketError> {
+    if data.len() < 2 {
+        return Err(WireError::TooShort {
+            need: 2,
+            have: data.len(),
+        }
+        .into());
+    }
+    let actual_length = (data[1] as usize + 1) * 8;
+    if data.len() < actual_length {
+        return Err(WireError::TooShort {
+            need: actual_length,
+            have: data.len(),
+        }
+        .into());
+    }
+
+    let mut jumbo_length = None;
+    let mut offset = 2;
+    while offset < actual_length {
+        if data[offset] == 0 {
+            offset += 1;
+            continue;
+        }
+        if offset + 2 > data.len() {
+            return Err(WireError::TooShort {
+                need: offset + 2,
+                have: data.len(),
+            }
+            .into());
+        }
+        let option_length = data[offset + 1] as usize;
+        let actual_option_length = option_length + 2;
+        if offset + actual_option_length > data.len() {
+            return Err(WireError::TooShort {
+                need: offset + actual_option_length,
+                have: data.len(),
+            }
+            .into());
+        }
+        if data[offset] == IPV6_HOP_BY_HOP_JUMBO {
+            if option_length != 4 {
+                return Err(WireError::InvalidHeaderLength(option_length).into());
+            }
+            let length = u32::from_be_bytes([
+                data[offset + 2],
+                data[offset + 3],
+                data[offset + 4],
+                data[offset + 5],
+            ]);
+            if length <= u32::from(u16::MAX) {
+                return Err(WireError::InvalidHeaderLength(length as usize).into());
+            }
+            jumbo_length = Some(length);
+        }
+        offset += actual_option_length;
+    }
+
+    Ok(HopByHop {
+        actual_length,
+        next_header: data[0],
+        jumbo_length,
+    })
 }
 
 /// Conntrack attribute type for the mark (`CTA_MARK`).
@@ -98,76 +349,40 @@ pub struct Packet {
 
 impl Packet {
     /// Decodes a raw IP packet (`NewPacket`).
+    ///
+    /// Like gopacket's `DecodingLayerParser` with `IgnoreUnsupported = true`,
+    /// non-TCP packets and unsupported IPv6 extension headers succeed with a
+    /// zero-value TCP layer; the caller can still inspect the IP layer and run
+    /// the mark/cache logic. Malformed headers remain errors.
     pub fn new(attribute: NfAttribute) -> Result<Self, PacketError> {
         let data = &attribute.payload;
-        if data.is_empty() {
-            return Err(PacketError::Empty);
+        let ip = decode_ip_layer(data)?;
+
+        let mut tcp = zero_tcp_header();
+        let mut payload = Vec::new();
+        if ip.next_header == wire::PROTO_TCP
+            && !ip.fragmented
+            && ip.transport_offset < ip.payload_end
+        {
+            tcp = TcpHeader::parse(&data[ip.transport_offset..ip.payload_end])?;
+            let payload_offset = ip.transport_offset + tcp.header_len();
+            if payload_offset <= ip.payload_end {
+                payload = data[payload_offset..ip.payload_end].to_vec();
+            }
         }
 
-        let version = (data[0] >> 4) & 0x0F;
-        let (ipv4, ipv6, tcp_offset, is_ipv6, src_ip, dst_ip) = match version {
-            4 => {
-                let ipv4 = Ipv4Header::parse(data)?;
-                if ipv4.protocol != wire::PROTO_TCP {
-                    return Err(PacketError::Wire(WireError::UnsupportedProtocol(
-                        ipv4.protocol,
-                    )));
-                }
-                let tcp_offset = ipv4.header_len();
-                (
-                    Some(ipv4.clone()),
-                    None,
-                    tcp_offset,
-                    false,
-                    IpAddr::V4(ipv4.src),
-                    IpAddr::V4(ipv4.dst),
-                )
-            }
-            6 => {
-                let ipv6 = Ipv6Header::parse(data)?;
-                if ipv6.next_header != wire::PROTO_TCP {
-                    return Err(PacketError::Wire(WireError::UnsupportedProtocol(
-                        ipv6.next_header,
-                    )));
-                }
-                (
-                    None,
-                    Some(ipv6.clone()),
-                    Ipv6Header::LEN,
-                    true,
-                    IpAddr::V6(ipv6.src),
-                    IpAddr::V6(ipv6.dst),
-                )
-            }
-            other => return Err(PacketError::Wire(WireError::UnsupportedVersion(other))),
-        };
-
-        if tcp_offset > data.len() {
-            return Err(PacketError::Wire(WireError::TooShort {
-                need: tcp_offset,
-                have: data.len(),
-            }));
-        }
-        let tcp = TcpHeader::parse(&data[tcp_offset..])?;
-        let payload_offset = tcp_offset + tcp.header_len();
-        let payload = if payload_offset <= data.len() {
-            data[payload_offset..].to_vec()
-        } else {
-            Vec::new()
-        };
-
-        let src_addr = format!("{}:{}", src_ip, tcp.src_port);
-        let dst_addr = format!("{}:{}", dst_ip, tcp.dst_port);
+        let src_addr = format!("{}:{}", ip.src_ip, tcp.src_port);
+        let dst_addr = format!("{}:{}", ip.dst_ip, tcp.dst_port);
 
         Ok(Self {
             attribute,
-            ipv4,
-            ipv6,
+            ipv4: ip.ipv4,
+            ipv6: ip.ipv6,
             tcp,
             src_addr,
             dst_addr,
-            dst_ip,
-            is_ipv6,
+            dst_ip: ip.dst_ip,
+            is_ipv6: ip.is_ipv6,
             payload,
         })
     }
@@ -175,7 +390,12 @@ impl Packet {
     /// Serializes the packet back to bytes (`Serialize`), fixing lengths and
     /// checksums.
     pub fn serialize(&self) -> Result<Vec<u8>, WireError> {
-        wire::encode_ip_tcp(self.ipv4.as_ref(), self.ipv6.as_ref(), &self.tcp, &self.payload)
+        wire::encode_ip_tcp(
+            self.ipv4.as_ref(),
+            self.ipv6.as_ref(),
+            &self.tcp,
+            &self.payload,
+        )
     }
 
     /// Serializes the packet after dropping the first half of the TCP payload

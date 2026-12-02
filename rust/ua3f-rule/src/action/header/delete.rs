@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use http::header::HeaderName;
+use ua3f_core::common::metadata::header_value_to_string;
 use ua3f_core::common::{Action, ActionType, BoxError, Direction, Metadata};
 use ua3f_core::log::log_info_with_addr;
 use ua3f_core::statistics::{Record, Recorder, RewriteRecord};
@@ -47,18 +48,16 @@ impl Action for Delete {
                 .ok_or(ActionError::RequestNil)?
                 .headers
                 .get(&name)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_string(),
+                .map(header_value_to_string)
+                .unwrap_or_default(),
             Direction::Response => metadata
                 .response
                 .as_ref()
                 .ok_or(ActionError::ResponseNil)?
                 .headers
                 .get(&name)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_string(),
+                .map(header_value_to_string)
+                .unwrap_or_default(),
             Direction::Dual => String::new(),
         };
 

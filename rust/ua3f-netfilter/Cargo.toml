@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 ua3f-core = { path = "../ua3f-core" }
+aya.workspace = true
 log.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true

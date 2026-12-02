@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use http::{HeaderValue, Method};
 use ua3f_core::common::connlink::ConnWriter;
 use ua3f_core::common::wire::{encode_ip_tcp, Ipv4Header, TcpHeader};
-use ua3f_core::common::{ActionType, ConnLink, HttpRequest, Metadata, NfAttribute, Packet, Rewriter};
+use ua3f_core::common::{
+    ActionType, ConnLink, HttpRequest, Metadata, NfAttribute, Packet, Rewriter,
+};
 use ua3f_core::config::{Config, RewriteMode, Rule as RuleConfig, ServerMode};
 use ua3f_rewrite::rewrite::new_rewriter;
 
@@ -82,12 +84,10 @@ fn direct_rewriter_leaves_the_request_untouched() {
     };
     let rewriter = new_rewriter(&cfg, None).unwrap();
     let mut metadata = make_metadata(Method::GET, "http://example.com/");
-    metadata
-        .request
-        .as_mut()
-        .unwrap()
-        .headers
-        .insert(http::header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0"));
+    metadata.request.as_mut().unwrap().headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_static("Mozilla/5.0"),
+    );
 
     let decision = rewriter.rewrite_request(&mut metadata);
 
@@ -111,12 +111,10 @@ fn global_rewriter_rewrites_matching_user_agents() {
     let rewriter = new_rewriter(&cfg, None).unwrap();
 
     let mut metadata = make_metadata(Method::GET, "http://example.com/");
-    metadata
-        .request
-        .as_mut()
-        .unwrap()
-        .headers
-        .insert(http::header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0"));
+    metadata.request.as_mut().unwrap().headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_static("Mozilla/5.0"),
+    );
     let decision = rewriter.rewrite_request(&mut metadata);
     assert_eq!(user_agent(&metadata), "curl/8.0");
     assert!(!decision.need_cache);
@@ -127,12 +125,10 @@ fn global_rewriter_rewrites_matching_user_agents() {
 
     // Whitelisted User-Agents are kept and cached.
     let mut metadata = make_metadata(Method::GET, "http://example.com/");
-    metadata
-        .request
-        .as_mut()
-        .unwrap()
-        .headers
-        .insert(http::header::USER_AGENT, HeaderValue::from_static("Go-http-client/1.1"));
+    metadata.request.as_mut().unwrap().headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_static("Go-http-client/1.1"),
+    );
     let decision = rewriter.rewrite_request(&mut metadata);
     assert_eq!(user_agent(&metadata), "Go-http-client/1.1");
     assert!(decision.need_cache);
@@ -151,12 +147,10 @@ fn global_rewriter_rewrites_matching_user_agents() {
 
     // Non-matching User-Agents are kept.
     let mut metadata = make_metadata(Method::GET, "http://example.com/");
-    metadata
-        .request
-        .as_mut()
-        .unwrap()
-        .headers
-        .insert(http::header::USER_AGENT, HeaderValue::from_static("Chrome/1.0"));
+    metadata.request.as_mut().unwrap().headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_static("Chrome/1.0"),
+    );
     let decision = rewriter.rewrite_request(&mut metadata);
     assert_eq!(user_agent(&metadata), "Chrome/1.0");
     assert_eq!(
@@ -195,16 +189,78 @@ fn global_rewriter_supports_partial_replacement() {
     };
     let rewriter = new_rewriter(&cfg, None).unwrap();
     let mut metadata = make_metadata(Method::GET, "http://example.com/");
-    metadata
-        .request
-        .as_mut()
-        .unwrap()
-        .headers
-        .insert(http::header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0"));
+    metadata.request.as_mut().unwrap().headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_static("Mozilla/5.0"),
+    );
 
     rewriter.rewrite_request(&mut metadata);
 
     assert_eq!(user_agent(&metadata), "UA5.0");
+}
+
+#[test]
+fn global_rewriter_handles_non_ascii_user_agents() {
+    let cfg = Config {
+        rewrite_mode: RewriteMode::Global,
+        user_agent: "淘宝".to_string(),
+        user_agent_regex: "微信".to_string(),
+        user_agent_partial_replace: true,
+        ..Config::default()
+    };
+    let rewriter = new_rewriter(&cfg, None).unwrap();
+
+    let mut metadata = make_metadata(Method::GET, "http://example.com/");
+    metadata.request.as_mut().unwrap().headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_bytes("微信/8.0".as_bytes()).unwrap(),
+    );
+
+    let decision = rewriter.rewrite_request(&mut metadata);
+
+    assert_eq!(
+        decision.action.as_ref().unwrap().action_type(),
+        ActionType::ReplaceRegex
+    );
+    assert_eq!(
+        metadata.request.as_ref().unwrap().headers[http::header::USER_AGENT].as_bytes(),
+        "淘宝/8.0".as_bytes()
+    );
+}
+
+#[test]
+fn body_stage_errors_honor_the_action_continue_flag() {
+    // Rule 1 is a response-body REPLACE-REGEX; with no response it errors.
+    // Rule 2 is a response-body REJECT that must still run when rule 1 has
+    // `continue: true` (Go returns `(r.contine, err)` from the action).
+    for (contine, expected) in [(true, ActionType::Reject), (false, ActionType::Direct)] {
+        let mut cfg = Config {
+            rewrite_mode: RewriteMode::Rule,
+            ..Config::default()
+        };
+
+        let mut failing = rule_request("FINAL", "REPLACE-REGEX");
+        failing.rewrite_direction = "RESPONSE".to_string();
+        failing.rewrite_regex = "x".to_string();
+        failing.rewrite_value = "y".to_string();
+        failing.continue_ = contine;
+
+        let mut reject = rule_request("FINAL", "REJECT");
+        reject.rewrite_direction = "RESPONSE".to_string();
+
+        cfg.body_rules = vec![failing, reject];
+
+        let rewriter = new_rewriter(&cfg, None).unwrap();
+        let mut metadata = make_metadata(Method::GET, "http://example.com/");
+        // A request but no response: the body action returns "response is nil".
+        let decision = rewriter.rewrite_response(&mut metadata);
+
+        assert_eq!(
+            decision.action.as_ref().unwrap().action_type(),
+            expected,
+            "continue={contine}"
+        );
+    }
 }
 
 #[test]
@@ -582,9 +638,8 @@ fn packet_rewriter(partial_replace: bool) -> Arc<dyn Rewriter> {
 #[test]
 fn packet_rewriter_replaces_the_user_agent_in_place() {
     let rewriter = packet_rewriter(false);
-    let mut metadata = packet_metadata(
-        b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\n",
-    );
+    let mut metadata =
+        packet_metadata(b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\n");
 
     let decision = rewriter.rewrite_request(&mut metadata);
 
@@ -612,7 +667,8 @@ fn packet_rewriter_skips_valve_steam_user_agents() {
 fn packet_rewriter_reports_unterminated_and_missing_user_agents() {
     let rewriter = packet_rewriter(false);
 
-    let mut metadata = packet_metadata(b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0");
+    let mut metadata =
+        packet_metadata(b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0");
     let decision = rewriter.rewrite_request(&mut metadata);
     assert!(decision.has_ua);
     assert!(!decision.modified);
@@ -634,9 +690,8 @@ fn packet_rewriter_supports_partial_replacement() {
         ..Config::default()
     };
     let rewriter = new_rewriter(&cfg, None).unwrap();
-    let mut metadata = packet_metadata(
-        b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\n",
-    );
+    let mut metadata =
+        packet_metadata(b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\n");
 
     let decision = rewriter.rewrite_request(&mut metadata);
 
@@ -645,11 +700,61 @@ fn packet_rewriter_supports_partial_replacement() {
 }
 
 #[test]
+fn packet_rewriter_partial_replacement_maps_each_invalid_utf8_byte() {
+    let cfg = Config {
+        server_mode: ServerMode::Nfqueue,
+        rewrite_mode: RewriteMode::Global,
+        user_agent: "C".to_string(),
+        user_agent_regex: "AB".to_string(),
+        user_agent_partial_replace: true,
+        ..Config::default()
+    };
+    let rewriter = new_rewriter(&cfg, None).unwrap();
+    // Go sees `[]rune(string(e2 82 41 42))` as U+FFFD U+FFFD A B, so replacing
+    // AB with C yields U+FFFD U+FFFD C (7 bytes), truncated back to the
+    // original 4-byte slot: ef bf bd ef.
+    let mut metadata =
+        packet_metadata(b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: \xe2\x82AB\r\n\r\n");
+
+    let decision = rewriter.rewrite_request(&mut metadata);
+
+    assert!(decision.modified);
+    let payload = &metadata.packet.as_ref().unwrap().payload;
+    let expected = b"User-Agent: \xef\xbf\xbd\xef";
+    assert!(
+        payload
+            .windows(expected.len())
+            .any(|window| window == expected),
+        "payload={payload:?}"
+    );
+}
+
+#[test]
+fn packet_rewriter_keeps_raw_bytes_when_partial_regex_does_not_match() {
+    let cfg = Config {
+        server_mode: ServerMode::Nfqueue,
+        rewrite_mode: RewriteMode::Global,
+        user_agent: "C".to_string(),
+        user_agent_regex: "XYZ".to_string(),
+        user_agent_partial_replace: true,
+        ..Config::default()
+    };
+    let rewriter = new_rewriter(&cfg, None).unwrap();
+    let original = b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: \xe2\x82AB\r\n\r\n";
+    let mut metadata = packet_metadata(original);
+
+    let decision = rewriter.rewrite_request(&mut metadata);
+
+    assert!(decision.has_ua);
+    assert!(!decision.modified);
+    assert_eq!(metadata.packet.as_ref().unwrap().payload, original);
+}
+
+#[test]
 fn packet_rewriter_matches_the_tag_case_insensitively() {
     let rewriter = packet_rewriter(false);
-    let mut metadata = packet_metadata(
-        b"GET / HTTP/1.1\r\nHost: example.com\r\nuser-agent: mozilla/5.0\r\n\r\n",
-    );
+    let mut metadata =
+        packet_metadata(b"GET / HTTP/1.1\r\nHost: example.com\r\nuser-agent: mozilla/5.0\r\n\r\n");
 
     let decision = rewriter.rewrite_request(&mut metadata);
 
@@ -665,9 +770,8 @@ fn packet_rewriter_respects_direct_mode_and_missing_packets() {
         ..Config::default()
     };
     let rewriter = new_rewriter(&direct, None).unwrap();
-    let mut metadata = packet_metadata(
-        b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\n",
-    );
+    let mut metadata =
+        packet_metadata(b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\n");
     let decision = rewriter.rewrite_request(&mut metadata);
     assert!(!decision.modified);
 

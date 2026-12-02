@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use ua3f_core::common::metadata::header_value_to_string;
 use ua3f_core::common::{Action, ActionTarget, Metadata, Rule, RuleType};
 use ua3f_core::config;
 use ua3f_core::statistics::Recorder;
@@ -50,9 +51,9 @@ impl Rule for HeaderRegex {
         let header = request
             .headers
             .get(self.header.as_str())
-            .and_then(|value| value.to_str().ok())
+            .map(header_value_to_string)
             .unwrap_or_default();
-        regex.is_match(header).unwrap_or(false)
+        regex.is_match(&header).unwrap_or(false)
     }
 
     fn action(&self) -> Arc<dyn Action> {

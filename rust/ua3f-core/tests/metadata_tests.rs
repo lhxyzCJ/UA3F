@@ -6,7 +6,7 @@ use http::{HeaderValue, Method, StatusCode};
 use ua3f_core::common::connlink::ConnLink;
 use ua3f_core::common::metadata::HttpResponse;
 use ua3f_core::common::wire::{self, Ipv4Header, TcpHeader};
-use ua3f_core::common::{decode_body, encode_body, HttpRequest, Metadata, Packet, NfAttribute};
+use ua3f_core::common::{decode_body, encode_body, HttpRequest, Metadata, NfAttribute, Packet};
 use ua3f_core::sniff::Protocol;
 
 fn request(uri: &str, host: &str) -> HttpRequest {
@@ -99,9 +99,25 @@ fn test_metadata_https_request() {
 #[test]
 fn test_metadata_explicit_port() {
     let metadata = metadata_with_request("http://example.com:8080/x", "example.com:8080");
-    assert_eq!(metadata.dest_port(), "8080");
+    // Go's `Metadata.DestPort` returns "" when the URL has an explicit port.
+    assert_eq!(metadata.dest_port(), "");
     assert_eq!(metadata.dest_addr(), "example.com:8080");
     assert_eq!(metadata.host(), "example.com");
+}
+
+#[test]
+fn test_metadata_dest_port_conn_link_wins_even_when_empty() {
+    let mut link = conn_link();
+    // RPort is derived from the remote socket address, not `r_addr`.
+    link.r_remote = None;
+    let mut metadata = metadata_with_request("http://example.com:8080/x", "example.com:8080");
+    metadata.conn_link = Some(Arc::new(link));
+    assert_eq!(metadata.dest_port(), "");
+
+    let mut link = conn_link();
+    link.r_remote = Some("1.2.3.4:8443".parse().unwrap());
+    metadata.conn_link = Some(Arc::new(link));
+    assert_eq!(metadata.dest_port(), "8443");
 }
 
 #[test]
@@ -134,14 +150,18 @@ fn test_metadata_src_addr_precedence() {
     assert_eq!(metadata.src_addr(), "10.0.0.9:1111");
 
     let mut packet_metadata = Metadata::new();
-    packet_metadata.packet = Some(Box::new(Packet::new(NfAttribute::new(packet_bytes())).unwrap()));
+    packet_metadata.packet = Some(Box::new(
+        Packet::new(NfAttribute::new(packet_bytes())).unwrap(),
+    ));
     assert_eq!(packet_metadata.src_addr(), "10.0.0.1:12345");
 }
 
 #[test]
 fn test_metadata_packet_dest_addr() {
     let mut metadata = Metadata::new();
-    metadata.packet = Some(Box::new(Packet::new(NfAttribute::new(packet_bytes())).unwrap()));
+    metadata.packet = Some(Box::new(
+        Packet::new(NfAttribute::new(packet_bytes())).unwrap(),
+    ));
     assert_eq!(metadata.dest_addr(), "10.0.0.2:443");
 }
 
@@ -194,7 +214,9 @@ fn test_metadata_request_body_gzip_roundtrip() {
             .unwrap(),
         encoded_len.to_string()
     );
-    assert!(!request.headers.contains_key(http::header::TRANSFER_ENCODING));
+    assert!(!request
+        .headers
+        .contains_key(http::header::TRANSFER_ENCODING));
 }
 
 #[test]

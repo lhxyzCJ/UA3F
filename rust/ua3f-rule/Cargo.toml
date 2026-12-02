@@ -12,7 +12,14 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 fancy-regex = "0.16"
+flate2.workspace = true
 ureq.workspace = true
+# Keep gzip decoding under our control: Go only decompresses when its
+# transport added Accept-Encoding itself (see action/redirect/client.rs).
+ureq3 = { package = "ureq", version = "3", default-features = false, features = ["rustls"] }
+url = "2"
+rustls-native-certs = "0.8"
+socket2.workspace = true
 log.workspace = true
 
 [dev-dependencies]

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use ua3f_core::common::metadata::go_string_from_bytes;
 use ua3f_core::common::{Action, ActionType, BoxError, Direction, Metadata};
 use ua3f_core::statistics::Recorder;
 
@@ -67,26 +68,36 @@ impl Action for ReplaceRegex {
             Direction::Dual => None,
         };
 
-        let body_str = match body {
-            Some(body) => String::from_utf8_lossy(&body).into_owned(),
-            None => String::new(),
-        };
+        // Go keeps the body bytes and only converts them to a string view for
+        // the regex. regexp2 decodes the input to `[]rune`, mapping each
+        // invalid byte to `U+FFFD`; when there is no match it returns the
+        // original string, so the original bytes must be written back
+        // unchanged instead of the lossy view.
+        let original = body.unwrap_or_default();
+        let body_str = go_string_from_bytes(&original);
 
-        // Go falls back to the original body when the replacement fails.
-        let replace_value = match replace_all(&self.replace_regex, &body_str, &self.replace_value) {
-            Ok(value) => value,
-            Err(error) => {
-                log::error!("r.replaceRegex.Replace error={error}");
-                body_str.clone()
+        // A match error is treated like a regexp2 `Replace` error: fall through
+        // to the replacement attempt, whose error path restores the original.
+        let matched = self.replace_regex.is_match(&body_str).unwrap_or(true);
+
+        let replace_value = if matched {
+            match replace_all(&self.replace_regex, &body_str, &self.replace_value) {
+                Ok(value) => value.into_bytes(),
+                Err(error) => {
+                    log::error!("r.replaceRegex.Replace error={error}");
+                    original.clone()
+                }
             }
+        } else {
+            original.clone()
         };
 
         match self.direction {
             Direction::Request => {
-                metadata.update_request_body(replace_value.into_bytes(), true);
+                metadata.update_request_body(replace_value, true);
             }
             Direction::Response => {
-                metadata.update_response_body(replace_value.into_bytes(), true);
+                metadata.update_response_body(replace_value, true);
             }
             Direction::Dual => {}
         }
@@ -96,6 +107,10 @@ impl Action for ReplaceRegex {
 
     fn direction(&self) -> Direction {
         self.direction
+    }
+
+    fn continue_on_error(&self) -> bool {
+        self.contine
     }
 
     fn to_json(&self) -> serde_json::Value {

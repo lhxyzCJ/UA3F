@@ -14,15 +14,34 @@ pub const IPT_RULE_IGNORE_BR_LAN: &[&str] = &["!", "-i", "br-lan", "-j", "RETURN
 pub const IPT_RULE_IGNORE_REPLY: &[&str] = &["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"];
 /// `-m set --match-set UA3F_LAN dst -j RETURN`
 pub const IPT_RULE_IGNORE_LAN: &[&str] = &[
-    "-m", "set", "--match-set", "UA3F_LAN", "dst", "-j", "RETURN",
+    "-m",
+    "set",
+    "--match-set",
+    "UA3F_LAN",
+    "dst",
+    "-j",
+    "RETURN",
 ];
 /// `-m set --match-set UA3F_SKIP_IPSET dst -j RETURN`
 pub const IPT_RULE_IGNORE_IP: &[&str] = &[
-    "-m", "set", "--match-set", "UA3F_SKIP_IPSET", "dst", "-j", "RETURN",
+    "-m",
+    "set",
+    "--match-set",
+    "UA3F_SKIP_IPSET",
+    "dst",
+    "-j",
+    "RETURN",
 ];
 /// `-p tcp -m multiport --dports 22,51080,51090 -j RETURN`
 pub const IPT_RULE_IGNORE_PORTS: &[&str] = &[
-    "-p", "tcp", "-m", "multiport", "--dports", "22,51080,51090", "-j", "RETURN",
+    "-p",
+    "tcp",
+    "-m",
+    "multiport",
+    "--dports",
+    "22,51080,51090",
+    "-j",
+    "RETURN",
 ];
 
 /// iptables/ipset command helper.
@@ -36,7 +55,14 @@ impl<'a> Iptables<'a> {
     }
 
     fn run(&self, program: &str, args: &[&str]) -> Result<(), NetfilterError> {
-        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        let mut owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        // go-iptables passes `--wait` to every iptables/ip6tables invocation
+        // (xtables 1.4.20+), serializing on the xtables lock instead of failing
+        // with "Another app is currently holding the xtables lock". `ipset`
+        // does not understand the flag, so it must not be added there.
+        if matches!(program, "iptables" | "ip6tables") {
+            owned.push("--wait".to_string());
+        }
         let output = self.runner.run(program, &owned)?;
         if !output.success() {
             return Err(NetfilterError::Command {
@@ -89,10 +115,7 @@ impl<'a> Iptables<'a> {
 
     /// Whether the `ipset` binary is usable (`ipset --version`).
     pub fn ipset_check(&self) -> bool {
-        match self
-            .runner
-            .run("ipset", &["--version".to_string()])
-        {
+        match self.runner.run("ipset", &["--version".to_string()]) {
             Ok(output) => output.success(),
             Err(_) => false,
         }
@@ -113,7 +136,7 @@ impl<'a> Iptables<'a> {
             args.extend_from_slice(&["timeout", timeout]);
         }
         if exist {
-            args.push("exist");
+            args.push("-exist");
         }
         self.run("ipset", &args)
     }
@@ -144,7 +167,7 @@ mod tests {
     use crate::runner::MockRunner;
 
     #[test]
-    fn append_renders_iptables_command() {
+    fn append_renders_iptables_command_with_wait() {
         let mock = Arc::new(MockRunner::new());
         let runner: Arc<dyn Runner> = mock.clone();
         let ipt = Iptables::new(&runner);
@@ -152,12 +175,16 @@ mod tests {
             .expect("append");
         assert_eq!(
             mock.command_lines(),
-            vec!["iptables -t nat -A UA3F ! -i br-lan -j RETURN".to_string()]
+            vec!["iptables -t nat -A UA3F ! -i br-lan -j RETURN --wait".to_string()]
+        );
+        assert_eq!(
+            mock.invocations()[0].args.last().map(String::as_str),
+            Some("--wait")
         );
     }
 
     #[test]
-    fn insert_and_delete_render_positions() {
+    fn insert_and_delete_render_positions_with_wait() {
         let mock = Arc::new(MockRunner::new());
         let runner: Arc<dyn Runner> = mock.clone();
         let ipt = Iptables::new(&runner);
@@ -168,28 +195,89 @@ mod tests {
         assert_eq!(
             mock.command_lines(),
             vec![
-                "iptables -t nat -I PREROUTING 1 -p tcp -j UA3F".to_string(),
-                "iptables -t nat -D PREROUTING -p tcp -j UA3F".to_string(),
+                "iptables -t nat -I PREROUTING 1 -p tcp -j UA3F --wait".to_string(),
+                "iptables -t nat -D PREROUTING -p tcp -j UA3F --wait".to_string(),
             ]
         );
     }
 
     #[test]
-    fn ipset_commands() {
+    fn new_and_clear_chain_render_wait() {
+        let mock = Arc::new(MockRunner::new());
+        let runner: Arc<dyn Runner> = mock.clone();
+        let ipt = Iptables::new(&runner);
+        ipt.new_chain("mangle", "UA3F").expect("new chain");
+        ipt.clear_and_delete_chain("mangle", "UA3F");
+        assert_eq!(
+            mock.command_lines(),
+            vec![
+                "iptables -t mangle -N UA3F --wait".to_string(),
+                "iptables -t mangle -F UA3F --wait".to_string(),
+                "iptables -t mangle -X UA3F --wait".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_iptables_invocation_carries_wait() {
+        let mock = Arc::new(MockRunner::new());
+        let runner: Arc<dyn Runner> = mock.clone();
+        let ipt = Iptables::new(&runner);
+        ipt.append("mangle", "UA3F", &["-j", "RETURN"])
+            .expect("append");
+        ipt.insert("mangle", "PREROUTING", 1, &["-j", "UA3F"])
+            .expect("insert");
+        ipt.delete("mangle", "PREROUTING", &["-j", "UA3F"])
+            .expect("delete");
+        ipt.new_chain("mangle", "UA3F").expect("new chain");
+        ipt.clear_and_delete_chain("mangle", "UA3F");
+        for invocation in mock.invocations() {
+            assert_eq!(invocation.program, "iptables");
+            assert_eq!(
+                invocation.args.last().map(String::as_str),
+                Some("--wait"),
+                "args={:?}",
+                invocation.args
+            );
+        }
+    }
+
+    #[test]
+    fn ip6tables_invocations_also_carry_wait() {
+        let mock = Arc::new(MockRunner::new());
+        let runner: Arc<dyn Runner> = mock.clone();
+        let ipt = Iptables::new(&runner);
+        ipt.run("ip6tables", &["-t", "mangle", "-N", "UA3F"])
+            .expect("ip6tables");
+        assert_eq!(
+            mock.command_lines(),
+            vec!["ip6tables -t mangle -N UA3F --wait".to_string()]
+        );
+    }
+
+    #[test]
+    fn ipset_commands_do_not_get_wait() {
         let mock = Arc::new(MockRunner::new());
         let runner: Arc<dyn Runner> = mock.clone();
         let ipt = Iptables::new(&runner);
         ipt.ipset_create("UA3F_LAN", "hash:net", "inet", None, false)
             .expect("create");
+        ipt.ipset_create("UA3F_SKIP_IPSET", "hash:ip", "inet", Some(3600), true)
+            .expect("create exist");
         ipt.ipset_add("UA3F_LAN", "10.0.0.0/8", true).expect("add");
         ipt.ipset_destroy("UA3F_LAN").expect("destroy");
         assert_eq!(
             mock.command_lines(),
             vec![
                 "ipset create UA3F_LAN hash:net family inet".to_string(),
+                "ipset create UA3F_SKIP_IPSET hash:ip family inet timeout 3600 -exist".to_string(),
                 "ipset add UA3F_LAN 10.0.0.0/8 -exist".to_string(),
                 "ipset destroy UA3F_LAN".to_string(),
             ]
         );
+        for invocation in mock.invocations() {
+            assert_eq!(invocation.program, "ipset");
+            assert!(!invocation.args.iter().any(|arg| arg == "--wait"));
+        }
     }
 }

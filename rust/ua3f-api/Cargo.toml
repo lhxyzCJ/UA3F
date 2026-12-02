@@ -16,6 +16,7 @@ subtle.workspace = true
 form_urlencoded.workspace = true
 log.workspace = true
 thiserror.workspace = true
+tower-http = { version = "0.6", features = ["timeout", "catch-panic"] }
 
 [dev-dependencies]
 http.workspace = true
