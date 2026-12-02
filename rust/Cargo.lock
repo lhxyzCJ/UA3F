@@ -1367,6 +1367,7 @@ dependencies = [
  "chrono",
  "flate2",
  "http",
+ "httparse",
  "libc",
  "log",
  "serde",

@@ -1,0 +1,281 @@
+//! Tests for the HTTP/1.1 message layer.
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use http::{Method, StatusCode, Version};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use ua3f_core::common::http1::{
+    read_request, read_response, write_request, write_response, Http1Error, Http1Reader,
+};
+
+// ---------------------------------------------------------------------------
+// In-memory helpers
+// ---------------------------------------------------------------------------
+
+struct BytesReader {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl BytesReader {
+    fn new(data: &[u8]) -> Self {
+        Self {
+            data: data.to_vec(),
+            pos: 0,
+        }
+    }
+}
+
+impl AsyncRead for BytesReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let remaining = &self.data[self.pos..];
+        let take = remaining.len().min(buf.remaining());
+        buf.put_slice(&remaining[..take]);
+        self.pos += take;
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[derive(Default)]
+struct VecWriter(Vec<u8>);
+
+impl AsyncWrite for VecWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.0.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn reader(data: &[u8]) -> Http1Reader<BytesReader> {
+    Http1Reader::new(BytesReader::new(data))
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn read_request_simple() {
+    let raw = b"GET /path?q=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent: test-agent\r\nAccept: */*\r\n\r\n";
+    let mut reader = reader(raw);
+    let request = read_request(&mut reader).await.expect("read").expect("request");
+
+    assert_eq!(request.method, Method::GET);
+    assert_eq!(request.request_uri(), "/path?q=1");
+    assert_eq!(request.version, Version::HTTP_11);
+    assert_eq!(request.host, "example.com");
+    assert_eq!(request.headers.get("user-agent").unwrap(), "test-agent");
+    assert!(request.headers.get("host").is_none(), "Host header moves to host field");
+    assert!(request.body.is_none());
+}
+
+#[tokio::test]
+async fn read_request_with_content_length_body() {
+    let raw = b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello";
+    let mut reader = reader(raw);
+    let request = read_request(&mut reader).await.expect("read").expect("request");
+    assert_eq!(request.method, Method::POST);
+    assert_eq!(request.body.as_deref(), Some(b"hello".as_slice()));
+}
+
+#[tokio::test]
+async fn read_request_with_chunked_body() {
+    let raw = b"POST /submit HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let mut reader = reader(raw);
+    let request = read_request(&mut reader).await.expect("read").expect("request");
+    assert_eq!(request.body.as_deref(), Some(b"hello world".as_slice()));
+}
+
+#[tokio::test]
+async fn read_request_absolute_form() {
+    let raw = b"GET http://example.com/hello?x=1 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let mut reader = reader(raw);
+    let request = read_request(&mut reader).await.expect("read").expect("request");
+    assert_eq!(request.request_uri(), "/hello?x=1");
+    assert_eq!(request.host, "example.com");
+}
+
+#[tokio::test]
+async fn read_request_http_1_0() {
+    let raw = b"GET / HTTP/1.0\r\n\r\n";
+    let mut reader = reader(raw);
+    let request = read_request(&mut reader).await.expect("read").expect("request");
+    assert_eq!(request.version, Version::HTTP_10);
+}
+
+#[tokio::test]
+async fn read_pipelined_requests() {
+    let raw = b"GET /one HTTP/1.1\r\nHost: example.com\r\n\r\nGET /two HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let mut reader = reader(raw);
+    let first = read_request(&mut reader).await.expect("read").expect("first");
+    let second = read_request(&mut reader).await.expect("read").expect("second");
+    assert_eq!(first.request_uri(), "/one");
+    assert_eq!(second.request_uri(), "/two");
+    assert!(read_request(&mut reader).await.expect("read").is_none());
+}
+
+#[tokio::test]
+async fn read_request_eof() {
+    let mut reader = reader(b"");
+    assert!(read_request(&mut reader).await.expect("read").is_none());
+}
+
+#[tokio::test]
+async fn read_request_incomplete_head_errors() {
+    let mut reader = reader(b"GET / HTTP/1.1\r\nHost: example.com\r\n");
+    let error = read_request(&mut reader).await.expect_err("incomplete");
+    assert!(matches!(error, Http1Error::Eof));
+}
+
+// ---------------------------------------------------------------------------
+// Responses
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn read_response_content_length() {
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
+    let mut reader = reader(raw);
+    let response = read_response(&mut reader).await.expect("read");
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.version, Version::HTTP_11);
+    assert_eq!(response.body.as_deref(), Some(b"hello".as_slice()));
+}
+
+#[tokio::test]
+async fn read_response_chunked() {
+    let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+    let mut reader = reader(raw);
+    let response = read_response(&mut reader).await.expect("read");
+    assert_eq!(response.body.as_deref(), Some(b"abcde".as_slice()));
+}
+
+#[tokio::test]
+async fn read_response_204_has_no_body() {
+    let raw = b"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let mut reader = reader(raw);
+    let no_content = read_response(&mut reader).await.expect("read");
+    assert_eq!(no_content.status, StatusCode::NO_CONTENT);
+    assert!(no_content.body.is_none());
+    let ok = read_response(&mut reader).await.expect("read");
+    assert_eq!(ok.body.as_deref(), Some(b"ok".as_slice()));
+}
+
+#[tokio::test]
+async fn read_response_close_delimited() {
+    let raw = b"HTTP/1.0 200 OK\r\n\r\nuntil-eof";
+    let mut reader = reader(raw);
+    let response = read_response(&mut reader).await.expect("read");
+    assert_eq!(response.body.as_deref(), Some(b"until-eof".as_slice()));
+}
+
+// ---------------------------------------------------------------------------
+// Writers
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn write_request_roundtrip() {
+    let mut request = ua3f_core::common::HttpRequest::new(Method::POST, "/submit".parse().unwrap());
+    request.host = "example.com".to_string();
+    request
+        .headers
+        .insert("user-agent", "test-agent".parse().unwrap());
+    request.body = Some(b"hello".to_vec());
+
+    let mut writer = VecWriter::default();
+    write_request(&mut writer, &request).await.expect("write");
+    let text = String::from_utf8(writer.0.clone()).expect("utf8");
+
+    assert!(text.starts_with("POST /submit HTTP/1.1\r\n"));
+    assert!(text.contains("Host: example.com\r\n"));
+    assert!(text.contains("user-agent: test-agent\r\n"));
+    assert!(text.contains("Content-Length: 5\r\n"));
+    assert!(text.ends_with("\r\n\r\nhello"));
+
+    let mut reader = reader(&writer.0);
+    let parsed = read_request(&mut reader).await.expect("read").expect("request");
+    assert_eq!(parsed.method, Method::POST);
+    assert_eq!(parsed.request_uri(), "/submit");
+    assert_eq!(parsed.host, "example.com");
+    assert_eq!(parsed.headers.get("user-agent").unwrap(), "test-agent");
+    assert_eq!(parsed.body.as_deref(), Some(b"hello".as_slice()));
+}
+
+#[tokio::test]
+async fn write_response_roundtrip() {
+    let mut response = ua3f_core::common::HttpResponse::new(StatusCode::OK);
+    response
+        .headers
+        .insert("content-type", "text/plain".parse().unwrap());
+    response.body = Some(b"hello".to_vec());
+
+    let mut writer = VecWriter::default();
+    write_response(&mut writer, &response).await.expect("write");
+    let text = String::from_utf8(writer.0.clone()).expect("utf8");
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(text.contains("content-type: text/plain\r\n"));
+    assert!(text.contains("Content-Length: 5\r\n"));
+
+    let mut reader = reader(&writer.0);
+    let parsed = read_response(&mut reader).await.expect("read");
+    assert_eq!(parsed.status, StatusCode::OK);
+    assert_eq!(parsed.body.as_deref(), Some(b"hello".as_slice()));
+}
+
+#[tokio::test]
+async fn write_response_without_body_gets_content_length_zero() {
+    let response = ua3f_core::common::HttpResponse::new(StatusCode::OK);
+    let mut writer = VecWriter::default();
+    write_response(&mut writer, &response).await.expect("write");
+    let text = String::from_utf8(writer.0).expect("utf8");
+    assert!(text.contains("Content-Length: 0\r\n"));
+}
+
+#[tokio::test]
+async fn write_response_204_has_no_content_length() {
+    let response = ua3f_core::common::HttpResponse::new(StatusCode::NO_CONTENT);
+    let mut writer = VecWriter::default();
+    write_response(&mut writer, &response).await.expect("write");
+    let text = String::from_utf8(writer.0).expect("utf8");
+    assert!(!text.contains("Content-Length"));
+}
+
+#[tokio::test]
+async fn peek_does_not_consume() {
+    let mut reader = reader(b"GET / HTTP/1.1\r\n\r\n");
+    let peeked = reader.peek(3).await.expect("peek").to_vec();
+    assert!(peeked.starts_with(b"GET"), "peeked: {peeked:?}");
+    assert_eq!(reader.buffered_len(), 18);
+    reader.consume(3);
+    assert_eq!(reader.buffered(), b" / HTTP/1.1\r\n\r\n");
+}
+
+#[tokio::test]
+async fn oversized_headers_error() {
+    let mut raw = Vec::from(&b"GET / HTTP/1.1\r\n"[..]);
+    for index in 0..80000 {
+        raw.extend_from_slice(format!("X-Pad-{index}: value\r\n").as_bytes());
+    }
+    raw.extend_from_slice(b"\r\n");
+    let mut reader = reader(&raw);
+    let error = read_request(&mut reader).await.expect_err("too large");
+    assert!(matches!(error, Http1Error::HeadersTooLarge(_)));
+}

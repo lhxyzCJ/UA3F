@@ -5,6 +5,7 @@
 
 pub mod connlink;
 pub mod frame;
+pub mod http1;
 pub mod metadata;
 pub mod packet;
 pub mod wire;
@@ -16,6 +17,7 @@ use thiserror::Error;
 
 pub use connlink::{ConnLink, ConnStream, ConnWriter, TcpConn};
 pub use frame::{FragmentConfig, Frame};
+pub use http1::{Http1Error, Http1Reader, read_request, read_response, write_request, write_response};
 pub use metadata::{decode_body, encode_body, HttpRequest, HttpResponse, Metadata};
 pub use packet::{NfAttribute, Packet, PacketError};
 
