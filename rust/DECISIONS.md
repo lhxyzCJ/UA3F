@@ -78,13 +78,18 @@ is preserved and covered by tests.
 
 ### A6 — YAML and logging libraries
 
-**Decision:** `serde_yaml` for config/template YAML; `tracing` +
-`tracing-appender`/rolling file for the log unit; `tracing-subscriber` with a
-broadcast layer for the API log stream.
+**Decision:** `serde_yaml` for config/template YAML. For logging, the `log`
+crate facade plus a hand-written `Logger` (`log::Log`) that writes to stdout,
+to a custom `RollingFile`, and to a `std::sync::mpsc` broadcast channel for the
+API log stream. `tracing`/`tracing-appender` were considered and deferred: the
+Go log unit is a plain level/message contract (no spans), `log` macros map 1:1
+to the Go call sites, and a custom `RollingFile` is required anyway to match
+lumberjack's rotation/gzip/pruning behavior.
 
 **Reason:** Closest ecosystem equivalents of `go.yaml.in/yaml/v3` and
 `lumberjack`; the log unit's contract (levels, file rotation, broadcast to API)
-is what must be preserved.
+is what must be preserved. Revisit `tracing` only if structured spans are
+needed for the API log stream.
 
 ### A7 — Go tree untouched
 

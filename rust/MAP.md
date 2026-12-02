@@ -41,9 +41,9 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 0 | `internal/sniff/` | 374 | `ua3f-core::sniff` | [x] |
 | 1 | `internal/bpf/sockmap/` | 325 | `ua3f-netfilter::bpf::sockmap` | [!] C eBPF program (`sockmap.c`) + bpf2go loader; port loader to `aya`, keep C object |
 | 1 | `internal/bpf/tc/` | 482 | `ua3f-netfilter::bpf::tc` | [!] C eBPF program (`tc.c`) + bpf2go loader; port loader to `aya`, keep C object |
-| 1 | `internal/common/` | 976 | `ua3f-core::common` | [ ] |
-| 1 | `internal/daemon/` | 188 | `ua3f-core::daemon` | [ ] |
-| 1 | `internal/log/` | 261 | `ua3f-core::log` | [ ] |
+| 1 | `internal/common/` | 976 | `ua3f-core::common` | [x] |
+| 1 | `internal/daemon/` | 188 | `ua3f-core::daemon` | [x] |
+| 1 | `internal/log/` | 261 | `ua3f-core::log` | [x] |
 | 2 | `internal/mitm/` | 356 | `ua3f-mitm::mitm` | [ ] |
 | 2 | `internal/netfilter/` | 758 | `ua3f-netfilter::netfilter` | [ ] |
 | 2 | `internal/rule/action/redirect/` | 257 | `ua3f-rule::action::redirect` | [ ] |
@@ -69,6 +69,11 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 
 Implementation order inside a wave: dependency-free units first. In wave 1 the
 non-eBPF units (`common`, `log`, `daemon`) are done before the two `bpf` units.
+
+Wave 0 and the non-eBPF part of wave 1 are ported and tested (config, sniff,
+common, log, daemon); the two `internal/bpf` units stay deferred until a
+clang/aya toolchain is available. Next: wave 2 (`mitm`, `netfilter`,
+`rule/action/redirect`, `statistics`).
 
 ## Go → Rust dependency replacements
 
