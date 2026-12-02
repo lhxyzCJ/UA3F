@@ -1,0 +1,61 @@
+//! `match.HeaderRegex`: a request header matches a case-insensitive regex
+//! (`regexp2.Compile("(?i)"+pattern)`).
+
+use std::sync::Arc;
+
+use ua3f_core::common::{Action, ActionTarget, Metadata, Rule, RuleType};
+use ua3f_core::config;
+use ua3f_core::statistics::Recorder;
+
+pub struct HeaderRegex {
+    action: Arc<dyn Action>,
+    regex: Option<fancy_regex::Regex>,
+    header: String,
+}
+
+impl HeaderRegex {
+    pub fn new(
+        rule: &config::Rule,
+        recorder: Option<Arc<Recorder>>,
+        target: ActionTarget,
+    ) -> Option<Arc<dyn Rule>> {
+        let action = super::new_action(rule, recorder, target)?;
+        let regex = match crate::regex::compile_case_insensitive(&rule.match_value) {
+            Ok(regex) => Some(regex),
+            Err(error) => {
+                log::error!("regexp2.Compile error={error}");
+                None
+            }
+        };
+        Some(Arc::new(Self {
+            action,
+            regex,
+            header: rule.match_header.clone(),
+        }))
+    }
+}
+
+impl Rule for HeaderRegex {
+    fn rule_type(&self) -> RuleType {
+        RuleType::HeaderRegex
+    }
+
+    fn matches(&self, metadata: &mut Metadata) -> bool {
+        let Some(regex) = &self.regex else {
+            return false;
+        };
+        let Some(request) = metadata.request.as_ref() else {
+            return false;
+        };
+        let header = request
+            .headers
+            .get(self.header.as_str())
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        regex.is_match(header).unwrap_or(false)
+    }
+
+    fn action(&self) -> Arc<dyn Action> {
+        self.action.clone()
+    }
+}

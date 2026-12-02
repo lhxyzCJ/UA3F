@@ -13,7 +13,7 @@
 //! applied here by [`Config::default`] and every field falls back to it when the
 //! merged settings do not mention it.
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_yaml::{Mapping, Value};
 use std::fmt;
 use std::net::IpAddr;
@@ -146,7 +146,8 @@ impl Serialize for RewriteMode {
 ///
 /// Field order and `omitempty` behavior match the Go struct so the generated
 /// template YAML keeps the same shape.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Rule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -154,24 +155,48 @@ pub struct Rule {
     #[serde(rename = "type")]
     pub rule_type: String,
 
-    #[serde(rename = "match-header", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "match-header",
+        alias = "match_header",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub match_header: String,
 
-    #[serde(rename = "match-value", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "match-value",
+        alias = "match_value",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub match_value: String,
 
     pub action: String,
 
-    #[serde(rename = "rewrite-header", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "rewrite-header",
+        alias = "rewrite_header",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub rewrite_header: String,
 
-    #[serde(rename = "rewrite-value", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "rewrite-value",
+        alias = "rewrite_value",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub rewrite_value: String,
 
-    #[serde(rename = "rewrite-direction", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "rewrite-direction",
+        alias = "rewrite_direction",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub rewrite_direction: String,
 
-    #[serde(rename = "rewrite-regex", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "rewrite-regex",
+        alias = "rewrite_regex",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub rewrite_regex: String,
 
     #[serde(rename = "continue", skip_serializing_if = "is_false")]
@@ -482,20 +507,28 @@ impl Config {
         }
 
         for (index, rule) in self.header_rules.iter().enumerate() {
-            validate_rule(rule, &format!("Config.HeaderRules[{index}]"))?;
+            validate_rule_at(rule, &format!("Config.HeaderRules[{index}]"))?;
         }
         for (index, rule) in self.body_rules.iter().enumerate() {
-            validate_rule(rule, &format!("Config.BodyRules[{index}]"))?;
+            validate_rule_at(rule, &format!("Config.BodyRules[{index}]"))?;
         }
         for (index, rule) in self.url_redirect_rules.iter().enumerate() {
-            validate_rule(rule, &format!("Config.URLRedirectRules[{index}]"))?;
+            validate_rule_at(rule, &format!("Config.URLRedirectRules[{index}]"))?;
         }
 
         Ok(())
     }
 }
 
-fn validate_rule(rule: &Rule, path: &str) -> Result<(), ConfigError> {
+/// Validates a single rule the way the Go `validator` struct tags do.
+///
+/// The rule engine skips invalid rules with a warning, exactly like the Go
+/// code does; the configuration loader calls this for every rule it reads.
+pub fn validate_rule(rule: &Rule) -> Result<(), ConfigError> {
+    validate_rule_at(rule, "Rule")
+}
+
+fn validate_rule_at(rule: &Rule, path: &str) -> Result<(), ConfigError> {
     const TYPES: [&str; 11] = [
         "HEADER-KEYWORD",
         "HEADER-REGEX",

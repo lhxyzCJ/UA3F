@@ -30,7 +30,8 @@ Generated from `rust-anything analyze . --whole-app` (plan JSON kept at
 The workspace currently contains `ua3f-core` (config, sniff, common, log,
 daemon, statistics), `ua3f-paths` (Go-compatible path helpers extracted so the
 `rust-anything` gate can read the log port without pulling in process spawning)
-and `ua3f-rule` (actions). The other crates are created when their wave starts.
+and `ua3f-rule` (actions, matchers, rule engine). The other crates are created
+when their wave starts.
 
 ## Port waves (from `rust-anything analyze --whole-app`)
 
@@ -53,9 +54,9 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 | 3 | `internal/rule/action/body/` | 95 | `ua3f-rule::action::body` | [x] |
 | 3 | `internal/rule/action/header/` | 343 | `ua3f-rule::action::header` | [x] |
 | 4 | `internal/rule/action/` | 231 | `ua3f-rule::action` | [x] (redirect actions deferred with the redirect unit) |
-| 5 | `internal/rule/match/` | 778 | `ua3f-rule::match` | [ ] |
+| 5 | `internal/rule/match/` | 778 | `ua3f-rule::matcher` | [x] (`match` is a Rust keyword) |
 | 5 | `internal/server/base/` | 687 | `ua3f-server::base` | [ ] |
-| 6 | `internal/rule/` | 108 | `ua3f-rule::rule` | [ ] |
+| 6 | `internal/rule/` | 108 | `ua3f-rule::engine` | [x] |
 | 6 | `internal/server/desync/` | 620 | `ua3f-server::desync` | [ ] |
 | 6 | `internal/server/netlink/` | 534 | `ua3f-netfilter::netlink` | [ ] |
 | 7 | `internal/api/` | 315 | `ua3f-api::api` | [ ] |
@@ -72,12 +73,13 @@ Status: `[x]` ported + tested, `[~]` in progress, `[ ]` planned, `[!]` deferred
 Implementation order inside a wave: dependency-free units first. In wave 1 the
 non-eBPF units (`common`, `log`, `daemon`) are done before the two `bpf` units.
 
-Waves 0-4 except the two `internal/bpf` units and the redirect actions are
+Waves 0-6 except the two `internal/bpf` units and the redirect actions are
 ported and tested (config, sniff, common, log, daemon, statistics, header/body
-actions and the action factories). The `internal/bpf` units stay deferred until
-a clang/aya toolchain is available; `rule/action/redirect` is deferred to the
-rewriter wave because it writes raw HTTP to the client socket. Next: wave 2
-`mitm` and `netfilter`, then wave 5 `rule/match` and `server/base`.
+actions and the action factories, all matchers and the rule engine). The
+`internal/bpf` units stay deferred until a clang/aya toolchain is available;
+`rule/action/redirect` is deferred to the rewriter wave because it writes raw
+HTTP to the client socket. Next: wave 7 `internal/rewrite` (the UA rewriting
+itself), then wave 2 `mitm`/`netfilter` and wave 5 `server/base`.
 
 ## Go → Rust dependency replacements
 
@@ -88,6 +90,7 @@ rewriter wave because it writes raw HTTP to the client socket. Next: wave 2
 | `go-playground/validator` | `validator` | good |
 | `dlclark/regexp2` | `fancy-regex` | good |
 | `go.yaml.in/yaml/v3` | `serde_yaml` | good |
+| `net/http` (domain-set download only) | `ureq` (honors `HTTP(S)_PROXY`) | good |
 | `go-chi/chi/v5` | `axum` | partial |
 | `gopkg.in/natefinch/lumberjack.v2` | custom `log::RollingFile` (`ua3f-core::log`) | good |
 | `hashicorp/golang-lru/v2/expirable` | `moka` | good |

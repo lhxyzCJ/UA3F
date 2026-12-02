@@ -160,3 +160,25 @@ The first `diff` also caught a real behavior gap: Go's `filepath.Join` cleans
 the path (`./x/**/*.json` -> `x/**/*.json`, empty name drops the trailing
 slash), while `Path::join` does not; `ua3f-paths` implements `filepath.Join` +
 `Clean` and 7 of 213 cases changed after the fix.
+
+## A10. `match` module is named `matcher`
+
+`match` is a Rust keyword, so `internal/rule/match` becomes
+`ua3f_rule::matcher` (`src/matcher/`). The module layout, the matcher structs
+and the `new_rule` factory otherwise mirror the Go package one to one.
+
+## A11. Domain-set downloads use `ureq`
+
+`match.DomainSet` loads its list from a local file or a remote URL. The Rust
+port uses `ureq` (blocking HTTP client) for the remote case and reads the same
+proxy environment variables Go's `net/http` honors (`HTTP_PROXY`/`HTTPS_PROXY`
+and their lowercase forms). Loading stays asynchronous (a thread per rule,
+like the Go goroutine); `DomainSet::load_domain_set` is public so tests load
+synchronously.
+
+## A12. Rule JSON accepts snake_case aliases
+
+The Go `config.Rule` has different json and yaml tags (`match_header` vs
+`match-header`). The Rust struct serializes the YAML spelling (used by the
+generated template) and accepts both spellings when deserializing, so the
+rule engine can parse the JSON rule lists the API serves.
