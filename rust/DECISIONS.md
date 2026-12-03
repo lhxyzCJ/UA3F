@@ -512,3 +512,45 @@ library-limited.
   path.
 * `Frame` retains IPv6 Hop-by-Hop headers and serializes them with the same
   gopacket-compatible rules as `Packet`; its tests cover the PadN vector.
+
+## A24. Third review round: parity fixes and remaining deviations
+
+A third module-by-module audit (six read-only agents, one per crate group)
+re-checked every Rust source and test file. High/Medium findings were fixed;
+the differences below remain deliberate or library-limited.
+
+**Fixed**
+
+* Concatenated gzip members decode in full; HTTP/1 heads accept LF-only and
+  mixed line endings (normalized to CRLF before parsing); trailer blocks up to
+  16 KiB are accepted like UA3F's 16 KiB Go readers.
+* Buffered upstream response failures, including the 64 MiB cap, answer 502 and
+  close instead of an empty 200. The HTTP listener uses `SO_REUSEADDR` and the
+  kernel `somaxconn` backlog.
+* Redirect dialing tries every resolved address; `NO_PROXY` follows Go's
+  leading-dot/wildcard `domainMatch` and `ALL_PROXY` is ignored; same-host
+  redirects keep `Authorization`.
+* `/logs` forwarding is asynchronous and no longer consumes Tokio blocking
+  threads; failed helper/desync restarts retain their handle; API setters await
+  the shared locks; the API listener tries every resolved address.
+* Log directories use mode 0755 and empty `HOME` is ignored; ipset < 6 is
+  rejected and a failed nft stdin write reaps the child.
+
+**Remaining deviations**
+
+* **Non-ASCII Host**: Go punycodes it in `Request.Write`; the Rust `http`
+  header path cannot convert those bytes to a UTF-8 string, so the outgoing
+  `Host` value is lost.
+* **`(?x)` regex comments**: the validator and .NET-anchor translation scan
+  `#` comments as regex syntax, so some x-mode rules are dropped or translated
+  differently even though fancy-regex supports x-mode.
+* **Cross-host redirect auth**: ureq's `SameHost` keeps `Authorization` only
+  for an exact host and a same-or-more-secure scheme; Go also forwards it to
+  subdomains and keeps `Cookie`/`Cookie2` across redirects.
+* **URL dot segments**: `url::Url` normalizes `.`/`..` path segments; Go sends
+  the path as written by `RequestURI`.
+* **Redirect fallback latency**: addresses are tried sequentially rather than
+  with Go `net.Dialer`'s 300 ms IPv4/IPv6 Happy Eyeballs race, so a blackholed
+  first address can delay a redirect longer.
+* **Old ipset**: versions below 6 are reported as unavailable rather than with
+  Go's dedicated `ErrVersionNotSupported` error; setup still fails fast.
