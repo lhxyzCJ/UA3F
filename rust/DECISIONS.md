@@ -505,5 +505,5 @@ library-limited.
   decodes `time.Time` and rejects the type.
 * **Daemon**: command availability mirrors `exec.LookPath` but uses
   `access(2)` (real IDs) rather than Go's effective-ID `eaccess` behavior.
-* `Frame` does not retain IPv6 extension headers; no production caller
-  serializes a modified frame.
+* `Frame` retains IPv6 Hop-by-Hop headers and serializes them with the same
+  gopacket-compatible rules as `Packet`; its tests cover the PadN vector.
