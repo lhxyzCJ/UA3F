@@ -110,3 +110,44 @@ jobs:
           name: ua3f-rust-linux-amd64
           path: rust/dist/*
           retention-days: 14
+
+  build-openwrt-arm64:
+    name: Build OpenWrt aarch64 (musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          shared-key: rust-openwrt-aarch64
+          cache-on-failure: true
+      - name: Build static musl binary
+        run: cross build --release --locked --target aarch64-unknown-linux-musl -p ua3f-cli
+      - name: Verify static binary and package
+        run: |
+          file target/aarch64-unknown-linux-musl/release/ua3f
+          if readelf -d target/aarch64-unknown-linux-musl/release/ua3f 2>/dev/null | grep -q NEEDED; then
+            echo "binary is dynamically linked" >&2
+            readelf -d target/aarch64-unknown-linux-musl/release/ua3f
+            exit 1
+          fi
+          strip target/aarch64-unknown-linux-musl/release/ua3f
+          mkdir -p dist
+          cp target/aarch64-unknown-linux-musl/release/ua3f \
+            "dist/ua3f-rust-${GITHUB_SHA::7}-openwrt-aarch64"
+          tar -czf "dist/ua3f-rust-${GITHUB_SHA::7}-openwrt-aarch64.tar.gz" \
+            -C dist "ua3f-rust-${GITHUB_SHA::7}-openwrt-aarch64"
+          sha256sum dist/*.tar.gz > dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ua3f-rust-openwrt-aarch64
+          path: rust/dist/*
+          retention-days: 14
