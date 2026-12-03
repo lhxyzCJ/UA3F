@@ -1834,6 +1834,7 @@ dependencies = [
  "flate2",
  "http",
  "log",
+ "percent-encoding",
  "rustls-native-certs",
  "serde",
  "serde_json",

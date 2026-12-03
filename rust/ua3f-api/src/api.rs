@@ -307,11 +307,16 @@ fn normalize_bind_addr(addr: &str) -> String {
 
 /// Linux `SOMAXCONN` (`syscall.SOMAXCONN`, 128 on Linux amd64). Go's
 /// `maxListenerBacklog` falls back to it for a missing, unparseable or
-/// non-positive `somaxconn` value; a positive value is used as-is (the kernel
-/// clamps it to `somaxconn` again at `listen(2)` time).
+/// non-positive `somaxconn` value. A parsed value in `1..0xFFFFFF` is used
+/// (Go's `dtoi` reports `>= 0xFFFFFF` as invalid); values above 65535 are
+/// clamped by `maxAckBacklog` on kernels >= 4.1 (effectively `u32::MAX`, so the
+/// Rust `i32` listen API caps at `i32::MAX`). The kernel clamps again at
+/// `listen(2)` time.
 /// Keep in sync with `ua3f_server::tproxy::listen_backlog`, which applies the
 /// same policy to the tproxy/redirect listeners.
 const FALLBACK_LISTEN_BACKLOG: i32 = 128;
+/// Go `net/parse.go`'s `dtoi` cap: values at or above this fail to parse.
+const GO_DTOI_BIG: i64 = 0x00FF_FFFF;
 
 fn listen_backlog() -> i32 {
     listen_backlog_from("/proc/sys/net/core/somaxconn")
@@ -321,10 +326,22 @@ fn listen_backlog_from(path: &str) -> i32 {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return FALLBACK_LISTEN_BACKLOG;
     };
-    match contents.trim().parse::<i64>() {
-        Ok(backlog) if backlog > 0 => backlog.min(i64::from(i32::MAX)) as i32,
-        _ => FALLBACK_LISTEN_BACKLOG,
+    // Go's `getFields` takes the first whitespace-delimited token and `dtoi`
+    // consumes only its leading decimal digits.
+    let Some(token) = contents.split_whitespace().next() else {
+        return FALLBACK_LISTEN_BACKLOG;
+    };
+    let digits: String = token
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    let Ok(backlog) = digits.parse::<i64>() else {
+        return FALLBACK_LISTEN_BACKLOG;
+    };
+    if backlog == 0 || backlog >= GO_DTOI_BIG {
+        return FALLBACK_LISTEN_BACKLOG;
     }
+    backlog.min(i64::from(i32::MAX)) as i32
 }
 
 /// Binds like `net.Listen("tcp", addr)`: `SO_REUSEADDR` plus the host
@@ -2192,11 +2209,17 @@ mod tests {
         std::fs::write(&path, "2048\n").unwrap();
         assert_eq!(listen_backlog_from(path.to_str().unwrap()), 2048);
         // Go's maxListenerBacklog accepts values above 64 KiB; listen(2)
-        // clamps them to the kernel somaxconn value.
+        // clamps them to the kernel somaxconn value. `dtoi` rejects values at
+        // or above 0xFFFFFF.
         std::fs::write(&path, "70000\n").unwrap();
         assert_eq!(listen_backlog_from(path.to_str().unwrap()), 70000);
-        std::fs::write(&path, "2147483648\n").unwrap();
-        assert_eq!(listen_backlog_from(path.to_str().unwrap()), i32::MAX);
+        for too_large in ["16777215\n", "2147483648\n"] {
+            std::fs::write(&path, too_large).unwrap();
+            assert_eq!(
+                listen_backlog_from(path.to_str().unwrap()),
+                FALLBACK_LISTEN_BACKLOG
+            );
+        }
         std::fs::write(&path, "0\n").unwrap();
         assert_eq!(
             listen_backlog_from(path.to_str().unwrap()),

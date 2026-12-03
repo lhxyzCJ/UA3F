@@ -1143,6 +1143,74 @@ fn redirect_header_cross_host_adds_userinfo_basic_auth() {
 }
 
 #[test]
+fn redirect_header_cross_host_decodes_percent_encoded_basic_auth() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let request = read_request_head(&mut stream);
+        let lower = request.to_ascii_lowercase();
+        // Go's URL.User returns the decoded "user:pass".
+        assert!(
+            lower.contains("\r\nauthorization: basic dxnlcjpwyxnz\r\n"),
+            "percent-encoded userinfo must be decoded before base64: {request}"
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .expect("response");
+    });
+
+    let mut metadata = metadata_with_request("example.com", "");
+    let output = Arc::new(Mutex::new(Vec::new()));
+    metadata.conn_link = Some(Arc::new(capture_link(output)));
+
+    let action = action::RedirectHeader::new(
+        r"^http://example\.com",
+        format!("http://%75ser:%70ass@127.0.0.1:{port}/secret"),
+    )
+    .expect("action");
+    assert!(!action.execute(&mut metadata).expect("execute"));
+    server.join().expect("server");
+}
+
+#[test]
+fn redirect_header_cross_host_sends_empty_userinfo_basic_auth() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let request = read_request_head(&mut stream);
+        let lower = request.to_ascii_lowercase();
+        // Go keeps `URL.User` non-nil for `http://@host/` and sends Basic ":".
+        assert!(
+            lower.contains("\r\nauthorization: basic og==\r\n"),
+            "empty userinfo must still produce empty Basic auth: {request}"
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .expect("response");
+    });
+
+    let mut metadata = metadata_with_request("example.com", "");
+    let output = Arc::new(Mutex::new(Vec::new()));
+    metadata.conn_link = Some(Arc::new(capture_link(output)));
+
+    let action = action::RedirectHeader::new(
+        r"^http://example\.com",
+        format!("http://@127.0.0.1:{port}/secret"),
+    )
+    .expect("action");
+    assert!(!action.execute(&mut metadata).expect("execute"));
+    server.join().expect("server");
+}
+
+#[test]
 fn redirect_header_cross_host_keeps_existing_authorization() {
     use std::io::Write;
     use std::net::TcpListener;

@@ -103,8 +103,9 @@ impl Action for RedirectHeader {
             .map(|authority| outgoing_host(authority, &url))
             .unwrap_or_else(|| client::authority_string(&url));
         // Go's client turns `URL.User` into Basic auth unless the intercepted
-        // request already carries an Authorization value.
-        let authorization = client::basic_authorization(&url);
+        // request already carries an Authorization value. The raw replacement
+        // text is needed because `url::Url` drops an empty `@` userinfo.
+        let authorization = client::basic_authorization(&url, raw_has_userinfo(&request_url));
 
         let result = run_blocking(|| {
             client::send_request(
@@ -155,6 +156,17 @@ fn go_authority(raw_url: &str) -> Option<&str> {
         Some((_, host)) => host,
         None => authority,
     })
+}
+
+/// Whether the raw replacement URL has a userinfo component. `url::Url`
+/// normalizes an empty `http://@host/` userinfo away, but Go's `URL.User` stays
+/// non-nil and its client still sends the empty Basic credentials.
+fn raw_has_userinfo(raw_url: &str) -> bool {
+    let Some((_, rest)) = raw_url.split_once("://") else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..end].contains('@')
 }
 
 /// Go's `httpguts.PunycodeHostPort` for the outgoing `Host` header. An ASCII
@@ -209,6 +221,15 @@ mod tests {
             Some("[2001:db8::1]:8080")
         );
         assert_eq!(go_authority("/relative"), None);
+    }
+
+    #[test]
+    fn raw_userinfo_detection_keeps_empty_userinfo() {
+        assert!(!raw_has_userinfo("http://example.com/x"));
+        assert!(raw_has_userinfo("http://user:pass@example.com/x"));
+        assert!(raw_has_userinfo("http://@example.com/x"));
+        // An `@` in the path is not userinfo.
+        assert!(!raw_has_userinfo("http://example.com/user@example"));
     }
 
     #[test]

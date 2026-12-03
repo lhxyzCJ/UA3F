@@ -42,10 +42,14 @@ const FAKE_IPS: &[&str] = &["198.18.0.0/16", "28.0.0.1/8", "198.18.0.1/15"];
 
 /// Linux `SOMAXCONN` (`syscall.SOMAXCONN`, 128 on Linux amd64). Go's
 /// `maxListenerBacklog` uses it for a missing, unparseable or non-positive
-/// `somaxconn` value. A positive value is returned as-is; the kernel clamps it
-/// to `somaxconn` at `listen(2)` time.
+/// `somaxconn` value. A parsed value in `1..0xFFFFFF` is used (Go's `dtoi`
+/// reports `>= 0xFFFFFF` as invalid); values above 65535 are clamped by
+/// `maxAckBacklog` on kernels >= 4.1 (effectively `u32::MAX`, so the Rust `i32`
+/// listen API caps at `i32::MAX`). The kernel clamps again at `listen(2)` time.
 /// Keep in sync with `ua3f_api::api::listen_backlog`.
 const FALLBACK_LISTEN_BACKLOG: i32 = 128;
+/// Go `net/parse.go`'s `dtoi` cap: values at or above this fail to parse.
+const GO_DTOI_BIG: i64 = 0x00FF_FFFF;
 
 /// Effective listener backlog used by Go's `net.Listen`: the kernel
 /// `somaxconn` value (`maxListenerBacklog`).
@@ -57,10 +61,20 @@ fn listen_backlog_from(path: &str) -> i32 {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return FALLBACK_LISTEN_BACKLOG;
     };
-    match contents.trim().parse::<i64>() {
-        Ok(backlog) if backlog > 0 => backlog.min(i64::from(i32::MAX)) as i32,
-        _ => FALLBACK_LISTEN_BACKLOG,
+    let Some(token) = contents.split_whitespace().next() else {
+        return FALLBACK_LISTEN_BACKLOG;
+    };
+    let digits: String = token
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    let Ok(backlog) = digits.parse::<i64>() else {
+        return FALLBACK_LISTEN_BACKLOG;
+    };
+    if backlog == 0 || backlog >= GO_DTOI_BIG {
+        return FALLBACK_LISTEN_BACKLOG;
     }
+    backlog.min(i64::from(i32::MAX)) as i32
 }
 
 /// `tproxy.Server`.
@@ -767,11 +781,18 @@ mod tests {
         std::fs::write(path, "2048\n").expect("write somaxconn");
         assert_eq!(listen_backlog_from(path), 2048);
 
-        // Positive values are passed through (the kernel clamps at listen(2)).
+        // Go's `dtoi` accepts values below 0xFFFFFF; listen(2) clamps larger
+        // positive values to the kernel somaxconn.
         std::fs::write(path, "70000\n").expect("write somaxconn");
         assert_eq!(listen_backlog_from(path), 70000);
-        std::fs::write(path, "2147483648\n").expect("write somaxconn");
-        assert_eq!(listen_backlog_from(path), i32::MAX);
+        for too_large in ["16777215\n", "2147483648\n"] {
+            std::fs::write(path, too_large).expect("write somaxconn");
+            assert_eq!(
+                listen_backlog_from(path),
+                FALLBACK_LISTEN_BACKLOG,
+                "Go dtoi rejects {too_large:?}"
+            );
+        }
 
         // 0, negative and unparseable values fall back to Linux SOMAXCONN.
         for invalid in ["0\n", "-1\n", "nonsense\n"] {

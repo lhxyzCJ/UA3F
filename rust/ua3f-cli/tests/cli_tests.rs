@@ -291,7 +291,9 @@ fn numeric_flags_use_go_base_zero_parsing() {
         "1_000",
     ])
     .expect("parse");
-    // Viper keeps the flag's original text; config decoding applies base-0.
+    // Rust keeps the flag's original text and config decoding applies base-0;
+    // Go's pflag String() is canonical decimal, which decodes to the same
+    // number for every accepted spelling.
     assert_eq!(cli.desync_reorder_bytes.as_deref(), Some("010"));
     assert_eq!(cli.desync_reorder_packets.as_deref(), Some("1_000"));
 

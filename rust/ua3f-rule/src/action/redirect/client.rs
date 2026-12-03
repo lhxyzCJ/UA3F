@@ -198,16 +198,18 @@ pub(super) fn authority_string(url: &Url) -> String {
 }
 
 /// Go's implicit `Authorization` header for a URL with userinfo:
-/// `Basic base64(user:pass)` where both parts are percent-decoded by
-/// `URL.User`. Returns `None` when the URL carries no userinfo.
-pub(super) fn basic_authorization(url: &Url) -> Option<String> {
-    if url.username().is_empty() && url.password().is_none() {
+/// `Basic base64(user:pass)` where both parts come from the percent-decoded
+/// `URL.User`. `has_userinfo` comes from the raw replacement URL because
+/// `url::Url` drops an empty userinfo such as `http://@host/`, while Go keeps
+/// `URL.User` non-nil and still sends `Basic Og==`.
+pub(super) fn basic_authorization(url: &Url, has_userinfo: bool) -> Option<String> {
+    if !has_userinfo {
         return None;
     }
-    let mut credentials = String::from(url.username());
-    credentials.push(':');
+    let mut credentials = percent_encoding::percent_decode_str(url.username()).collect::<Vec<u8>>();
+    credentials.push(b':');
     if let Some(password) = url.password() {
-        credentials.push_str(password);
+        credentials.extend(percent_encoding::percent_decode_str(password));
     }
     let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
     Some(format!("Basic {encoded}"))

@@ -360,11 +360,12 @@ fn test_packet_ipv6_hop_by_hop_jumbo_payload_length() {
     assert_eq!(packet.payload.len(), payload.len());
 
     // Rust writes IPv6 length 0 and puts the complete extension+TCP+payload
-    // length in the Hop-by-Hop jumbo option. gopacket v1.1.19 cannot process
-    // this vector: its jumbo decode path does not skip the HBH before parsing
-    // TCP, and its serializer rejects the resulting length. Go UA3F therefore
-    // returns the decode error and the NFQUEUE worker accepts the packet
-    // unchanged; Rust's jumbogram support is a deliberate RFC-correct superset.
+    // length in the Hop-by-Hop jumbo option. gopacket v1.1.19 cannot decode
+    // this vector: its jumbo branch leaves the HBH in `Payload`, so the TCP
+    // decode fails (gopacket can serialize a synthetic jumbo packet, but Go
+    // UA3F never reaches that path). Go UA3F therefore returns the decode error
+    // and the NFQUEUE worker accepts the packet unchanged; Rust's jumbogram
+    // support is a deliberate RFC-correct superset.
     let serialized = packet.serialize().unwrap();
     assert_eq!(serialized[6], wire::PROTO_HOP_BY_HOP);
     assert_eq!(u16::from_be_bytes([serialized[4], serialized[5]]), 0);

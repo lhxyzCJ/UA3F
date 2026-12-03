@@ -7,9 +7,11 @@
 //! the payload length includes the extension header, and the extension's own
 //! next-header is TCP. For a few edge vectors Rust is intentionally more
 //! permissive/RFC-correct where gopacket errors or behaves differently:
-//! a Pad1-only HBH header and the RFC 2675 jumbogram form are decoded and
-//! serialized here, while gopacket v1.1.19 rejects them (SerializeTo length
-//! errors, and the jumbo decode path parses TCP from the HBH bytes). A
+//! a Pad1-only HBH header is serialized here while gopacket v1.1.19 rejects it
+//! (Pad1 padding/length), and the RFC 2675 jumbogram form is decoded here while
+//! gopacket's jumbo decode leaves the HBH in `Payload` so its TCP decode fails
+//! (gopacket can serialize a synthetic jumbo packet, but Go UA3F never reaches
+//! that path from this wire form). A
 //! synthetic HBH layer whose next-header is UDP while a TCP segment follows is
 //! rewritten to TCP here, while gopacket writes the layer's next-header
 //! verbatim; that combination is unreachable from a normal decode because
