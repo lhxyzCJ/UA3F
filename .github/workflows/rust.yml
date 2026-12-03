@@ -120,10 +120,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl
-      - name: Install cross and aarch64 binutils
+      - name: Install cross, aarch64 binutils and qemu
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends \
+            binutils-aarch64-linux-gnu qemu-user-static
       - uses: taiki-e/install-action@v2
         with:
           tool: cross
@@ -142,12 +143,15 @@ jobs:
             readelf -d target/aarch64-unknown-linux-musl/release/ua3f
             exit 1
           fi
+          version="$(qemu-aarch64-static target/aarch64-unknown-linux-musl/release/ua3f -v)"
+          echo "$version"
+          [[ "$version" == *"UA3F version"* ]]
           aarch64-linux-gnu-strip target/aarch64-unknown-linux-musl/release/ua3f
-          mkdir -p dist
-          cp target/aarch64-unknown-linux-musl/release/ua3f \
-            "dist/ua3f-rust-${GITHUB_SHA::7}-openwrt-aarch64"
+          mkdir -p dist/pkg
+          cp target/aarch64-unknown-linux-musl/release/ua3f dist/pkg/ua3f
           tar -czf "dist/ua3f-rust-${GITHUB_SHA::7}-openwrt-aarch64.tar.gz" \
-            -C dist "ua3f-rust-${GITHUB_SHA::7}-openwrt-aarch64"
+            -C dist/pkg ua3f
+          rm -rf dist/pkg
           sha256sum dist/*.tar.gz > dist/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
