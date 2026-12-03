@@ -99,7 +99,7 @@ fn parses_the_go_flag_surface() {
     assert_eq!(cli.rewrite_mode.as_deref(), Some("RULE"));
     assert_eq!(cli.api_server.as_deref(), Some("127.0.0.1:9090"));
     assert_eq!(cli.mitm, Some(true));
-    assert_eq!(cli.l3_rewrite_ttl_value, Some(42));
+    assert_eq!(cli.l3_rewrite_ttl_value.as_deref(), Some("42"));
     assert_eq!(cli.desync_reorder, Some(true));
     assert_eq!(cli.desync_inject, Some(true));
     assert_eq!(cli.bpf_offload, Some(true));
@@ -277,10 +277,10 @@ fn numeric_flags_use_go_base_zero_parsing() {
         "0o7",
     ])
     .expect("parse");
-    assert_eq!(cli.l3_rewrite_ttl_value, Some(64));
-    assert_eq!(cli.desync_reorder_bytes, Some(4096));
-    assert_eq!(cli.desync_reorder_packets, Some(8));
-    assert_eq!(cli.desync_inject_ttl, Some(7));
+    assert_eq!(cli.l3_rewrite_ttl_value.as_deref(), Some("0x40"));
+    assert_eq!(cli.desync_reorder_bytes.as_deref(), Some("0x1_000"));
+    assert_eq!(cli.desync_reorder_packets.as_deref(), Some("0b1000"));
+    assert_eq!(cli.desync_inject_ttl.as_deref(), Some("0o7"));
 
     // The same base-0 rules apply to unsigned flags (`010` is octal).
     let cli = Cli::try_parse_from([
@@ -291,8 +291,9 @@ fn numeric_flags_use_go_base_zero_parsing() {
         "1_000",
     ])
     .expect("parse");
-    assert_eq!(cli.desync_reorder_bytes, Some(8));
-    assert_eq!(cli.desync_reorder_packets, Some(1000));
+    // Viper keeps the flag's original text; config decoding applies base-0.
+    assert_eq!(cli.desync_reorder_bytes.as_deref(), Some("010"));
+    assert_eq!(cli.desync_reorder_packets.as_deref(), Some("1_000"));
 
     // Go's `Int`/pflag accepts negative values (and rejects them later during
     // validation).
@@ -301,7 +302,7 @@ fn numeric_flags_use_go_base_zero_parsing() {
 }
 
 #[test]
-fn numeric_flags_reject_invalid_octal_and_width_overflow_at_parse_time() {
+fn numeric_flags_reject_invalid_octal_at_parse_time_and_width_at_config_time() {
     // `08080` and `09` are invalid base-0 octal, matching Go's
     // `strconv.ParseInt: parsing "...": invalid syntax`.
     for argument in ["08080", "09"] {
@@ -311,23 +312,23 @@ fn numeric_flags_reject_invalid_octal_and_width_overflow_at_parse_time() {
         assert!(error.contains("invalid syntax"), "-p {argument}: {error}");
     }
 
-    // Go's pflag accepts 64-bit uints, but mapstructure then enforces the
-    // destination width; fail early with its message.
+    // Go's pflag accepts 64-bit uints; Viper passes the changed value as a
+    // string and mapstructure enforces the destination width during config
+    // build, so parsing succeeds and `settings()` fails.
     for (flag, value, type_name) in [
         ("--desync-reorder-bytes", "4294967296", "uint32"),
         ("--desync-reorder-packets", "4294967297", "uint32"),
         ("--desync-inject-ttl", "256", "uint8"),
     ] {
-        let error = Cli::try_parse_from(["ua3f", flag, value])
-            .expect_err("out-of-range value must fail")
-            .to_string();
+        let cli = Cli::try_parse_from(["ua3f", flag, value]).expect("pflag parse");
+        let error = cli.config().expect_err("width is checked while building config");
         assert!(
-            error.contains(&format!("cannot parse value as '{type_name}'")),
+            error.to_string().contains(type_name),
             "{flag} {value}: {error}"
         );
     }
 
-    // Destination-width upper bounds are accepted.
+    // Destination-width upper bounds are accepted by both stages.
     let cli = Cli::try_parse_from([
         "ua3f",
         "--desync-reorder-bytes",
@@ -336,8 +337,12 @@ fn numeric_flags_reject_invalid_octal_and_width_overflow_at_parse_time() {
         "255",
     ])
     .expect("parse");
-    assert_eq!(cli.desync_reorder_bytes, Some(u64::from(u32::MAX)));
-    assert_eq!(cli.desync_inject_ttl, Some(u64::from(u8::MAX)));
+    assert_eq!(
+        cli.desync_reorder_bytes.as_deref(),
+        Some("4294967295")
+    );
+    assert_eq!(cli.desync_inject_ttl.as_deref(), Some("255"));
+    cli.config().expect("upper bounds are valid");
 }
 
 #[test]
@@ -440,12 +445,14 @@ fn version_ignores_invalid_typed_config() {
     assert_eq!(stdout(&output), format!("UA3F version {APP_VERSION}\n"));
 
     // Out-of-range/negative numeric flags are accepted by clap (Go's Int/Uint
-    // widths) and must not be validated before `-v` runs. The uint32/uint8
-    // flags are an exception: their width failure is a parse error.
+    // widths) and must not be validated before `-v` runs, including the
+    // uint32/uint8 flags whose width is enforced only during config build.
     for args in [
         vec!["-p", "-1", "-v"],
         vec!["-p", "65536", "-v"],
         vec!["--l3-rewrite-ttl-value", "256", "-v"],
+        vec!["--desync-reorder-bytes", "4294967296", "-v"],
+        vec!["--desync-inject-ttl", "256", "-v"],
     ] {
         let output = ua3f_command().args(args).output().expect("run ua3f");
         assert!(output.status.success(), "{}", stderr(&output));

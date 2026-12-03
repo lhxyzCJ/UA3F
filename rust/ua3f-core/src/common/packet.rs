@@ -1,5 +1,21 @@
 //! Port of `internal/common/packet.go`: a decoded NFQUEUE layer-3 packet
 //! (IPv4/IPv6 + TCP) that can be rewritten and serialized back.
+//!
+//! IPv6 Hop-by-Hop handling is a deliberate RFC-correct superset of gopacket
+//! v1.1.19. For ordinary valid HBH+TCP packets (with valid PadN options) the
+//! wire output matches gopacket's: the fixed header's next-header is Hop-by-Hop,
+//! the payload length includes the extension header, and the extension's own
+//! next-header is TCP. For a few edge vectors Rust is intentionally more
+//! permissive/RFC-correct where gopacket errors or behaves differently:
+//! a Pad1-only HBH header and the RFC 2675 jumbogram form are decoded and
+//! serialized here, while gopacket v1.1.19 rejects them (SerializeTo length
+//! errors, and the jumbo decode path parses TCP from the HBH bytes). A
+//! synthetic HBH layer whose next-header is UDP while a TCP segment follows is
+//! rewritten to TCP here, while gopacket writes the layer's next-header
+//! verbatim; that combination is unreachable from a normal decode because
+//! neither implementation parses TCP when HBH says UDP. On gopacket decode
+//! errors Go UA3F returns the error and the NFQUEUE worker accepts the packet
+//! unchanged, so those packets are not rewritten there.
 
 use std::net::IpAddr;
 
@@ -351,7 +367,9 @@ pub struct Packet {
     pub dst_ip: IpAddr,
     pub is_ipv6: bool,
     /// Raw IPv6 Hop-by-Hop header bytes retained from decoding. gopacket's
-    /// `IPv6` layer keeps this header and serializes it again.
+    /// `IPv6` layer keeps this header and serializes it again; see the module
+    /// docs for the deliberate RFC-correct deviations on malformed/Pad1-only
+    /// and jumbogram inputs.
     pub hop_by_hop: Option<Vec<u8>>,
     /// TCP payload.
     pub payload: Vec<u8>,

@@ -8,7 +8,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{
@@ -303,11 +305,13 @@ fn normalize_bind_addr(addr: &str) -> String {
     }
 }
 
-/// Linux `SOMAXCONN`; Go's `net.Listen` uses the kernel-derived
-/// `somaxconn` and falls back to this value when it cannot be read.
+/// Linux `SOMAXCONN` (`syscall.SOMAXCONN`, 128 on Linux amd64). Go's
+/// `maxListenerBacklog` falls back to it for a missing, unparseable or
+/// non-positive `somaxconn` value; a positive value is used as-is (the kernel
+/// clamps it to `somaxconn` again at `listen(2)` time).
 /// Keep in sync with `ua3f_server::tproxy::listen_backlog`, which applies the
 /// same policy to the tproxy/redirect listeners.
-const FALLBACK_LISTEN_BACKLOG: i32 = 4096;
+const FALLBACK_LISTEN_BACKLOG: i32 = 128;
 
 fn listen_backlog() -> i32 {
     listen_backlog_from("/proc/sys/net/core/somaxconn")
@@ -317,8 +321,8 @@ fn listen_backlog_from(path: &str) -> i32 {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return FALLBACK_LISTEN_BACKLOG;
     };
-    match contents.trim().parse::<i32>() {
-        Ok(backlog) if (1..(1 << 16)).contains(&backlog) => backlog,
+    match contents.trim().parse::<i64>() {
+        Ok(backlog) if backlog > 0 => backlog.min(i64::from(i32::MAX)) as i32,
         _ => FALLBACK_LISTEN_BACKLOG,
     }
 }
@@ -422,13 +426,27 @@ async fn serve_api_connection(
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
     router: Router,
+    shutdown: watch::Receiver<bool>,
+) {
+    serve_api_connection_with_timeouts(stream, peer, router, shutdown, Timeouts::default()).await;
+}
+
+async fn serve_api_connection_with_timeouts(
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    router: Router,
     mut shutdown: watch::Receiver<bool>,
+    timeouts: Timeouts,
 ) {
     // Set only when the router actually returns `101 Switching Protocols`.
     // A request that merely carries upgrade-looking headers but is rejected
     // (or served chunked) must keep its normal read deadlines.
     let upgraded = Arc::new(AtomicBool::new(false));
-    let io = TokioIo::new(TimeoutIo::new(stream, upgraded.clone()));
+    let io = TokioIo::new(TimeoutIo::with_timeouts(
+        stream,
+        upgraded.clone(),
+        timeouts,
+    ));
     let read_upgraded = upgraded.clone();
     let service = router
         .layer(Extension(ConnectInfo(peer)))
@@ -449,7 +467,7 @@ async fn serve_api_connection(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(API_IDLE_TIMEOUT + API_READ_HEADER_TIMEOUT);
+        .header_read_timeout(timeouts.idle + timeouts.header);
     let mut connection = std::pin::pin!(builder.serve_connection_with_upgrades(io, hyper_service));
 
     let mut graceful = false;
@@ -474,19 +492,46 @@ async fn serve_api_connection(
 /// * initial request headers and each later request's headers must arrive
 ///   within [`API_READ_HEADER_TIMEOUT`] once the first byte is seen;
 /// * a request (headers plus body) must finish within [`API_READ_TIMEOUT`];
-/// * an idle keep-alive connection is closed after [`API_IDLE_TIMEOUT`];
+/// * an idle keep-alive connection is closed after [`API_IDLE_TIMEOUT`],
+///   counted from the last response write (Go starts it when the response
+///   finishes);
 /// * a successful WebSocket upgrade is exempt from the read deadlines because
 ///   the upgraded connection is long-lived (Go leaves the hijacked connection
 ///   open as well).
+///
+/// Production uses [`Timeouts::default`]; tests scale them down.
+#[derive(Debug, Clone, Copy)]
+struct Timeouts {
+    header: Duration,
+    read: Duration,
+    idle: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            header: API_READ_HEADER_TIMEOUT,
+            read: API_READ_TIMEOUT,
+            idle: API_IDLE_TIMEOUT,
+        }
+    }
+}
+
 struct TimeoutIo {
     inner: tokio::net::TcpStream,
     phase: ReadPhase,
     upgraded: Arc<AtomicBool>,
     deadline: Option<Instant>,
     request_started: Instant,
+    timeouts: Timeouts,
+    /// A response has been written for the current request; if hyper polls for
+    /// the next request after the body finished but before the last response
+    /// write (e.g. an early response), that read may arm the idle deadline.
+    wrote_since_request: bool,
     header_buf: Vec<u8>,
     body_remaining: Option<u64>,
     body_chunked: bool,
+    chunk_phase: ChunkPhase,
     chunk_tail: Vec<u8>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     sleep_deadline: Option<Instant>,
@@ -498,6 +543,23 @@ enum ReadPhase {
     Body,
     Idle,
     Upgraded,
+}
+
+/// Incremental parser for chunked body framing; only used to know when the
+/// request body (including its trailer section) ends so the 10 s body deadline
+/// can be dropped and the 60 s idle deadline started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkPhase {
+    /// Waiting for a chunk-size line.
+    Size,
+    /// Consuming the remaining bytes of a chunk's data.
+    Data(u64),
+    /// Waiting for the CRLF that terminates a chunk's data.
+    DataEnd,
+    /// Waiting for trailer lines; an empty line ends the body.
+    Trailer,
+    /// Terminal chunk and trailer section seen (or malformed framing).
+    Done,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -513,17 +575,24 @@ struct RequestPlan {
 }
 
 impl TimeoutIo {
-    fn new(inner: tokio::net::TcpStream, upgraded: Arc<AtomicBool>) -> Self {
+    fn with_timeouts(
+        inner: tokio::net::TcpStream,
+        upgraded: Arc<AtomicBool>,
+        timeouts: Timeouts,
+    ) -> Self {
         let now = Instant::now();
         Self {
             inner,
             phase: ReadPhase::Headers,
             upgraded,
-            deadline: Some(now + API_READ_HEADER_TIMEOUT),
+            deadline: Some(now + timeouts.header),
             request_started: now,
+            timeouts,
+            wrote_since_request: false,
             header_buf: Vec::new(),
             body_remaining: None,
             body_chunked: false,
+            chunk_phase: ChunkPhase::Size,
             chunk_tail: Vec::new(),
             sleep: None,
             sleep_deadline: None,
@@ -537,6 +606,7 @@ impl TimeoutIo {
             self.header_buf.clear();
             self.body_remaining = None;
             self.body_chunked = false;
+            self.chunk_phase = ChunkPhase::Size;
             self.chunk_tail.clear();
         }
     }
@@ -546,7 +616,7 @@ impl TimeoutIo {
             return Poll::Pending;
         };
         if self.sleep_deadline != Some(deadline) {
-            self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline.into())));
+            self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline)));
             self.sleep_deadline = Some(deadline);
         }
         let Some(sleep) = self.sleep.as_mut() else {
@@ -566,7 +636,7 @@ impl TimeoutIo {
         match self.phase {
             ReadPhase::Headers => {
                 self.header_buf.extend_from_slice(data);
-                self.finish_headers_if_complete(now);
+                self.finish_headers_if_complete();
             }
             ReadPhase::Idle => {
                 // First byte of the next request: Go starts the 5 s header
@@ -574,17 +644,18 @@ impl TimeoutIo {
                 // up to IdleTimeout before that.
                 self.phase = ReadPhase::Headers;
                 self.request_started = now;
-                self.deadline = Some(now + API_READ_HEADER_TIMEOUT);
+                self.wrote_since_request = false;
+                self.deadline = Some(now + self.timeouts.header);
                 self.header_buf.clear();
                 self.header_buf.extend_from_slice(data);
-                self.finish_headers_if_complete(now);
+                self.finish_headers_if_complete();
             }
-            ReadPhase::Body => self.observe_body(data, now),
+            ReadPhase::Body => self.observe_body(data),
             ReadPhase::Upgraded => {}
         }
     }
 
-    fn finish_headers_if_complete(&mut self, now: Instant) {
+    fn finish_headers_if_complete(&mut self) {
         let Some(end) = find_header_end(&self.header_buf) else {
             // Let hyper reject oversized headers; do not grow without bound.
             if self.header_buf.len() > 64 * 1024 {
@@ -598,48 +669,73 @@ impl TimeoutIo {
         let plan = parse_request_head(&header);
 
         match plan.body {
-            BodyPlan::None => self.start_idle(now),
+            BodyPlan::None => self.start_idle(),
             BodyPlan::Length(remaining) => {
                 self.phase = ReadPhase::Body;
                 self.body_chunked = false;
+                self.chunk_phase = ChunkPhase::Size;
                 self.chunk_tail.clear();
-                self.deadline = Some(self.request_started + API_READ_TIMEOUT);
+                self.deadline = Some(self.request_started + self.timeouts.read);
                 self.body_remaining = Some(remaining);
-                self.observe_body(&leftover, now);
+                self.observe_body(&leftover);
             }
             BodyPlan::Chunked => {
                 self.phase = ReadPhase::Body;
                 self.body_chunked = true;
                 self.body_remaining = None;
+                self.chunk_phase = ChunkPhase::Size;
                 self.chunk_tail.clear();
-                self.deadline = Some(self.request_started + API_READ_TIMEOUT);
-                self.observe_body(&leftover, now);
+                self.deadline = Some(self.request_started + self.timeouts.read);
+                self.observe_body(&leftover);
             }
         }
     }
 
-    fn observe_body(&mut self, data: &[u8], now: Instant) {
+    fn observe_body(&mut self, data: &[u8]) {
         if let Some(remaining) = self.body_remaining {
             let read = data.len() as u64;
             if read >= remaining {
-                self.start_idle(now);
+                self.start_idle();
             } else {
                 self.body_remaining = Some(remaining - read);
             }
             return;
         }
-        if self.body_chunked && chunked_body_complete(&mut self.chunk_tail, data) {
-            self.start_idle(now);
+        if self.body_chunked
+            && chunked_body_complete(&mut self.chunk_phase, &mut self.chunk_tail, data)
+        {
+            self.start_idle();
         }
     }
 
-    fn start_idle(&mut self, now: Instant) {
+    /// Enter the keep-alive wait phase without a deadline. Go arms
+    /// `IdleTimeout` only after the response finishes; hyper may already poll
+    /// the read half while the handler is still running, so a per-request
+    /// response write (`observe_write`) arms the timer and refreshes it for
+    /// streaming responses. A read while idle arms the fallback deadline only
+    /// when a response was already written for this request.
+    fn start_idle(&mut self) {
         self.phase = ReadPhase::Idle;
-        self.deadline = Some(now + API_IDLE_TIMEOUT);
+        self.deadline = None;
+        self.sleep = None;
+        self.sleep_deadline = None;
         self.header_buf.clear();
         self.body_remaining = None;
         self.body_chunked = false;
+        self.chunk_phase = ChunkPhase::Size;
         self.chunk_tail.clear();
+    }
+
+    /// Response bytes were written: the last write of a response is what ends
+    /// Go's request handling and starts the idle clock.
+    fn observe_write(&mut self, written: usize) {
+        if written == 0 {
+            return;
+        }
+        self.wrote_since_request = true;
+        if self.phase == ReadPhase::Idle {
+            self.deadline = Some(Instant::now() + self.timeouts.idle);
+        }
     }
 }
 
@@ -648,6 +744,12 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .map(|index| index + 4)
+}
+
+fn find_crlf(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(2)
+        .position(|window| window == b"\r\n")
 }
 
 fn trim_ows(mut value: &[u8]) -> &[u8] {
@@ -710,17 +812,88 @@ fn parse_request_head(header: &[u8]) -> RequestPlan {
     RequestPlan { body }
 }
 
-/// Best-effort detection of the terminal `0\r\n\r\n` chunk (possibly split
-/// across reads). Trailer headers after the zero chunk are accepted with the
-/// same rolling-window search.
-fn chunked_body_complete(tail: &mut Vec<u8>, data: &[u8]) -> bool {
-    let mut window = Vec::with_capacity(tail.len() + data.len());
-    window.extend_from_slice(tail);
-    window.extend_from_slice(data);
-    let complete = window.windows(5).any(|candidate| candidate == b"0\r\n\r\n");
-    let keep = window.len().saturating_sub(4);
-    *tail = window[keep..].to_vec();
-    complete
+/// Incrementally parse chunked framing, including the trailer section after
+/// the terminal `0` chunk. The caller feeds every body read into `tail`; the
+/// buffer only retains bytes that are part of a partial chunk-size, data
+/// CRLF or trailer line. Returns `true` once the final empty trailer line has
+/// been seen (or the framing is malformed, in which case hyper will reject the
+/// request anyway).
+fn chunked_body_complete(phase: &mut ChunkPhase, tail: &mut Vec<u8>, data: &[u8]) -> bool {
+    /// Bound a never-terminated chunk-size/trailer line so a malicious client
+    /// cannot grow the rolling buffer without bound.
+    const MAX_CHUNK_LINE: usize = 8 * 1024;
+    const MAX_TRAILER: usize = 64 * 1024;
+
+    tail.extend_from_slice(data);
+    let mut consumed = 0;
+
+    loop {
+        match *phase {
+            ChunkPhase::Size => {
+                let rest = &tail[consumed..];
+                let Some(end) = find_crlf(rest) else {
+                    if rest.len() > MAX_CHUNK_LINE {
+                        *phase = ChunkPhase::Done;
+                    }
+                    break;
+                };
+                let line = &rest[..end];
+                let size = line.split(|byte| *byte == b';').next().unwrap_or(line);
+                consumed += end + 2;
+                match std::str::from_utf8(trim_ows(size))
+                    .ok()
+                    .and_then(|size| u64::from_str_radix(size, 16).ok())
+                {
+                    Some(0) => *phase = ChunkPhase::Trailer,
+                    Some(size) => *phase = ChunkPhase::Data(size),
+                    None => *phase = ChunkPhase::Done,
+                }
+            }
+            ChunkPhase::Data(remaining) => {
+                let available = (tail.len() - consumed) as u64;
+                let take = remaining.min(available);
+                consumed += take as usize;
+                let remaining = remaining - take;
+                if remaining == 0 {
+                    *phase = ChunkPhase::DataEnd;
+                } else {
+                    *phase = ChunkPhase::Data(remaining);
+                    break;
+                }
+            }
+            ChunkPhase::DataEnd => {
+                let rest = &tail[consumed..];
+                if rest.len() < 2 {
+                    break;
+                }
+                if rest.starts_with(b"\r\n") {
+                    consumed += 2;
+                    *phase = ChunkPhase::Size;
+                } else {
+                    *phase = ChunkPhase::Done;
+                }
+            }
+            ChunkPhase::Trailer => {
+                let rest = &tail[consumed..];
+                let Some(end) = find_crlf(rest) else {
+                    if rest.len() > MAX_TRAILER {
+                        *phase = ChunkPhase::Done;
+                    }
+                    break;
+                };
+                consumed += end + 2;
+                if end == 0 {
+                    *phase = ChunkPhase::Done;
+                }
+            }
+            ChunkPhase::Done => break,
+        }
+    }
+
+    if consumed > 0 {
+        tail.drain(..consumed);
+    }
+    *phase == ChunkPhase::Done
 }
 
 impl AsyncRead for TimeoutIo {
@@ -730,6 +903,16 @@ impl AsyncRead for TimeoutIo {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.enter_upgraded_if_needed();
+        // Go arms the idle read deadline after the response is finished.
+        // Hyper may poll the read half while the handler is still running, so
+        // only fall back to arming here when a response write already happened
+        // (normal responses arm/refresh the deadline in `observe_write`).
+        if self.phase == ReadPhase::Idle
+            && self.deadline.is_none()
+            && self.wrote_since_request
+        {
+            self.deadline = Some(Instant::now() + self.timeouts.idle);
+        }
         if let Poll::Ready(error) = self.poll_deadline(cx) {
             return Poll::Ready(error);
         }
@@ -754,7 +937,13 @@ impl AsyncWrite for TimeoutIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                self.observe_write(written);
+                Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -770,7 +959,13 @@ impl AsyncWrite for TimeoutIo {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(written)) => {
+                self.observe_write(written);
+                Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -1299,6 +1494,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::http::Request as HttpRequest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
     use ua3f_core::common::{Metadata, RewriteDecision, Rule as CommonRule, ServerError};
@@ -1995,7 +2191,18 @@ mod tests {
         ));
         std::fs::write(&path, "2048\n").unwrap();
         assert_eq!(listen_backlog_from(path.to_str().unwrap()), 2048);
+        // Go's maxListenerBacklog accepts values above 64 KiB; listen(2)
+        // clamps them to the kernel somaxconn value.
+        std::fs::write(&path, "70000\n").unwrap();
+        assert_eq!(listen_backlog_from(path.to_str().unwrap()), 70000);
+        std::fs::write(&path, "2147483648\n").unwrap();
+        assert_eq!(listen_backlog_from(path.to_str().unwrap()), i32::MAX);
         std::fs::write(&path, "0\n").unwrap();
+        assert_eq!(
+            listen_backlog_from(path.to_str().unwrap()),
+            FALLBACK_LISTEN_BACKLOG
+        );
+        std::fs::write(&path, "-1\n").unwrap();
         assert_eq!(
             listen_backlog_from(path.to_str().unwrap()),
             FALLBACK_LISTEN_BACKLOG
@@ -2010,6 +2217,7 @@ mod tests {
             listen_backlog_from("/nonexistent/ua3f-somaxconn"),
             FALLBACK_LISTEN_BACKLOG
         );
+        assert_eq!(FALLBACK_LISTEN_BACKLOG, 128);
         assert!(listen_backlog() > 0);
     }
 
@@ -2032,12 +2240,261 @@ mod tests {
     }
 
     #[test]
-    fn chunked_terminal_marker_can_span_reads() {
-        let mut tail = Vec::new();
-        assert!(!chunked_body_complete(&mut tail, b"0\r\n"));
-        assert!(chunked_body_complete(&mut tail, b"\r\n"));
-        let mut tail = Vec::new();
-        assert!(!chunked_body_complete(&mut tail, b"hello0\r\n\r"));
-        assert!(chunked_body_complete(&mut tail, b"\n"));
+    fn chunked_terminal_chunk_and_trailers_can_span_reads() {
+        let feed = |parts: &[&[u8]]| {
+            let mut phase = ChunkPhase::Size;
+            let mut tail = Vec::new();
+            let mut complete = false;
+            for part in parts {
+                complete = chunked_body_complete(&mut phase, &mut tail, part);
+            }
+            complete
+        };
+
+        // Plain terminal chunk split mid-marker.
+        assert!(!feed(&[b"5\r\nhello\r\n0\r\n"]));
+        assert!(feed(&[b"5\r\nhello\r\n0\r\n", b"\r\n"]));
+
+        // `0\r\n\r\n` inside chunk data must not be mistaken for the end.
+        assert!(!feed(&[b"5\r\n0\r\n\r\n\r\n"]));
+        assert!(feed(&[b"5\r\n0\r\n\r\n\r\n", b"0\r\n\r\n"]));
+
+        // Terminal chunk with trailer headers split at arbitrary points.
+        assert!(!feed(&[b"0\r\nX-Checksum: ab"]));
+        assert!(!feed(&[b"0\r\nX-Checksum: ab", b"c\r\n"]));
+        assert!(feed(&[b"0\r\nX-Checksum: ab", b"c\r\n", b"\r\n"]));
+
+        // Chunk extensions are allowed on the terminal chunk.
+        assert!(feed(&[b"0;last=1\r\n\r\n"]));
+    }
+
+    async fn read_until(io: &mut TimeoutIo, marker: &[u8]) -> Vec<u8> {
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 256];
+        while !received.windows(marker.len()).any(|window| window == marker) {
+            let read = io.read(&mut buffer).await.expect("read");
+            assert!(read > 0, "connection closed before {marker:?}");
+            received.extend_from_slice(&buffer[..read]);
+        }
+        received
+    }
+
+    async fn read_http_response(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 256];
+        loop {
+            if let Some(end) = find_header_end(&received) {
+                let headers = String::from_utf8_lossy(&received[..end]).to_ascii_lowercase();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if received.len() >= end + content_length {
+                    return received;
+                }
+            }
+            let read = stream.read(&mut buffer).await.expect("read response");
+            assert!(read > 0, "connection closed while reading the response");
+            received.extend_from_slice(&buffer[..read]);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_deadline_starts_after_the_response_not_the_request() {
+        // Scaled-down Go deadlines: the response takes 300 ms of the old
+        // request-start idle budget (500 ms); only 200 ms would be left.
+        let timeouts = Timeouts {
+            header: Duration::from_secs(1),
+            read: Duration::from_millis(100),
+            idle: Duration::from_millis(500),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            stream
+                .write_all(b"GET /logs HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .expect("first request");
+            // The `/logs` handler streams before its response finishes.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Then wait longer than the old request-start deadline allowed.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            stream
+                .write_all(b"GET /version HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .expect("second request");
+        });
+
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut io = TimeoutIo::with_timeouts(stream, Arc::new(AtomicBool::new(false)), timeouts);
+        let received = read_until(&mut io, b"\r\n\r\n").await;
+        assert!(String::from_utf8_lossy(&received).starts_with("GET /logs"));
+
+        // No read is pending while the handler streams; the old idle deadline
+        // was already running from the request start.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let received = read_until(&mut io, b"\r\n\r\n").await;
+        assert!(String::from_utf8_lossy(&received).starts_with("GET /version"));
+        client.await.expect("client");
+    }
+
+    #[tokio::test]
+    async fn chunked_request_trailer_ends_the_body_deadline() {
+        let timeouts = Timeouts {
+            header: Duration::from_secs(1),
+            read: Duration::from_millis(300),
+            idle: Duration::from_millis(800),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            stream
+                .write_all(
+                    b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n\
+                      5\r\nhello\r\n0\r\nX-Checksum: abc\r\n\r\n",
+                )
+                .await
+                .expect("chunked request");
+            // Longer than the 300 ms request-body deadline; the terminal chunk
+            // and trailer already ended the body, so this is idle time.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            stream
+                .write_all(b"GET /version HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .expect("second request");
+        });
+
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut io = TimeoutIo::with_timeouts(stream, Arc::new(AtomicBool::new(false)), timeouts);
+        let received = read_until(&mut io, b"X-Checksum: abc\r\n\r\n").await;
+        assert!(String::from_utf8_lossy(&received).contains("Transfer-Encoding: chunked"));
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let received = read_until(&mut io, b"\r\n\r\n").await;
+        assert!(String::from_utf8_lossy(&received).starts_with("GET /version"));
+        client.await.expect("client");
+    }
+
+    async fn slow_handler() -> &'static str {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        "slow"
+    }
+
+    async fn start_connection_server(
+        router: Router,
+        timeouts: Timeouts,
+    ) -> (
+        tokio::net::TcpStream,
+        tokio::task::JoinHandle<()>,
+        watch::Sender<bool>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        // Connect before accepting: both ends run on this test's task.
+        let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (stream, peer) = listener.accept().await.expect("accept");
+        let server = tokio::spawn(serve_api_connection_with_timeouts(
+            stream,
+            peer,
+            router,
+            shutdown_rx,
+            timeouts,
+        ));
+        (client, server, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn keep_alive_survives_idle_time_after_a_slow_response() {
+        let timeouts = Timeouts {
+            header: Duration::from_secs(1),
+            read: Duration::from_millis(100),
+            idle: Duration::from_millis(600),
+        };
+        let router = Router::new().route("/slow", get(slow_handler));
+        let (mut client, server, shutdown_tx) =
+            start_connection_server(router, timeouts).await;
+
+        client
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("first request");
+        let response = tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut client))
+            .await
+            .expect("first response timed out");
+        assert!(response.starts_with(b"HTTP/1.1 200"), "first response");
+
+        // Scaled Go scenario: the response took 300 ms of the old 600 ms
+        // request-start idle budget. Waiting 350 ms more must still succeed
+        // because the 60 s (here 600 ms) window starts after the response.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        client
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("second request");
+        let response = tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut client))
+            .await
+            .expect("second response timed out");
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "second response on the same keep-alive connection: {}",
+            String::from_utf8_lossy(&response)
+        );
+
+        drop(client);
+        drop(shutdown_tx);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server task timed out")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn idle_connection_is_closed_after_the_response_timeout() {
+        let timeouts = Timeouts {
+            header: Duration::from_secs(1),
+            read: Duration::from_millis(100),
+            idle: Duration::from_millis(200),
+        };
+        let router = Router::new().route("/slow", get(slow_handler));
+        let (mut client, server, shutdown_tx) =
+            start_connection_server(router, timeouts).await;
+
+        client
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("request");
+        let response = tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut client))
+            .await
+            .expect("response timed out");
+        assert!(response.starts_with(b"HTTP/1.1 200"), "response");
+
+        // The idle deadline is armed after the response write and must close
+        // the connection even though the client sends nothing more.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut buffer = [0u8; 8];
+        let closed = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buffer)).await;
+        assert!(
+            matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
+            "expected the idle connection to be closed, got {closed:?}"
+        );
+
+        drop(client);
+        drop(shutdown_tx);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server task timed out")
+            .expect("server task");
     }
 }

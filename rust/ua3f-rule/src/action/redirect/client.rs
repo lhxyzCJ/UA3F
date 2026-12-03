@@ -14,6 +14,7 @@
 use std::io::{BufReader, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 
+use base64::Engine as _;
 use flate2::read::MultiGzDecoder;
 use http::{header, HeaderMap, HeaderValue};
 use ua3f_core::common::http1::{response_body_allowed, serialize_response};
@@ -47,6 +48,7 @@ pub fn send_request(
     request: &HttpRequest,
     url: &str,
     host: &str,
+    authorization: Option<&str>,
 ) -> Result<(), RedirectError> {
     let parsed = Url::parse(url).map_err(|error| RedirectError::Url(error.to_string()))?;
     let method = request.method.clone();
@@ -56,8 +58,8 @@ pub fn send_request(
     } else {
         host.to_string()
     };
-    let chunked = request.chunked
-        || header_token(&request.headers, header::TRANSFER_ENCODING, "chunked");
+    let chunked =
+        request.chunked || header_token(&request.headers, header::TRANSFER_ENCODING, "chunked");
     let mut headers = request.headers.clone();
     for name in [
         header::HOST,
@@ -67,11 +69,32 @@ pub fn send_request(
     ] {
         headers.remove(name);
     }
+    // The server already answered the client's `Expect: 100-continue`; the
+    // buffered body is sent immediately, so forwarding the expectation would
+    // only make the redirect target wait for an interim response this
+    // synchronous client cannot service.
+    headers.remove(header::EXPECT);
+    // Go's cloned request keeps `Trailer` and writes the declared names in the
+    // head plus their values after the body. ureq has no API to emit chunked
+    // trailers, so the declarations are dropped here; this is an accepted
+    // library-limited wire deviation for cross-host redirects.
     if !headers.contains_key(header::USER_AGENT) {
         headers.insert(
             header::USER_AGENT,
             HeaderValue::from_static(DEFAULT_USER_AGENT),
         );
+    }
+    // Go's `http.Client` adds Basic auth from `URL.User` when the cloned
+    // request has no Authorization value (`Header.Get == ""`, so an empty
+    // value counts as absent). Caller-supplied credentials win.
+    if let Some(value) = authorization {
+        if header_is_empty(&headers, header::AUTHORIZATION) {
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(value)
+                    .map_err(|error| RedirectError::Request(error.to_string()))?,
+            );
+        }
     }
     // Go's transport adds `Accept-Encoding: gzip` only when the request did
     // not already have a (non-empty) `Accept-Encoding` or `Range`, and the
@@ -82,10 +105,7 @@ pub fn send_request(
         && header_is_empty(&headers, header::ACCEPT_ENCODING)
         && header_is_empty(&headers, header::RANGE);
     if added_gzip {
-        headers.insert(
-            header::ACCEPT_ENCODING,
-            HeaderValue::from_static("gzip"),
-        );
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
     }
     if !host.is_empty() {
         headers.insert(
@@ -177,6 +197,22 @@ pub(super) fn authority_string(url: &Url) -> String {
     }
 }
 
+/// Go's implicit `Authorization` header for a URL with userinfo:
+/// `Basic base64(user:pass)` where both parts are percent-decoded by
+/// `URL.User`. Returns `None` when the URL carries no userinfo.
+pub(super) fn basic_authorization(url: &Url) -> Option<String> {
+    if url.username().is_empty() && url.password().is_none() {
+        return None;
+    }
+    let mut credentials = String::from(url.username());
+    credentials.push(':');
+    if let Some(password) = url.password() {
+        credentials.push_str(password);
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
+    Some(format!("Basic {encoded}"))
+}
+
 fn relay_response(
     link: &ConnLink,
     response: http::Response<ureq3::Body>,
@@ -193,7 +229,12 @@ fn relay_response(
     let body_allowed = response_body_allowed(status)
         && !is_head
         && status != http::StatusCode::SWITCHING_PROTOCOLS;
-    let gzip_body = decode_gzip && header_token(&headers, header::CONTENT_ENCODING, "gzip");
+    let gzip_body = decode_gzip
+        && headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().eq_ignore_ascii_case("gzip"))
+            .unwrap_or(false);
     // A body with neither Content-Length nor chunked framing (including one
     // ureq would strip for decompression) is close-delimited.
     let unframed = body_allowed && (gzip_body || (!original_chunked && !has_content_length));
@@ -302,10 +343,10 @@ fn build_agent() -> Agent {
         .tls_config(tls)
         .build();
 
-    let connector = ()
-        .chain(ConnectProxyConnector::default())
-        .chain(MarkedTcpConnector)
-        .chain(RustlsConnector::default());
+    let connector =
+        ().chain(ConnectProxyConnector::default())
+            .chain(MarkedTcpConnector)
+            .chain(RustlsConnector::default());
     Agent::with_parts(config, connector, DefaultResolver::default())
 }
 
@@ -366,10 +407,7 @@ impl<In: Transport> Connector<In> for MarkedTcpConnector {
         }
 
         Err(UreqError::Io(last_error.unwrap_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                "Connection refused",
-            )
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "Connection refused")
         })))
     }
 }
@@ -428,9 +466,12 @@ impl Transport for MarkedTransport {
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), UreqError> {
         let timeout = timeout.for_write();
         let stream = &self.stream;
-        Self::apply_timeout(&mut self.timeout_write, timeout, stream, |stream, timeout| {
-            stream.set_write_timeout(timeout)
-        })?;
+        Self::apply_timeout(
+            &mut self.timeout_write,
+            timeout,
+            stream,
+            |stream, timeout| stream.set_write_timeout(timeout),
+        )?;
         let output = &self.buffers.output()[..amount];
         match self.stream.write_all(output) {
             Ok(()) => Ok(()),
@@ -449,9 +490,12 @@ impl Transport for MarkedTransport {
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, UreqError> {
         let timeout = timeout.for_read();
         let stream = &self.stream;
-        Self::apply_timeout(&mut self.timeout_read, timeout, stream, |stream, timeout| {
-            stream.set_read_timeout(timeout)
-        })?;
+        Self::apply_timeout(
+            &mut self.timeout_read,
+            timeout,
+            stream,
+            |stream, timeout| stream.set_read_timeout(timeout),
+        )?;
 
         let input = self.buffers.input_append_buf();
         let amount = match self.stream.read(input) {

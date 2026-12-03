@@ -1829,6 +1829,7 @@ dependencies = [
 name = "ua3f-rule"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "fancy-regex",
  "flate2",
  "http",

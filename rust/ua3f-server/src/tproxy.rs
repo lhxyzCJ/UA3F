@@ -40,9 +40,12 @@ const TPROXY_SIDECAR_MARK: &str = "7894";
 
 const FAKE_IPS: &[&str] = &["198.18.0.0/16", "28.0.0.1/8", "198.18.0.1/15"];
 
-/// Linux `SOMAXCONN`; Go's `net.Listen` falls back to it when
-/// `/proc/sys/net/core/somaxconn` cannot be read or parsed.
-const FALLBACK_LISTEN_BACKLOG: i32 = 4096;
+/// Linux `SOMAXCONN` (`syscall.SOMAXCONN`, 128 on Linux amd64). Go's
+/// `maxListenerBacklog` uses it for a missing, unparseable or non-positive
+/// `somaxconn` value. A positive value is returned as-is; the kernel clamps it
+/// to `somaxconn` at `listen(2)` time.
+/// Keep in sync with `ua3f_api::api::listen_backlog`.
+const FALLBACK_LISTEN_BACKLOG: i32 = 128;
 
 /// Effective listener backlog used by Go's `net.Listen`: the kernel
 /// `somaxconn` value (`maxListenerBacklog`).
@@ -54,8 +57,8 @@ fn listen_backlog_from(path: &str) -> i32 {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return FALLBACK_LISTEN_BACKLOG;
     };
-    match contents.trim().parse::<i32>() {
-        Ok(backlog) if (1..(1 << 16)).contains(&backlog) => backlog,
+    match contents.trim().parse::<i64>() {
+        Ok(backlog) if backlog > 0 => backlog.min(i64::from(i32::MAX)) as i32,
         _ => FALLBACK_LISTEN_BACKLOG,
     }
 }
@@ -764,7 +767,14 @@ mod tests {
         std::fs::write(path, "2048\n").expect("write somaxconn");
         assert_eq!(listen_backlog_from(path), 2048);
 
-        for invalid in ["0\n", "-1\n", "nonsense\n", "70000\n"] {
+        // Positive values are passed through (the kernel clamps at listen(2)).
+        std::fs::write(path, "70000\n").expect("write somaxconn");
+        assert_eq!(listen_backlog_from(path), 70000);
+        std::fs::write(path, "2147483648\n").expect("write somaxconn");
+        assert_eq!(listen_backlog_from(path), i32::MAX);
+
+        // 0, negative and unparseable values fall back to Linux SOMAXCONN.
+        for invalid in ["0\n", "-1\n", "nonsense\n"] {
             std::fs::write(path, invalid).expect("write somaxconn");
             assert_eq!(
                 listen_backlog_from(path),
@@ -777,6 +787,7 @@ mod tests {
             listen_backlog_from("/nonexistent/somaxconn"),
             FALLBACK_LISTEN_BACKLOG
         );
+        assert_eq!(FALLBACK_LISTEN_BACKLOG, 128);
         assert!(listen_backlog() > 0);
     }
 }

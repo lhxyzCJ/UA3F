@@ -29,14 +29,14 @@ use rustls::RootCertStore;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::TlsConnector;
 use ua3f_core::common::http1::{
-    read_request_head, read_response_head, serialize_request, serialize_request_head,
-    serialize_response, serialize_response_head, should_send_continue, BodyPlan, Http1Error,
-    CONTINUE_RESPONSE, MAX_HEADER_BYTES,
+    read_request_head, read_response_head, response_body_allowed, serialize_request,
+    serialize_request_head, serialize_response, serialize_response_head, should_send_continue,
+    BodyFraming, BodyPlan, Http1Error, CONTINUE_RESPONSE, MAX_HEADER_BYTES,
 };
 use ua3f_core::common::ActionType;
 use ua3f_core::common::{
-    decode_body, ConnStream, Direction, HttpRequest, HttpResponse, Metadata, Rewriter, Server,
-    ServerError, TcpConn,
+    decode_body, ConnLink, ConnStream, ConnWriter, Direction, HttpRequest, HttpResponse, Metadata,
+    Rewriter, Server, ServerError, TcpConn,
 };
 use ua3f_core::config::Config;
 use ua3f_core::log::log_info_with_addr;
@@ -54,6 +54,46 @@ pub const SO_MARK: i32 = 0xc9;
 /// `http.DefaultTransport` dials plain proxy requests without `SO_MARK`;
 /// only `CONNECT` goes through `base.Connect` with [`SO_MARK`].
 const PLAIN_HTTP_SO_MARK: i32 = 0;
+
+/// Go's `maxPostHandlerReadBytes`: the maximum unread request body the server
+/// drains before deciding to close instead of reusing the connection.
+const MAX_POST_HANDLER_READ_BYTES: usize = 256 * 1024;
+
+/// An unread request body still sitting on the client connection.
+struct UnreadRequestBody<'a> {
+    reader: &'a mut ua3f_core::common::Http1Reader<OwnedReadHalf>,
+    plan: BodyPlan,
+    /// The request carried `Expect: 100-continue` and received no final
+    /// response before the body was consumed; Go forces a close in that case.
+    expect_unread: bool,
+}
+
+/// Client connection state needed while writing an early response.
+#[derive(Clone, Copy)]
+struct ClientState {
+    keep_alive: bool,
+    version: Version,
+}
+
+/// Captures bytes written by a redirect action during rule evaluation.
+///
+/// The Go redirect actions write their raw HTTP response through
+/// `metadata.ConnLink`. The HTTP proxy has no long-lived `ConnLink`, so the
+/// rewriter gets a small capture link and the bytes are forwarded to the real
+/// client by the request handler.
+struct RedirectCapture {
+    bytes: std::sync::Mutex<Vec<u8>>,
+}
+
+impl ConnWriter for RedirectCapture {
+    fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend_from_slice(bytes);
+        Ok(())
+    }
+}
 
 /// A [`ConnStream`] replaying already-read bytes before `inner`.
 ///
@@ -451,7 +491,7 @@ impl HttpServerInner {
                 Err(error) => {
                     log::debug!("http.ReadRequest error={error}");
                     if let Some(writer) = writer.as_mut() {
-                        write_read_error(writer, &error).await;
+                        write_read_error(writer, &error, Version::HTTP_11).await;
                     }
                     break;
                 }
@@ -462,6 +502,7 @@ impl HttpServerInner {
                 if let Some(writer) = writer.as_mut() {
                     write_error(
                         writer,
+                        request.version,
                         StatusCode::HTTP_VERSION_NOT_SUPPORTED,
                         StatusCode::HTTP_VERSION_NOT_SUPPORTED
                             .canonical_reason()
@@ -506,7 +547,14 @@ impl HttpServerInner {
         writer: &mut OwnedWriteHalf,
         peer_addr: &str,
     ) -> bool {
+        // Go's `net/http` server writes the response using the *client's*
+        // request version, regardless of the upstream response version.
+        let client_version = request.version;
         let keep_alive = !request_wants_close(&request);
+        let client = ClientState {
+            keep_alive,
+            version: client_version,
+        };
         let is_head = request.method == http::Method::HEAD;
         // `net/http` takes `Request.Host` from the absolute-form URI authority
         // (without userinfo) for proxy requests. Normalize before rules see the
@@ -517,9 +565,15 @@ impl HttpServerInner {
         }
         let expect_continue = should_send_continue(&request, &plan);
         // A cross-host `REDIRECT-HEADER` forwards `metadata.request.body`, so
-        // redirect rules need the body materialised just like body rules do.
+        // those redirect rules need the body materialised. `REDIRECT-302` and
+        // `REDIRECT-307` answer from the request head and stay streaming.
         let request_body_rules = has_body_rules(&self.base.rewriter, Direction::Request)
-            || !self.base.rewriter.redirect_rules().is_empty();
+            || self
+                .base
+                .rewriter
+                .redirect_rules()
+                .iter()
+                .any(|rule| rule.action().action_type() == ActionType::RedirectHeader);
         let response_body_rules = has_body_rules(&self.base.rewriter, Direction::Response);
 
         let mut metadata = Metadata::new();
@@ -538,48 +592,108 @@ impl HttpServerInner {
             "HTTP proxy request",
         );
 
+        // Redirect actions write their raw response through `ConnLink`. The
+        // HTTP proxy has no long-lived link, so capture those bytes during rule
+        // evaluation and forward them to the real client below.
+        let redirect_capture = Arc::new(RedirectCapture {
+            bytes: std::sync::Mutex::new(Vec::new()),
+        });
+
         // A body rule needs the buffered body before the final rewrite. When
         // the client waits for `100 Continue`, evaluate the head-only rules
         // first so a Reject/Drop/Redirect never receives an interim response.
         let mut decision = None;
+        let mut redirect_bytes: Option<Vec<u8>>;
         if request_body_rules {
             if expect_continue {
-                let preflight = preflight_request_rewrite(&self.base.rewriter, &metadata);
+                let _ = take_redirect_bytes(&redirect_capture);
+                let mut preflight = preflight_request_rewrite(&self.base.rewriter, &metadata);
+                redirect_bytes = Some(capture_missing_redirect(
+                    &mut preflight,
+                    &mut metadata,
+                    &redirect_capture,
+                ));
                 if let Some(result) = self
-                    .finish_request_decision(&preflight, writer, &record, keep_alive)
+                    .finish_request_decision(
+                        &preflight,
+                        writer,
+                        &record,
+                        client,
+                        Some(UnreadRequestBody {
+                            reader,
+                            plan: plan.clone(),
+                            expect_unread: true,
+                        }),
+                        redirect_bytes.as_deref().unwrap_or(&[]),
+                    )
                     .await
                 {
                     return result;
                 }
                 if target.is_none() {
-                    write_empty_ok(writer).await;
-                    self.base
-                        .recorder
-                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                    return keep_alive;
+                    return self
+                        .finish_empty_ok(
+                            writer,
+                            &record,
+                            client,
+                            Some(UnreadRequestBody {
+                                reader,
+                                plan: plan.clone(),
+                                expect_unread: true,
+                            }),
+                        )
+                        .await;
                 }
             } else {
                 if let Err(error) =
                     read_buffered_request_body(reader, &mut metadata, plan.clone()).await
                 {
                     log::warn!("http request body error={error}");
-                    write_read_error(writer, &error).await;
+                    write_read_error(writer, &error, client_version).await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
                     return false;
                 }
+                let _ = take_redirect_bytes(&redirect_capture);
                 decision = Some(self.base.rewriter.rewrite_request(&mut metadata));
+                redirect_bytes = Some(capture_missing_redirect(
+                    decision.as_mut().expect("decision"),
+                    &mut metadata,
+                    &redirect_capture,
+                ));
             }
         } else {
             // No body rule can inspect the body: run the rules on the head and
             // stream the body to the upstream afterwards.
+            let _ = take_redirect_bytes(&redirect_capture);
             decision = Some(self.base.rewriter.rewrite_request(&mut metadata));
+            redirect_bytes = Some(capture_missing_redirect(
+                decision.as_mut().expect("decision"),
+                &mut metadata,
+                &redirect_capture,
+            ));
         }
         let decision_ready = decision.is_some();
         if let Some(decision) = &decision {
+            let unread = if request_body_rules {
+                None
+            } else {
+                Some(UnreadRequestBody {
+                    reader,
+                    plan: plan.clone(),
+                    expect_unread: expect_continue,
+                })
+            };
             if let Some(result) = self
-                .finish_request_decision(decision, writer, &record, keep_alive)
+                .finish_request_decision(
+                    decision,
+                    writer,
+                    &record,
+                    client,
+                    unread,
+                    redirect_bytes.as_deref().unwrap_or(&[]),
+                )
                 .await
             {
                 return result;
@@ -602,11 +716,16 @@ impl HttpServerInner {
         // and `https://` request targets. Everything else is an implicit empty
         // 200 without dialing (the handler returns before RoundTrip).
         let Some(target) = target else {
-            write_empty_ok(writer).await;
-            self.base
-                .recorder
-                .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-            return keep_alive;
+            let unread = if request_body_rules {
+                None
+            } else {
+                Some(UnreadRequestBody {
+                    reader,
+                    plan: plan.clone(),
+                    expect_unread: expect_continue,
+                })
+            };
+            return self.finish_empty_ok(writer, &record, client, unread).await;
         };
 
         let dest = match base::connect_async(target.dest.clone(), PLAIN_HTTP_SO_MARK).await {
@@ -616,11 +735,16 @@ impl HttpServerInner {
             Ok(dest) => dest,
             Err(error) => {
                 log::warn!("base.Connect error={error} dest={}", target.dest);
-                write_empty_ok(writer).await;
-                self.base
-                    .recorder
-                    .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                return keep_alive;
+                let unread = if request_body_rules {
+                    None
+                } else {
+                    Some(UnreadRequestBody {
+                        reader,
+                        plan: plan.clone(),
+                        expect_unread: expect_continue,
+                    })
+                };
+                return self.finish_empty_ok(writer, &record, client, unread).await;
             }
         };
 
@@ -632,33 +756,48 @@ impl HttpServerInner {
                 Ok(connector) => connector,
                 Err(error) => {
                     log::warn!("tls connector error={error}");
-                    write_empty_ok(writer).await;
-                    self.base
-                        .recorder
-                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                    return keep_alive;
+                    let unread = if request_body_rules {
+                        None
+                    } else {
+                        Some(UnreadRequestBody {
+                            reader,
+                            plan: plan.clone(),
+                            expect_unread: expect_continue,
+                        })
+                    };
+                    return self.finish_empty_ok(writer, &record, client, unread).await;
                 }
             };
             let server_name = match ServerName::try_from(host.clone()) {
                 Ok(server_name) => server_name,
                 Err(error) => {
                     log::warn!("invalid TLS server name host={host} error={error}");
-                    write_empty_ok(writer).await;
-                    self.base
-                        .recorder
-                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                    return keep_alive;
+                    let unread = if request_body_rules {
+                        None
+                    } else {
+                        Some(UnreadRequestBody {
+                            reader,
+                            plan: plan.clone(),
+                            expect_unread: expect_continue,
+                        })
+                    };
+                    return self.finish_empty_ok(writer, &record, client, unread).await;
                 }
             };
             match connector.connect(server_name, dest).await {
                 Ok(stream) => Box::new(TlsClientStream { inner: stream }),
                 Err(error) => {
                     log::warn!("tls handshake error={error} host={host}");
-                    write_empty_ok(writer).await;
-                    self.base
-                        .recorder
-                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                    return keep_alive;
+                    let unread = if request_body_rules {
+                        None
+                    } else {
+                        Some(UnreadRequestBody {
+                            reader,
+                            plan: plan.clone(),
+                            expect_unread: expect_continue,
+                        })
+                    };
+                    return self.finish_empty_ok(writer, &record, client, unread).await;
                 }
             }
         } else {
@@ -666,11 +805,16 @@ impl HttpServerInner {
                 Ok(conn) => Box::new(conn),
                 Err(error) => {
                     log::warn!("TcpConn error={error}");
-                    write_empty_ok(writer).await;
-                    self.base
-                        .recorder
-                        .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                    return keep_alive;
+                    let unread = if request_body_rules {
+                        None
+                    } else {
+                        Some(UnreadRequestBody {
+                            reader,
+                            plan: plan.clone(),
+                            expect_unread: expect_continue,
+                        })
+                    };
+                    return self.finish_empty_ok(writer, &record, client, unread).await;
                 }
             }
         };
@@ -693,20 +837,33 @@ impl HttpServerInner {
                 read_buffered_request_body(reader, &mut metadata, plan.clone()).await
             {
                 log::warn!("http request body error={error}");
-                write_read_error(writer, &error).await;
+                write_read_error(writer, &error, client_version).await;
                 self.base
                     .recorder
                     .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
                 return false;
             }
+            let _ = take_redirect_bytes(&redirect_capture);
             decision = Some(self.base.rewriter.rewrite_request(&mut metadata));
+            redirect_bytes = Some(capture_missing_redirect(
+                decision.as_mut().expect("decision"),
+                &mut metadata,
+                &redirect_capture,
+            ));
         }
         let decision = decision.unwrap_or_default();
         if !decision_ready {
             // The deferred (`Expect` + body-rule) path only learned the final
             // decision after reading the body.
             if let Some(result) = self
-                .finish_request_decision(&decision, writer, &record, keep_alive)
+                .finish_request_decision(
+                    &decision,
+                    writer,
+                    &record,
+                    client,
+                    None,
+                    redirect_bytes.as_deref().unwrap_or(&[]),
+                )
                 .await
             {
                 return result;
@@ -739,71 +896,175 @@ impl HttpServerInner {
         };
         if let Err(error) = dest.write_all(&request_bytes).await {
             log::warn!("write request error={error}");
-            write_empty_ok(writer).await;
-            self.base
-                .recorder
-                .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-            return keep_alive;
-        }
-        if !request_body_rules {
-            // Copy exactly the framed request body (raw chunked bytes,
-            // Content-Length bytes, or EOF) with backpressure from `dest`.
-            let mut body = plan.stream(reader);
-            loop {
-                match body.next_chunk().await {
-                    Ok(Some(chunk)) => {
-                        if let Err(error) = dest.write_all(&chunk).await {
-                            log::warn!("write request body error={error}");
-                            write_empty_ok(writer).await;
-                            self.base.recorder.remove_record(
-                                ua3f_core::statistics::RemoveRecord::Connection(record),
-                            );
-                            return keep_alive;
-                        }
-                        let _ = dest.flush().await;
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        log::warn!("read request body error={error}");
-                        self.base
-                            .recorder
-                            .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                        return false;
-                    }
-                }
-            }
+            let unread = if request_body_rules {
+                None
+            } else {
+                Some(UnreadRequestBody {
+                    reader,
+                    plan: plan.clone(),
+                    expect_unread: expect_continue,
+                })
+            };
+            return self.finish_empty_ok(writer, &record, client, unread).await;
         }
         let _ = dest.flush().await;
 
-        let mut dest_reader = ua3f_core::common::Http1Reader::new(dest);
-        let (mut response, response_plan) = loop {
-            match read_response_head(&mut dest_reader, is_head).await {
-                Ok((response, plan)) => {
-                    // Skip interim 1xx responses (the proxy answered
-                    // 100-continue itself); 101 is passed through.
-                    if response.status.is_informational()
-                        && response.status != StatusCode::SWITCHING_PROTOCOLS
-                    {
-                        continue;
+        // Split the upstream connection so the request body can be written
+        // while the response head is read concurrently: an origin may answer
+        // early (401/413/302) before consuming the whole body.
+        let (dest_read, dest_write) = tokio::io::split(dest);
+        let mut dest_reader = ua3f_core::common::Http1Reader::new(dest_read);
+        let mut early_response = None;
+        let mut body_read_error = None;
+        let mut upstream_write_error = None;
+        let mut streamed_response_error = None;
+        let mut force_close = false;
+        if !request_body_rules && plan.has_body() {
+            let mut dest_write = dest_write;
+            let mut body = plan.stream(reader);
+            'stream: loop {
+                let chunk = tokio::select! {
+                    chunk = body.next_chunk() => {
+                        match chunk {
+                            Ok(Some(chunk)) => chunk,
+                            Ok(None) => {
+                                let _ = dest_write.flush().await;
+                                break 'stream;
+                            }
+                            Err(error) => {
+                                body_read_error = Some(error);
+                                break 'stream;
+                            }
+                        }
                     }
-                    break (response, plan);
+                    response = read_response_head(&mut dest_reader, is_head) => {
+                        match response {
+                            Ok((response, _))
+                                if response.status.is_informational()
+                                    && response.status != StatusCode::SWITCHING_PROTOCOLS =>
+                            {
+                                continue 'stream;
+                            }
+                            Ok(response) => {
+                                early_response = Some(response);
+                                break 'stream;
+                            }
+                            Err(error) => {
+                                streamed_response_error = Some(error);
+                                break 'stream;
+                            }
+                        }
+                    }
+                };
+                // Race the body write against the response head too: an origin
+                // that stopped reading must not block the early response.
+                let mut pending = Some(chunk);
+                while let Some(chunk) = pending.take() {
+                    tokio::select! {
+                        written = async {
+                            dest_write.write_all(&chunk).await?;
+                            dest_write.flush().await
+                        } => {
+                            if let Err(error) = written {
+                                upstream_write_error = Some(error);
+                                break 'stream;
+                            }
+                        }
+                        response = read_response_head(&mut dest_reader, is_head) => {
+                            match response {
+                                Ok((response, _))
+                                    if response.status.is_informational()
+                                        && response.status != StatusCode::SWITCHING_PROTOCOLS =>
+                                {
+                                    pending = Some(chunk);
+                                }
+                                Ok(response) => {
+                                    early_response = Some(response);
+                                    break 'stream;
+                                }
+                                Err(error) => {
+                                    streamed_response_error = Some(error);
+                                    break 'stream;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if early_response.is_some() {
+                // Stop sending the body and close the client after forwarding
+                // the early response: the unread body state is discarded.
+                let _ = dest_write.shutdown().await;
+                force_close = true;
+            }
+            drop(dest_write);
+        } else {
+            drop(dest_write);
+        }
+
+        if let Some(error) = body_read_error {
+            log::warn!("read request body error={error}");
+            write_read_error(writer, &error, client_version).await;
+            self.base
+                .recorder
+                .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+            return false;
+        }
+        let response_result = if let Some(response) = early_response {
+            Ok(response)
+        } else if let Some(error) = upstream_write_error {
+            log::warn!("write request body error={error}");
+            // The origin may have sent a final response before it stopped
+            // reading the request body; forward it instead of a synthetic 200.
+            match read_final_response_head(&mut dest_reader, is_head).await {
+                Ok(response) => {
+                    force_close = true;
+                    Ok(response)
                 }
                 Err(error) => {
                     log::warn!("http.ReadResponse error={error}");
-                    write_empty_ok(writer).await;
+                    write_empty_ok(writer, client_version, true).await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                    return keep_alive;
+                    return false;
                 }
             }
+        } else if let Some(error) = streamed_response_error {
+            // The origin failed while the request body was still being sent;
+            // the client body is not consumed, so the connection must close.
+            log::warn!("http.ReadResponse error={error}");
+            write_empty_ok(writer, client_version, true).await;
+            self.base
+                .recorder
+                .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+            return false;
+        } else {
+            read_final_response_head(&mut dest_reader, is_head).await
         };
+
+        let (mut response, mut response_plan) = match response_result {
+            Ok(response) => response,
+            Err(error) => {
+                log::warn!("http.ReadResponse error={error}");
+                write_empty_ok(writer, client_version, !keep_alive).await;
+                self.base
+                    .recorder
+                    .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
+                return keep_alive;
+            }
+        };
+        let keep_alive = keep_alive && !force_close;
 
         // `http.DefaultTransport` decodes a gzip body it requested itself;
         // that transformation needs the body materialised. Body rules need it
-        // too. Everything else takes the streaming pass-through.
+        // too. An HTTP/1.0 client cannot decode chunked framing, so a chunked
+        // upstream body is dechunked within the existing 64 MiB cap.
         let auto_gzip_response = auto_gzip && response_is_gzip(&response);
-        if auto_gzip_response || response_body_rules {
+        let buffer_response = auto_gzip_response
+            || response_body_rules
+            || (client_version == Version::HTTP_10 && response_plan.chunked());
+        if buffer_response {
             let body = match response_plan.read_buffered(&mut dest_reader).await {
                 Ok(body) => body,
                 Err(error) => {
@@ -811,7 +1072,7 @@ impl HttpServerInner {
                     // safely; answer like the old buffered path (empty 200)
                     // and close the client connection.
                     log::warn!("http.ReadResponse body error={error}");
-                    write_empty_ok(writer).await;
+                    write_empty_ok(writer, client_version, true).await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
@@ -823,23 +1084,25 @@ impl HttpServerInner {
             response.trailers = body.trailers;
             response.close = body.close;
             response.close_delimited = body.close_delimited;
-            if let Err(error) = prepare_upstream_response(&mut response, auto_gzip) {
+            if let Err(error) = prepare_upstream_response(&mut response, auto_gzip, client_version)
+            {
                 log::warn!("http.DefaultTransport response error={error}");
-                write_empty_ok(writer).await;
+                write_empty_ok(writer, client_version, !keep_alive).await;
                 self.base
                     .recorder
                     .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
                 return keep_alive;
             }
+            normalize_proxy_response(&mut response, client_version);
             metadata.update_response(response);
             let decision = self.base.rewriter.rewrite_response(&mut metadata);
             if let Some(result) = self
-                .finish_response_decision(&decision, writer, &record, keep_alive)
+                .finish_response_decision(&decision, writer, &record, keep_alive, client_version)
                 .await
             {
                 return result;
             }
-            let keep_alive = keep_alive && !response_wants_close(&metadata);
+            let keep_alive = keep_alive && !response_requires_close(&metadata);
             if !keep_alive {
                 if let Some(response) = metadata.response.as_mut() {
                     response.headers.insert(
@@ -866,15 +1129,33 @@ impl HttpServerInner {
         // and body are forwarded incrementally (SSE/long-poll reach the client
         // as bytes arrive).
         prepare_upstream_response_headers(&mut response);
+        // `net/http`'s ResponseWriter suppresses body framing for 204/304
+        // (and other bodyless statuses); the base server's `Response.Write`
+        // compatible serializer keeps it, so normalize here in the proxy.
+        if !response_body_allowed(response.status) {
+            response_plan.framing = BodyFraming::None;
+            response_plan.body_allowed = false;
+            response_plan.trailers.clear();
+            response.chunked = false;
+            response.trailers.clear();
+        }
+        // An upstream `Connection: close` is hop-by-hop: it must not close the
+        // client connection when the body is self-delimited (Content-Length or
+        // chunked). Only a close-delimited body requires closing the client.
+        if !response_plan.close_delimited {
+            response.close = false;
+            response_plan.close = false;
+        }
+        response.version = client_version;
         metadata.update_response(response);
         let decision = self.base.rewriter.rewrite_response(&mut metadata);
         if let Some(result) = self
-            .finish_response_decision(&decision, writer, &record, keep_alive)
+            .finish_response_decision(&decision, writer, &record, keep_alive, client_version)
             .await
         {
             return result;
         }
-        let keep_alive = keep_alive && !response_wants_close(&metadata);
+        let keep_alive = keep_alive && !response_requires_close(&metadata);
         if !keep_alive {
             if let Some(response) = metadata.response.as_mut() {
                 response.headers.insert(
@@ -883,7 +1164,7 @@ impl HttpServerInner {
                 );
             }
         }
-        let closes = response_plan.close || response_plan.close_delimited;
+        let closes = response_plan.close_delimited;
         let response_bytes = {
             let Some(response) = metadata.response.as_ref() else {
                 return keep_alive;
@@ -927,6 +1208,30 @@ impl HttpServerInner {
         keep_alive && !closes
     }
 
+    /// Writes an implicit empty 200 after a failure before the request body was
+    /// consumed. The unread body is drained up to Go's
+    /// `maxPostHandlerReadBytes`; the connection is kept only when that drain
+    /// reached EOF, otherwise the response carries `Connection: close`.
+    async fn finish_empty_ok(
+        &self,
+        writer: &mut OwnedWriteHalf,
+        record: &ConnectionRecord,
+        client: ClientState,
+        unread: Option<UnreadRequestBody<'_>>,
+    ) -> bool {
+        let keep_alive = match unread {
+            Some(unread) => settle_unread_body(unread, client.keep_alive).await,
+            None => client.keep_alive,
+        };
+        write_empty_ok(writer, client.version, !keep_alive).await;
+        self.base
+            .recorder
+            .remove_record(ua3f_core::statistics::RemoveRecord::Connection(
+                record.clone(),
+            ));
+        keep_alive
+    }
+
     /// Handles a terminal request rule decision. Returns `Some(keep_alive)`
     /// when the request was terminated (the response has been written) and the
     /// caller must stop processing it.
@@ -935,10 +1240,26 @@ impl HttpServerInner {
         decision: &ua3f_core::common::RewriteDecision,
         writer: &mut OwnedWriteHalf,
         record: &ConnectionRecord,
-        keep_alive: bool,
+        client: ClientState,
+        unread: Option<UnreadRequestBody<'_>>,
+        redirect_bytes: &[u8],
     ) -> Option<bool> {
         if decision.redirect {
-            write_empty_ok(writer).await;
+            let mut keep_alive = match unread {
+                Some(unread) => settle_unread_body(unread, client.keep_alive).await,
+                None => client.keep_alive,
+            };
+            // A relayed redirect response can itself be close-delimited or
+            // explicitly close (`REDIRECT-HEADER`). Honour that on the client
+            // side instead of reusing a connection the response closed.
+            if redirect_bytes_have_connection_close(redirect_bytes) {
+                keep_alive = false;
+            }
+            if redirect_bytes.is_empty() {
+                write_empty_ok(writer, client.version, !keep_alive).await;
+            } else {
+                write_redirect_bytes(writer, redirect_bytes, client.version, !keep_alive).await;
+            }
             self.base
                 .recorder
                 .remove_record(ua3f_core::statistics::RemoveRecord::Connection(
@@ -952,7 +1273,11 @@ impl HttpServerInner {
             ActionType::Drop => (StatusCode::SERVICE_UNAVAILABLE, "request dropped by rule"),
             _ => return None,
         };
-        write_error(writer, status, message, !keep_alive).await;
+        let keep_alive = match unread {
+            Some(unread) => settle_unread_body(unread, client.keep_alive).await,
+            None => client.keep_alive,
+        };
+        write_error(writer, client.version, status, message, !keep_alive).await;
         self.base
             .recorder
             .remove_record(ua3f_core::statistics::RemoveRecord::Connection(
@@ -969,6 +1294,7 @@ impl HttpServerInner {
         writer: &mut OwnedWriteHalf,
         record: &ConnectionRecord,
         keep_alive: bool,
+        version: Version,
     ) -> Option<bool> {
         let action = decision.action.as_ref()?;
         let message = match action.action_type() {
@@ -978,6 +1304,7 @@ impl HttpServerInner {
         };
         write_error(
             writer,
+            version,
             StatusCode::SERVICE_UNAVAILABLE,
             message,
             !keep_alive,
@@ -1007,6 +1334,7 @@ impl HttpServerInner {
             Err(error) => {
                 let _ = write_error(
                     &mut writer,
+                    request.version,
                     StatusCode::SERVICE_UNAVAILABLE,
                     &format!("{error}"),
                     true,
@@ -1057,6 +1385,177 @@ fn has_body_rules(rewriter: &Arc<dyn Rewriter>, direction: Direction) -> bool {
     })
 }
 
+fn take_redirect_bytes(capture: &Arc<RedirectCapture>) -> Vec<u8> {
+    std::mem::take(
+        &mut *capture
+            .bytes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+    )
+}
+
+/// Retries a terminal `REDIRECT-302`/`REDIRECT-307` action with a capture
+/// `ConnLink`. The first pass through the rewriter has no client connection,
+/// so those actions fail before writing their response.
+fn capture_missing_redirect(
+    decision: &mut ua3f_core::common::RewriteDecision,
+    metadata: &mut Metadata,
+    capture: &Arc<RedirectCapture>,
+) -> Vec<u8> {
+    let Some(action) = decision.action.as_ref().cloned() else {
+        return Vec::new();
+    };
+    if decision.redirect
+        || !matches!(
+            action.action_type(),
+            ActionType::Redirect302 | ActionType::Redirect307
+        )
+    {
+        return Vec::new();
+    }
+    let mut link = ConnLink::new();
+    link.l_writer = Some(capture.clone());
+    let previous = metadata.conn_link.replace(Arc::new(link));
+    let executed = action.execute(metadata);
+    metadata.conn_link = previous;
+    let bytes = take_redirect_bytes(capture);
+    if matches!(executed, Ok(false)) && !bytes.is_empty() {
+        decision.redirect = true;
+    }
+    bytes
+}
+
+/// Drains an unread request body up to Go's `maxPostHandlerReadBytes`.
+/// Returns whether the connection can be reused (the body reached EOF).
+async fn settle_unread_body(unread: UnreadRequestBody<'_>, keep_alive: bool) -> bool {
+    if !keep_alive {
+        return false;
+    }
+    // Go sets `closeAfterReply` for an `Expect: 100-continue` body that was
+    // never fully consumed, even if the interim response was already sent.
+    if unread.expect_unread && unread.plan.has_body() {
+        return false;
+    }
+    if !unread.plan.has_body() {
+        return true;
+    }
+    if matches!(unread.plan.framing, BodyFraming::CloseDelimited) {
+        return false;
+    }
+    if let BodyFraming::ContentLength(length) = unread.plan.framing {
+        if length > MAX_POST_HANDLER_READ_BYTES as u64 {
+            return false;
+        }
+    }
+    let mut body = unread.plan.stream(unread.reader);
+    let mut drained = 0usize;
+    loop {
+        match body.next_chunk().await {
+            Ok(Some(chunk)) => {
+                drained = drained.saturating_add(chunk.len());
+                if drained > MAX_POST_HANDLER_READ_BYTES {
+                    return false;
+                }
+            }
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Reads a final (non-1xx) response head, skipping interim responses.
+async fn read_final_response_head<S: AsyncRead + Unpin>(
+    reader: &mut ua3f_core::common::Http1Reader<S>,
+    is_head: bool,
+) -> Result<(HttpResponse, BodyPlan), Http1Error> {
+    loop {
+        let (response, plan) = read_response_head(reader, is_head).await?;
+        if response.status.is_informational() && response.status != StatusCode::SWITCHING_PROTOCOLS
+        {
+            continue;
+        }
+        return Ok((response, plan));
+    }
+}
+
+/// Normalizes a buffered proxy response for the client's HTTP version.
+fn normalize_proxy_response(response: &mut HttpResponse, client_version: Version) {
+    response.version = client_version;
+    // `net/http`'s ResponseWriter never frames a body for 204/304 (and other
+    // bodyless statuses), even when the upstream advertised chunked framing.
+    if !response_body_allowed(response.status) {
+        response.chunked = false;
+        response.trailers.clear();
+    }
+    // HTTP/1.0 clients cannot decode chunked framing. Buffered bodies have a
+    // known length, so serialize them with `Content-Length`.
+    if client_version == Version::HTTP_10 {
+        response.chunked = false;
+        response.trailers.clear();
+    }
+    // Upstream `Connection: close` is hop-by-hop and only matters for a body
+    // that is delimited by connection close.
+    if !response.close_delimited {
+        response.close = false;
+    }
+}
+
+fn response_requires_close(metadata: &Metadata) -> bool {
+    metadata
+        .response
+        .as_ref()
+        .map(|response| response.close || response.close_delimited)
+        .unwrap_or(false)
+}
+
+async fn write_redirect_bytes(
+    writer: &mut OwnedWriteHalf,
+    bytes: &[u8],
+    version: Version,
+    close: bool,
+) {
+    let bytes = redirect_bytes_for_client(bytes, version, close);
+    let _ = writer.write_all(&bytes).await;
+    let _ = writer.flush().await;
+}
+
+fn redirect_bytes_for_client(bytes: &[u8], version: Version, close: bool) -> Vec<u8> {
+    let Some(head_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return bytes.to_vec();
+    };
+    let mut head = bytes[..head_end].to_vec();
+    if version == Version::HTTP_10 && head.starts_with(b"HTTP/1.1 ") {
+        head[..8].copy_from_slice(b"HTTP/1.0 ");
+    }
+    if close && !redirect_head_has_connection_close(&head) {
+        head.extend_from_slice(b"\r\nConnection: close");
+    }
+    head.extend_from_slice(b"\r\n\r\n");
+    head.extend_from_slice(&bytes[head_end + 4..]);
+    head
+}
+
+fn redirect_head_has_connection_close(head: &[u8]) -> bool {
+    head.split(|&byte| byte == b'\n').any(|line| {
+        let line = String::from_utf8_lossy(line);
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("connection")
+            && value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("close"))
+    })
+}
+
+fn redirect_bytes_have_connection_close(bytes: &[u8]) -> bool {
+    let head_end = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or(bytes.len());
+    redirect_head_has_connection_close(&bytes[..head_end])
+}
+
 fn remove_expect(metadata: &mut Metadata) {
     if let Some(request) = metadata.request.as_mut() {
         request.headers.remove(http::header::EXPECT);
@@ -1105,8 +1604,10 @@ fn response_is_gzip(response: &HttpResponse) -> bool {
         .unwrap_or(false)
 }
 
-/// Removes RFC 7230 hop-by-hop headers. Go's `Transport` also removes every
-/// header named by a `Connection` token (`removeHopByHopHeaders`).
+/// Removes RFC 7230 hop-by-hop headers, including every header named by a
+/// `Connection` token. Go's `Transport` does not actually strip this whole
+/// list (e.g. `TE`, `Trailer` and `Proxy-Authorization` reach the origin), so
+/// this is a deliberate RFC-correct deviation documented in `DECISIONS.md`.
 fn remove_hop_by_hop_headers(headers: &mut http::HeaderMap) {
     let mut connection_tokens = Vec::new();
     for value in headers.get_all(http::header::CONNECTION) {
@@ -1129,7 +1630,8 @@ fn remove_hop_by_hop_headers(headers: &mut http::HeaderMap) {
     headers.remove(http::header::CONNECTION);
     headers.remove(http::header::HeaderName::from_static("proxy-connection"));
     headers.remove(http::header::HeaderName::from_static("keep-alive"));
-    // RFC 2616 hop-by-hop list, as in Go's `Transport.hopHeaders`.
+    // RFC 2616 hop-by-hop list. Go's Transport leaves several of these in
+    // place; stripping them here is the deliberate RFC-correct behavior.
     headers.remove(http::header::PROXY_AUTHENTICATE);
     headers.remove(http::header::PROXY_AUTHORIZATION);
     headers.remove(http::header::TE);
@@ -1176,7 +1678,11 @@ fn prepare_upstream_response_headers(response: &mut HttpResponse) {
     response.trailers.clear();
 }
 
-fn prepare_upstream_response(response: &mut HttpResponse, auto_gzip: bool) -> io::Result<()> {
+fn prepare_upstream_response(
+    response: &mut HttpResponse,
+    auto_gzip: bool,
+    client_version: Version,
+) -> io::Result<()> {
     prepare_upstream_response_headers(response);
     if !auto_gzip {
         return Ok(());
@@ -1192,11 +1698,11 @@ fn prepare_upstream_response(response: &mut HttpResponse, auto_gzip: bool) -> io
     response.body = Some(decoded);
     response.headers.remove(http::header::CONTENT_ENCODING);
     response.headers.remove(http::header::CONTENT_LENGTH);
-    if response.version == Version::HTTP_10 {
-        // Chunked framing is not valid on HTTP/1.0; Go's ResponseWriter falls
-        // back to a close-delimited body.
+    if client_version == Version::HTTP_10 {
+        // Chunked framing is not valid on HTTP/1.0; the buffered decoded body
+        // is sent with a `Content-Length` instead.
         response.chunked = false;
-        response.close_delimited = true;
+        response.close_delimited = false;
     } else {
         response.chunked = true;
         response.close_delimited = false;
@@ -1212,46 +1718,6 @@ fn request_wants_close(request: &HttpRequest) -> bool {
         return !header_has_token(request, http::header::CONNECTION, "keep-alive");
     }
     header_has_token(request, http::header::CONNECTION, "close")
-}
-
-/// Whether the upstream response requires the client connection to close.
-fn response_wants_close(metadata: &Metadata) -> bool {
-    let Some(response) = metadata.response.as_ref() else {
-        return false;
-    };
-    // `http.Response.Close` is set for an explicit `Connection: close`, a
-    // close-delimited body, and HTTP/1.0 without keep-alive. The serializer
-    // suppresses `Content-Length` and emits `Connection: close` for these.
-    if response.close || response.close_delimited {
-        return true;
-    }
-    let connection_close = response
-        .headers
-        .get(http::header::CONNECTION)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("close"))
-        })
-        .unwrap_or(false);
-    if connection_close {
-        return true;
-    }
-    if response.version == Version::HTTP_10 {
-        let keep_alive = response
-            .headers
-            .get(http::header::CONNECTION)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| {
-                value
-                    .split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case("keep-alive"))
-            })
-            .unwrap_or(false);
-        return !keep_alive;
-    }
-    false
 }
 
 fn header_has_token(request: &HttpRequest, name: http::header::HeaderName, token: &str) -> bool {
@@ -1327,7 +1793,7 @@ fn http1_server_supports_request(request: &HttpRequest) -> bool {
 /// malformed messages, 431 for an exceeded head limit, 501 for an unsupported
 /// transfer coding. Clean EOF/IO errors get no response, like
 /// `isCommonNetReadError` in Go. The connection is always closed afterwards.
-async fn write_read_error(writer: &mut OwnedWriteHalf, error: &Http1Error) {
+async fn write_read_error(writer: &mut OwnedWriteHalf, error: &Http1Error, version: Version) {
     let status = match error {
         Http1Error::HeadersTooLarge(_) => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
         Http1Error::UnsupportedTransferEncoding(_) => StatusCode::NOT_IMPLEMENTED,
@@ -1338,23 +1804,41 @@ async fn write_read_error(writer: &mut OwnedWriteHalf, error: &Http1Error) {
         Http1Error::Eof | Http1Error::Io(_) => return,
     };
     let reason = status.canonical_reason().unwrap_or("Bad Request");
-    write_error(writer, status, reason, true).await;
+    write_error(writer, version, status, reason, true).await;
 }
 
-async fn write_empty_ok(writer: &mut OwnedWriteHalf) {
-    let _ = writer
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-        .await;
+fn response_version_str(version: Version) -> &'static str {
+    if version == Version::HTTP_10 {
+        "HTTP/1.0"
+    } else {
+        "HTTP/1.1"
+    }
+}
+
+async fn write_empty_ok(writer: &mut OwnedWriteHalf, version: Version, close: bool) {
+    let response = format!(
+        "{} 200 OK\r\nContent-Length: 0\r\n{}\r\n",
+        response_version_str(version),
+        if close { "Connection: close\r\n" } else { "" },
+    );
+    let _ = writer.write_all(response.as_bytes()).await;
     let _ = writer.flush().await;
 }
 
 /// Writes an `http.Error`-compatible response: `text/plain; charset=utf-8`,
 /// `X-Content-Type-Options: nosniff`, the canonical reason phrase in the status
 /// line, and `message + "\n"` as the body.
-async fn write_error(writer: &mut OwnedWriteHalf, status: StatusCode, message: &str, close: bool) {
+async fn write_error(
+    writer: &mut OwnedWriteHalf,
+    version: Version,
+    status: StatusCode,
+    message: &str,
+    close: bool,
+) {
     let body = format!("{message}\n");
     let mut response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n",
+        "{} {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n",
+        response_version_str(version),
         status.as_u16(),
         status.canonical_reason().unwrap_or(""),
         body.len(),

@@ -46,17 +46,25 @@ impl Action for Redirect302 {
                 return Err(Box::new(error));
             }
         };
-        let response = format!(
-            "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n"
-        );
+        let response =
+            format!("HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n");
 
         let conn_link = metadata
             .conn_link
             .as_ref()
             .ok_or(RedirectError::ClientConnNil)?;
-        conn_link.write_l(response.as_bytes())?;
-
-        Ok(false)
+        // The redirect decision is terminal even when the response cannot be
+        // written (closed client or a writer queue that stayed full past the
+        // timeout): forwarding the request to the origin afterwards would
+        // bypass the configured redirect and could append the origin response
+        // to a partial redirect.
+        match conn_link.write_l(response.as_bytes()) {
+            Ok(()) => Ok(false),
+            Err(error) => {
+                log::error!("redirect response write error={error}");
+                Ok(false)
+            }
+        }
     }
 
     fn direction(&self) -> Direction {

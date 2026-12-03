@@ -1276,11 +1276,12 @@ impl BaseServer {
         link.done_sniff();
 
         // Streaming is only safe when no body rule can mutate this direction
-        // and no redirect rule may consume the body: a cross-host
+        // and no `REDIRECT-HEADER` rule may consume the body: a cross-host
         // `REDIRECT-HEADER` forwards `metadata.request.body`, so the body has
-        // to be materialised before the rewrite.
-        let stream_bodies = !self.has_body_rules(Direction::Request)
-            && self.rewriter.redirect_rules().is_empty();
+        // to be materialised before the rewrite. `REDIRECT-302`/`307` only
+        // need the request head and write their response immediately.
+        let stream_bodies =
+            !self.has_body_rules(Direction::Request) && !self.has_redirect_header_rules();
 
         loop {
             let fast = sniff_required(reader, sniff::sniff_http_fast).await;
@@ -1363,25 +1364,30 @@ impl BaseServer {
                 let expect_continue = should_send_continue(&request, &plan);
 
                 if expect_continue {
-                    // Evaluate the head/URL rules before answering 100 so a
-                    // Reject/Drop/Redirect does not get an interim response.
-                    let (preflight, preflight_request) =
-                        preflight_request_rewrite(&self.rewriter, metadata, &request);
-                    let terminal = preflight.action.as_ref().map(|action| action.action_type());
-                    if preflight.redirect || matches!(terminal, Some(ActionType::Drop)) {
-                        // No 100 after a terminal redirect/drop: close the
-                        // connection and leave the already-sent response (if
-                        // any) intact.
-                        skipped.store(true, Ordering::Relaxed);
-                        return Ok(false);
-                    }
-                    if matches!(terminal, Some(ActionType::Reject)) {
-                        install_request(metadata, preflight_request);
-                        skipped.store(true, Ordering::Relaxed);
-                        return Ok(false);
+                    // A `REDIRECT-HEADER` rule forwards the buffered request
+                    // body, so its decision cannot be made from the head. Send
+                    // the interim response, buffer the body, and let the real
+                    // rewrite below run it with the body materialised.
+                    if !self.has_redirect_header_rules() {
+                        // Evaluate the head/URL rules before answering 100 so a
+                        // Reject/Drop/Redirect does not get an interim response.
+                        let (preflight, preflight_request) =
+                            preflight_request_rewrite(&self.rewriter, metadata, &request);
+                        let terminal = preflight.action.as_ref().map(|action| action.action_type());
+                        if preflight.redirect || matches!(terminal, Some(ActionType::Drop)) {
+                            // No 100 after a terminal redirect/drop: close the
+                            // connection and leave the already-sent response (if
+                            // any) intact.
+                            skipped.store(true, Ordering::Relaxed);
+                            return Ok(false);
+                        }
+                        if matches!(terminal, Some(ActionType::Reject)) {
+                            install_request(metadata, preflight_request);
+                            skipped.store(true, Ordering::Relaxed);
+                            return Ok(false);
+                        }
                     }
                     send(client_tx, CONTINUE_RESPONSE.to_vec()).await?;
-                    remove_expect(metadata);
                 }
 
                 let request = match finish_request_body(reader, request, plan).await {
@@ -1396,6 +1402,10 @@ impl BaseServer {
                 };
 
                 let decision = rewrite_request_into(&self.rewriter, metadata, request);
+                // Rules see the original `Expect` (like the streaming path) but
+                // the upstream request must not ask for a second interim
+                // response after the client already received one.
+                remove_expect(metadata);
 
                 if decision.redirect {
                     continue;
@@ -1441,6 +1451,16 @@ impl BaseServer {
             let rule_direction = rule.action().direction();
             rule_direction == Direction::Dual || rule_direction == direction
         })
+    }
+
+    /// Whether a URL redirect rule can consume the request body. Only
+    /// `REDIRECT-HEADER` hands `metadata.request.body` to the cross-host
+    /// client; 302/307 answer from the head alone.
+    fn has_redirect_header_rules(&self) -> bool {
+        self.rewriter
+            .redirect_rules()
+            .iter()
+            .any(|rule| rule.action().action_type() == ActionType::RedirectHeader)
     }
 
     /// `Server.TrySkip`.

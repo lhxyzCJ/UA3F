@@ -36,7 +36,7 @@ fn start_server(cfg: Config) -> HttpServer {
     server
 }
 
-async fn read_until(stream: &mut TcpStream, needle: &[u8]) -> Vec<u8> {
+async fn read_until<R: tokio::io::AsyncRead + Unpin>(stream: &mut R, needle: &[u8]) -> Vec<u8> {
     let mut received = Vec::new();
     let mut buffer = [0u8; 4096];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -222,7 +222,7 @@ async fn head_response_is_forwarded_without_waiting_for_a_body() {
     let _ = upstream_task.await;
 }
 
-async fn read_to_eof(stream: &mut TcpStream) -> Vec<u8> {
+async fn read_to_eof<R: tokio::io::AsyncRead + Unpin>(stream: &mut R) -> Vec<u8> {
     let mut received = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
@@ -862,6 +862,18 @@ async fn http_proxy_expect_continue_reject_gets_no_interim_response() {
         "Reject must answer without a 100: {text:?}"
     );
     assert!(!text.contains("100 Continue"), "{text:?}");
+    assert!(
+        text.to_lowercase().contains("connection: close"),
+        "an unread Expect body must force Connection: close: {text:?}"
+    );
+    // The body was never requested from the client; the proxy must close
+    // rather than interpret it as another request.
+    let rest = read_to_eof(&mut client).await;
+    assert!(
+        !String::from_utf8_lossy(&rest).contains("100 Continue"),
+        "{:?}",
+        String::from_utf8_lossy(&rest)
+    );
     let accepted = tokio::time::timeout(Duration::from_millis(300), upstream.accept()).await;
     assert!(
         accepted.is_err(),
@@ -1051,5 +1063,584 @@ async fn http_proxy_relays_client_accept_encoding_untouched() {
         !upstream_text.contains("accept-encoding: gzip"),
         "transport overrode the client Accept-Encoding: {upstream_request:?}"
     );
+    server.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// Request-body / keep-alive desync (F1)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rejected_or_dropped_post_body_is_drained_before_keep_alive() {
+    for (action, message) in [
+        ("REJECT", "request rejected by rule"),
+        ("DROP", "request dropped by rule"),
+    ] {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+
+        let port = free_port();
+        let mut cfg = base_config(port);
+        cfg.rewrite_mode = RewriteMode::Rule;
+        cfg.header_rules = vec![Rule {
+            rule_type: "HEADER-KEYWORD".to_string(),
+            match_header: "User-Agent".to_string(),
+            match_value: "curl".to_string(),
+            action: action.to_string(),
+            rewrite_direction: "REQUEST".to_string(),
+            ..Default::default()
+        }];
+        let mut server = start_server(cfg);
+        let mut client = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+
+        let smuggled = format!(
+            "GET http://127.0.0.1:{upstream_port}/smuggled HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+        );
+        let request = format!(
+            "POST http://127.0.0.1:{upstream_port}/upload HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nUser-Agent: curl/8.0\r\nContent-Length: {}\r\n\r\n{smuggled}",
+            smuggled.len()
+        );
+        client.write_all(request.as_bytes()).await.expect("write");
+
+        let needle = format!("{message}\n");
+        let first = read_until(&mut client, needle.as_bytes()).await;
+        let text = String::from_utf8_lossy(&first).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{action}: {text:?}"
+        );
+        assert_eq!(
+            text.matches("HTTP/1.1 503").count(),
+            1,
+            "{action}: the request body must not produce another response: {text:?}"
+        );
+
+        // The body was below Go's 256 KiB drain cap, so the connection stays
+        // alive and the real next request is parsed normally.
+        client
+            .write_all(b"GET /after HTTP/1.1\r\nHost: example\r\n\r\n")
+            .await
+            .expect("write second request");
+        let second = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            second.starts_with(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            "{action}: {second:?}"
+        );
+        let mut byte = [0u8; 1];
+        let extra = tokio::time::timeout(Duration::from_millis(200), client.read(&mut byte)).await;
+        assert!(
+            extra.is_err(),
+            "{action}: unexpected extra response or connection close: {extra:?}"
+        );
+
+        let accepted = tokio::time::timeout(Duration::from_millis(300), upstream.accept()).await;
+        assert!(
+            accepted.is_err(),
+            "{action}: the rejected body must not be forwarded"
+        );
+        server.close().expect("close");
+    }
+}
+
+#[tokio::test]
+async fn non_absolute_post_body_is_drained_before_keep_alive() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let upstream_port = upstream.local_addr().expect("addr").port();
+    let port = free_port();
+    let mut server = start_server(base_config(port));
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+
+    let smuggled = format!(
+        "GET http://127.0.0.1:{upstream_port}/smuggled HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+    );
+    let request = format!(
+        "POST /origin HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nContent-Length: {}\r\n\r\n{smuggled}",
+        smuggled.len()
+    );
+    client.write_all(request.as_bytes()).await.expect("write");
+    let first = read_until(&mut client, b"\r\n\r\n").await;
+    assert!(
+        first.starts_with(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        "{first:?}"
+    );
+
+    client
+        .write_all(b"GET /after HTTP/1.1\r\nHost: example\r\n\r\n")
+        .await
+        .expect("write second request");
+    let second = read_until(&mut client, b"\r\n\r\n").await;
+    assert!(
+        second.starts_with(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        "{second:?}"
+    );
+    let mut byte = [0u8; 1];
+    let extra = tokio::time::timeout(Duration::from_millis(200), client.read(&mut byte)).await;
+    assert!(
+        extra.is_err(),
+        "unexpected extra response or connection close: {extra:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), upstream.accept())
+            .await
+            .is_err(),
+        "non-absolute target must not dial the origin"
+    );
+    server.close().expect("close");
+}
+
+#[tokio::test]
+async fn dial_failure_post_body_is_drained_before_keep_alive() {
+    let unused_port = free_port();
+    let port = free_port();
+    let mut server = start_server(base_config(port));
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+
+    let smuggled = "GET http://127.0.0.1:9/smuggled HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n";
+    let request = format!(
+        "POST http://127.0.0.1:{unused_port}/upload HTTP/1.1\r\nHost: 127.0.0.1:{unused_port}\r\nContent-Length: {}\r\n\r\n{smuggled}",
+        smuggled.len()
+    );
+    client.write_all(request.as_bytes()).await.expect("write");
+    let first = read_until(&mut client, b"\r\n\r\n").await;
+    assert!(
+        first.starts_with(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        "{first:?}"
+    );
+
+    client
+        .write_all(b"GET /after HTTP/1.1\r\nHost: example\r\n\r\n")
+        .await
+        .expect("write second request");
+    let second = read_until(&mut client, b"\r\n\r\n").await;
+    assert!(
+        second.starts_with(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        "{second:?}"
+    );
+    let mut byte = [0u8; 1];
+    let extra = tokio::time::timeout(Duration::from_millis(200), client.read(&mut byte)).await;
+    assert!(
+        extra.is_err(),
+        "unexpected extra response or connection close: {extra:?}"
+    );
+    server.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// Early upstream response while the request body is still being written (F2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn early_413_is_forwarded_before_a_large_request_body_finishes() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let upstream_port = upstream.local_addr().expect("addr").port();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream.accept().await.expect("accept");
+        let head = read_until(&mut stream, b"\r\n\r\n").await;
+        let text = String::from_utf8_lossy(&head).to_string();
+        assert!(text.contains("POST /upload HTTP/1.1"), "{text:?}");
+        // Answer early and stop reading the body. Keep the connection open:
+        // the proxy must read this response concurrently with a blocked body
+        // write instead of waiting for the write to fail.
+        stream
+            .write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write early response");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    });
+
+    let port = free_port();
+    let mut server = start_server(base_config(port));
+    let client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut reader, mut writer) = client.into_split();
+    let request = format!(
+        "POST http://127.0.0.1:{upstream_port}/upload HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nContent-Length: {}\r\n\r\n",
+        8 * 1024 * 1024
+    );
+    writer
+        .write_all(request.as_bytes())
+        .await
+        .expect("write head");
+    let body_task = tokio::spawn(async move {
+        let body = vec![b'x'; 8 * 1024 * 1024];
+        let _ = writer.write_all(&body).await;
+        let _ = writer.flush().await;
+    });
+
+    let response = tokio::time::timeout(Duration::from_secs(5), read_until(&mut reader, b"413"))
+        .await
+        .expect("early response timed out");
+    let text = String::from_utf8_lossy(&response).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 413 Payload Too Large"),
+        "{text:?}"
+    );
+    assert!(
+        text.to_lowercase().contains("connection: close"),
+        "{text:?}"
+    );
+    body_task.abort();
+    let _ = upstream_task.await;
+    server.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// Downstream framing follows the client version (F3)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn http_1_0_client_gets_dechunked_http_1_0_response() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let upstream_port = upstream.local_addr().expect("addr").port();
+    let upstream_task = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut stream, _) = upstream.accept().await.expect("accept");
+            let _ = read_until(&mut stream, b"\r\n\r\n").await;
+            if index == 0 {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                    )
+                    .await
+                    .expect("write chunked response");
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .expect("write second response");
+            }
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let port = free_port();
+    let mut server = start_server(base_config(port));
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let first = format!(
+        "GET http://127.0.0.1:{upstream_port}/one HTTP/1.0\r\nHost: 127.0.0.1:{upstream_port}\r\nConnection: keep-alive\r\n\r\n"
+    );
+    client.write_all(first.as_bytes()).await.expect("write");
+    let response = read_until(&mut client, b"hello").await;
+    let head_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("response head");
+    let head = String::from_utf8_lossy(&response[..head_end]).to_lowercase();
+    assert!(head.starts_with("http/1.0 200 ok"), "{head:?}");
+    assert!(
+        !head.contains("transfer-encoding"),
+        "HTTP/1.0 client got chunked framing: {head:?}"
+    );
+    assert!(head.contains("content-length: 5"), "{head:?}");
+    assert!(response.ends_with(b"hello"), "{response:?}");
+
+    let second = format!(
+        "GET http://127.0.0.1:{upstream_port}/two HTTP/1.0\r\nHost: 127.0.0.1:{upstream_port}\r\nConnection: keep-alive\r\n\r\n"
+    );
+    client
+        .write_all(second.as_bytes())
+        .await
+        .expect("write second request");
+    let response = read_until(&mut client, b"ok").await;
+    let head_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("second response head");
+    let head = String::from_utf8_lossy(&response[..head_end]).to_lowercase();
+    assert!(head.starts_with("http/1.0 200 ok"), "{head:?}");
+    assert!(response.ends_with(b"ok"), "{response:?}");
+    let _ = upstream_task.await;
+    server.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// Bodyless statuses never carry proxy chunked framing (F4)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn proxy_204_with_chunked_upstream_has_no_terminator_and_reuses_the_client() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let upstream_port = upstream.local_addr().expect("addr").port();
+    let upstream_task = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut stream, _) = upstream.accept().await.expect("accept");
+            let _ = read_until(&mut stream, b"\r\n\r\n").await;
+            if index == 0 {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                    )
+                    .await
+                    .expect("write 204");
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .expect("write second response");
+            }
+        }
+    });
+
+    let port = free_port();
+    let mut server = start_server(base_config(port));
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let first = format!(
+        "GET http://127.0.0.1:{upstream_port}/one HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+    );
+    client.write_all(first.as_bytes()).await.expect("write");
+    let head = read_until(&mut client, b"\r\n\r\n").await;
+    let text = String::from_utf8_lossy(&head).to_lowercase();
+    assert!(text.starts_with("http/1.1 204 no content"), "{text:?}");
+    assert!(
+        !text.contains("transfer-encoding"),
+        "204 must not carry chunked framing: {text:?}"
+    );
+    let mut byte = [0u8; 1];
+    let extra = tokio::time::timeout(Duration::from_millis(200), client.read(&mut byte)).await;
+    assert!(
+        extra.is_err(),
+        "204 was followed by a chunk terminator: {extra:?}"
+    );
+
+    let second = format!(
+        "GET http://127.0.0.1:{upstream_port}/two HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+    );
+    client
+        .write_all(second.as_bytes())
+        .await
+        .expect("write second request");
+    let response = read_until(&mut client, b"ok").await;
+    assert!(
+        String::from_utf8_lossy(&response).contains("200 OK"),
+        "client connection was not reusable: {:?}",
+        String::from_utf8_lossy(&response)
+    );
+    let _ = upstream_task.await;
+    server.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// Upstream Connection: close is hop-by-hop for self-delimited bodies (F5)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn upstream_connection_close_does_not_close_self_delimited_client_connections() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let upstream_port = upstream.local_addr().expect("addr").port();
+    let upstream_task = tokio::spawn(async move {
+        for index in 0..3 {
+            let (mut stream, _) = upstream.accept().await.expect("accept");
+            let _ = read_until(&mut stream, b"\r\n\r\n").await;
+            match index {
+                0 => {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await
+                        .expect("write CL response");
+                }
+                1 => {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+                        )
+                        .await
+                        .expect("write chunked response");
+                }
+                _ => {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .expect("write final response");
+                }
+            }
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let port = free_port();
+    let mut server = start_server(base_config(port));
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+
+    let request = format!(
+        "GET http://127.0.0.1:{upstream_port}/cl HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.expect("write");
+    let first = read_until(&mut client, b"ok").await;
+    let head_end = first
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("head");
+    let head = String::from_utf8_lossy(&first[..head_end]).to_lowercase();
+    assert!(
+        !head.contains("connection: close"),
+        "upstream close leaked to the client: {head:?}"
+    );
+
+    let request = format!(
+        "GET http://127.0.0.1:{upstream_port}/chunked HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.expect("write");
+    let second = read_until(&mut client, b"0\r\n\r\n").await;
+    let head_end = second
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("head");
+    let head = String::from_utf8_lossy(&second[..head_end]).to_lowercase();
+    assert!(
+        head.contains("transfer-encoding: chunked"),
+        "chunked framing was lost: {head:?}"
+    );
+    assert!(
+        !head.contains("connection: close"),
+        "upstream close leaked to the client: {head:?}"
+    );
+
+    let request = format!(
+        "GET http://127.0.0.1:{upstream_port}/after HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.expect("write");
+    let third = read_until(&mut client, b"ok").await;
+    assert!(
+        String::from_utf8_lossy(&third).contains("200 OK"),
+        "client connection was not reusable: {:?}",
+        String::from_utf8_lossy(&third)
+    );
+    let _ = upstream_task.await;
+    server.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// Redirect-body buffering predicate
+// ---------------------------------------------------------------------------
+
+fn redirect_rule_for(action: &str, match_value: &str, target: &str) -> Rule {
+    Rule {
+        rule_type: "URL-REGEX".to_string(),
+        match_value: match_value.to_string(),
+        action: action.to_string(),
+        rewrite_regex: match_value.to_string(),
+        rewrite_value: target.to_string(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn redirect_302_and_307_answer_without_waiting_for_the_request_body() {
+    for action in ["REDIRECT-302", "REDIRECT-307"] {
+        let target_port = free_port();
+        let port = free_port();
+        let mut cfg = base_config(port);
+        cfg.rewrite_mode = RewriteMode::Rule;
+        cfg.url_redirect_rules = vec![redirect_rule_for(
+            action,
+            &format!(r"^http://127\.0\.0\.1:{target_port}/original$"),
+            &format!("http://127.0.0.1:{target_port}/blocked"),
+        )];
+        let mut server = start_server(cfg);
+        let mut client = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+
+        // Withhold the body entirely: a head-only redirect must not wait for
+        // the declared (large) Content-Length.
+        let request = format!(
+            "POST http://127.0.0.1:{target_port}/original HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nContent-Length: 1000000\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.expect("write");
+        let response =
+            tokio::time::timeout(Duration::from_secs(2), read_until(&mut client, b"\r\n\r\n"))
+                .await
+                .unwrap_or_else(|_| panic!("{action} waited for the request body"));
+        let text = String::from_utf8_lossy(&response).to_string();
+        assert!(
+            text.starts_with(if action == "REDIRECT-302" {
+                "HTTP/1.1 302 Found"
+            } else {
+                "HTTP/1.1 307 Temporary Redirect"
+            }),
+            "{action}: {text:?}"
+        );
+        assert!(
+            text.to_lowercase().contains("connection: close"),
+            "{action}: {text:?}"
+        );
+        assert!(text.contains("Location: "), "{action}: {text:?}");
+        server.close().expect("close");
+    }
+}
+
+#[tokio::test]
+async fn redirect_header_still_buffers_the_request_body() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let upstream_port = upstream.local_addr().expect("addr").port();
+    let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream.accept().await.expect("accept");
+        let _ = accepted_tx.send(());
+        let request = read_until(&mut stream, b"hello").await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .expect("write response");
+        String::from_utf8_lossy(&request).to_string()
+    });
+
+    let port = free_port();
+    let mut cfg = base_config(port);
+    cfg.rewrite_mode = RewriteMode::Rule;
+    cfg.url_redirect_rules = vec![redirect_rule_for(
+        "REDIRECT-HEADER",
+        &format!(r"^http://127\.0\.0\.1:{upstream_port}/original$"),
+        &format!("http://127.0.0.1:{upstream_port}/rewritten"),
+    )];
+    let mut server = start_server(cfg);
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+
+    let request = format!(
+        "POST http://127.0.0.1:{upstream_port}/original HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nContent-Length: 5\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("write head");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut accepted_rx)
+            .await
+            .is_err(),
+        "REDIRECT-HEADER must buffer the request body before forwarding"
+    );
+
+    client.write_all(b"hello").await.expect("write body");
+    let response = read_until(&mut client, b"ok").await;
+    assert!(
+        String::from_utf8_lossy(&response).contains("200 OK"),
+        "{:?}",
+        String::from_utf8_lossy(&response)
+    );
+    let upstream_request = upstream_task.await.expect("upstream task");
+    assert!(
+        upstream_request.starts_with("POST /rewritten HTTP/1.1\r\n"),
+        "{upstream_request:?}"
+    );
+    assert!(upstream_request.contains("hello"), "{upstream_request:?}");
     server.close().expect("close");
 }

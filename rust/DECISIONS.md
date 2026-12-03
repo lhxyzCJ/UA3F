@@ -474,9 +474,22 @@ library-limited.
 * **Plain HTTP proxy** (`F17`): no `ProxyFromEnvironment`, connection pool,
   HTTP/2 ALPN or 101 Upgrade relay in the buffered absolute-form path. CONNECT
   and the marked redirect client are unaffected.
-* **Cross-host redirect** loses a custom upstream reason phrase (`ureq` drops
-  it) and punycodes Unicode Host spellings (Go preserves the raw spelling for
-  the Host header, while both dial the same IDN host).
+* **Cross-host redirect**: `ureq` drops a custom upstream reason phrase, cannot
+  send chunked request **trailers**, and the writer gives up after 30 s when a
+  client's queue is still full (Go blocks until the socket drains). Unicode
+  replacement hosts are punycoded for the outgoing `Host` like Go's
+  `Request.Write`, while the same-host comparison keeps Go's raw spelling.
+* **IPv6 extension headers**: ordinary valid Hop-by-Hop+TCP packets serialize
+  byte-for-byte like gopacket (HBH retained, `NextHeader=0`, length includes the
+  extension, next-header rewritten to TCP so the rewritten UA is reachable).
+  Pad1-only HBH, jumbogram and synthetic mismatched-next-header vectors are a
+  deliberate RFC-correct superset where gopacket v1.1.19 errors or writes the
+  decoded next-header; Go UA3F would accept those packets unchanged. `Frame`
+  retains the HBH too.
+* **HTTP proxy hop-by-hop filtering** is RFC-correct (drops `Connection`-named
+  headers, `Proxy-Connection`, `Keep-Alive`, `TE`, `Trailer`, `Upgrade`, …).
+  Go's `http.Transport` forwards several of these, so this is a deliberate
+  safety improvement rather than byte parity.
 * **TC**: classic attach keeps `ETH_P_ALL` because aya hardcodes the protocol
   field; TCX is attempted on kernels >= 6.6 rather than unconditionally.
   eBPF loading needs CAP_BPF/CAP_NET_ADMIN, as in Go.

@@ -167,44 +167,15 @@ fn parse_go_int_flag(value: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("strconv.ParseInt: parsing \"{value}\": invalid syntax"))
 }
 
-/// pflag's `Uint` parser (`strconv.ParseUint(s, 0, 64)`).
-fn parse_go_uint64_flag(value: &str) -> Result<u64, String> {
+/// pflag accepts the full 64-bit `uint` and Viper passes the changed flag
+/// value to mapstructure as a **string**; the destination width is enforced
+/// later while the config is built. Validate only the base-0 syntax here and
+/// keep the original text so `-v`/`-g`/`--help` never reject an out-of-range
+/// value before the config is needed.
+fn parse_go_uint_text(value: &str) -> Result<String, String> {
     go_parse_uint(value, 64)
+        .map(|_| value.to_string())
         .ok_or_else(|| format!("strconv.ParseUint: parsing \"{value}\": invalid syntax"))
-}
-
-/// pflag accepts the full 64-bit `uint`, but Viper passes a changed flag value
-/// to mapstructure as a string and mapstructure enforces the destination
-/// width, so `uint32` flags fail during config build in Go. Checking here
-/// keeps the failure at parse time and uses mapstructure's message.
-fn parse_go_uint32_flag(value: &str) -> Result<u64, String> {
-    parse_go_uint_width(value, 32, "uint32")
-}
-
-fn parse_go_uint8_flag(value: &str) -> Result<u64, String> {
-    parse_go_uint_width(value, 8, "uint8")
-}
-
-fn parse_go_uint_width(value: &str, bits: u32, type_name: &str) -> Result<u64, String> {
-    match go_parse_uint(value, 64) {
-        Some(parsed) => {
-            let max = if bits >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << bits) - 1
-            };
-            if parsed <= max {
-                Ok(parsed)
-            } else {
-                Err(format!(
-                    "cannot parse value as '{type_name}': strconv.ParseUint: parsing \"{value}\": value out of range"
-                ))
-            }
-        }
-        None => Err(format!(
-            "strconv.ParseUint: parsing \"{value}\": invalid syntax"
-        )),
-    }
 }
 
 #[derive(Parser, Debug, Clone, Default)]
@@ -379,10 +350,10 @@ pub struct Cli {
     #[arg(
         long = "l3-rewrite-ttl-value",
         allow_hyphen_values = true,
-        value_parser = parse_go_uint64_flag,
+        value_parser = parse_go_uint_text,
         overrides_with = "l3_rewrite_ttl_value"
     )]
-    pub l3_rewrite_ttl_value: Option<u64>,
+    pub l3_rewrite_ttl_value: Option<String>,
     /// Set IP ID (legacy flag, same as --ipid)
     #[arg(
         long = "l3-rewrite-ipid",
@@ -442,18 +413,18 @@ pub struct Cli {
     #[arg(
         long = "desync-reorder-bytes",
         allow_hyphen_values = true,
-        value_parser = parse_go_uint32_flag,
+        value_parser = parse_go_uint_text,
         overrides_with = "desync_reorder_bytes"
     )]
-    pub desync_reorder_bytes: Option<u64>,
+    pub desync_reorder_bytes: Option<String>,
     /// Desync reorder packets
     #[arg(
         long = "desync-reorder-packets",
         allow_hyphen_values = true,
-        value_parser = parse_go_uint32_flag,
+        value_parser = parse_go_uint_text,
         overrides_with = "desync_reorder_packets"
     )]
-    pub desync_reorder_packets: Option<u64>,
+    pub desync_reorder_packets: Option<String>,
     /// Enable desync inject
     #[arg(
         long = "desync-inject",
@@ -469,10 +440,10 @@ pub struct Cli {
     #[arg(
         long = "desync-inject-ttl",
         allow_hyphen_values = true,
-        value_parser = parse_go_uint8_flag,
+        value_parser = parse_go_uint_text,
         overrides_with = "desync_inject_ttl"
     )]
-    pub desync_inject_ttl: Option<u64>,
+    pub desync_inject_ttl: Option<String>,
     /// Desync ports
     #[arg(long = "desync-ports", overrides_with = "desync_ports")]
     pub desync_ports: Option<String>,
@@ -705,17 +676,19 @@ impl Cli {
         if let Some(port) = self.port {
             settings.set_i64("port", port);
         }
-        if let Some(value) = self.l3_rewrite_ttl_value {
-            set_u64(settings, "l3-rewrite.ttl-value", value);
+        // Viper exposes changed uint flags as strings; mapstructure enforces
+        // the destination width (uint8/uint32) while the config is built.
+        if let Some(value) = &self.l3_rewrite_ttl_value {
+            settings.set_str("l3-rewrite.ttl-value", value);
         }
-        if let Some(value) = self.desync_reorder_bytes {
-            set_u64(settings, "desync.reorder-bytes", value);
+        if let Some(value) = &self.desync_reorder_bytes {
+            settings.set_str("desync.reorder-bytes", value);
         }
-        if let Some(value) = self.desync_reorder_packets {
-            set_u64(settings, "desync.reorder-packets", value);
+        if let Some(value) = &self.desync_reorder_packets {
+            settings.set_str("desync.reorder-packets", value);
         }
-        if let Some(value) = self.desync_inject_ttl {
-            set_u64(settings, "desync.inject-ttl", value);
+        if let Some(value) = &self.desync_inject_ttl {
+            settings.set_str("desync.inject-ttl", value);
         }
         let bools: &[(&str, Option<bool>)] = &[
             ("user-agent-partial-replace", self.partial),
@@ -741,16 +714,6 @@ impl Cli {
                 settings.set_bool(key, *value);
             }
         }
-    }
-}
-
-/// Store a Go `Uint` (64-bit) into `Settings`. `Settings::set_i64` covers the
-/// common range; larger values are stored as decimal strings so the typed
-/// loader can perform Go's own conversion/range checks.
-fn set_u64(settings: &mut Settings, key: &str, value: u64) {
-    match i64::try_from(value) {
-        Ok(value) => settings.set_i64(key, value),
-        Err(_) => settings.set_str(key, &value.to_string()),
     }
 }
 

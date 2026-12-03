@@ -2,7 +2,9 @@
 
 use std::net::Ipv4Addr;
 
-use ua3f_core::common::wire::{self, EthernetHeader, Ipv4Header, TcpHeader, ETHERTYPE_IPV4};
+use ua3f_core::common::wire::{
+    self, EthernetHeader, Ipv4Header, TcpHeader, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
+};
 use ua3f_core::common::{FragmentConfig, Frame, NfAttribute, Packet, PacketError};
 
 fn tcp_header(seq: u32, flags: u8) -> TcpHeader {
@@ -80,6 +82,28 @@ fn build_frame(payload: &[u8], seq: u32, flags: u8) -> Vec<u8> {
     let mut bytes = ethernet.to_bytes();
     bytes.extend_from_slice(
         &wire::encode_ip_tcp(Some(&ipv4_header()), None, &tcp_header(seq, flags), payload).unwrap(),
+    );
+    bytes
+}
+
+fn build_ipv6_hop_by_hop_frame(payload: &[u8], seq: u32) -> Vec<u8> {
+    let ethernet = EthernetHeader {
+        dst: [1, 2, 3, 4, 5, 6],
+        src: [6, 5, 4, 3, 2, 1],
+        ethertype: ETHERTYPE_IPV6,
+    };
+    // A valid 8-byte HBH header with one PadN option (type 1, length 4).
+    let hop_by_hop = [wire::PROTO_TCP, 0, 1, 4, 0, 0, 0, 0];
+    let mut bytes = ethernet.to_bytes();
+    bytes.extend_from_slice(
+        &wire::encode_ip_tcp_with_hop_by_hop(
+            None,
+            Some(&ipv6_header()),
+            &tcp_header(seq, TcpHeader::ACK),
+            payload,
+            Some(&hop_by_hop),
+        )
+        .unwrap(),
     );
     bytes
 }
@@ -228,9 +252,14 @@ fn test_packet_ipv6_hop_by_hop_tcp() {
     assert_eq!(packet.src_addr, "2001:db8::1:12345");
     assert_eq!(packet.dst_addr, "2001:db8::2:443");
 
-    // Go's gopacket keeps the decoded Hop-by-Hop layer: `IPv6.SerializeTo`
-    // sets the IPv6 next header to Hop-by-Hop, includes the extension header
-    // in the IPv6 payload length, and writes the original options before TCP.
+    // Rust retains the Hop-by-Hop bytes and emits them before TCP, with the
+    // fixed next-header set to Hop-by-Hop and the extension included in the
+    // IPv6 payload length. For ordinary valid HBH+TCP packets (PadN options)
+    // this matches gopacket's wire output. This vector, however, is Pad1-only:
+    // gopacket v1.1.19's `IPv6HopByHop.SerializeTo` rejects it ("actual length
+    // must be multiple of 8"), so Go UA3F returns the serialize error and the
+    // packet is left unchanged. Emitting a valid HBH here is a deliberate
+    // RFC-correct superset.
     let serialized = packet.serialize().unwrap();
     assert_eq!(serialized[6], wire::PROTO_HOP_BY_HOP);
     assert_eq!(
@@ -259,6 +288,12 @@ fn test_packet_ipv6_hop_by_hop_rewrites_the_extension_next_header_to_tcp() {
 
     // The decoded Hop-by-Hop header claims UDP, so no TCP layer is parsed even
     // though a TCP segment follows. Emulate the state after a UA rewrite.
+    //
+    // gopacket writes the Hop-by-Hop layer's own next-header (UDP) verbatim;
+    // Rust rewrites it to TCP to match the TCP segment being serialized. This
+    // synthetic state is unreachable from a normal decode in either
+    // implementation, so this is a deliberate RFC-correct superset rather than
+    // a wire difference on valid traffic.
     let mut header = ipv6_header();
     header.next_header = wire::PROTO_HOP_BY_HOP;
     header.payload_length = (original_options.len() + tcp.header_len() + payload.len()) as u16;
@@ -324,8 +359,12 @@ fn test_packet_ipv6_hop_by_hop_jumbo_payload_length() {
     assert_eq!(packet.hop_by_hop.as_deref(), Some(hbh.as_slice()));
     assert_eq!(packet.payload.len(), payload.len());
 
-    // gopacket writes IPv6 length 0 for jumbograms and puts the complete
-    // extension+TCP+payload length in the Hop-by-Hop jumbo option.
+    // Rust writes IPv6 length 0 and puts the complete extension+TCP+payload
+    // length in the Hop-by-Hop jumbo option. gopacket v1.1.19 cannot process
+    // this vector: its jumbo decode path does not skip the HBH before parsing
+    // TCP, and its serializer rejects the resulting length. Go UA3F therefore
+    // returns the decode error and the NFQUEUE worker accepts the packet
+    // unchanged; Rust's jumbogram support is a deliberate RFC-correct superset.
     let serialized = packet.serialize().unwrap();
     assert_eq!(serialized[6], wire::PROTO_HOP_BY_HOP);
     assert_eq!(u16::from_be_bytes([serialized[4], serialized[5]]), 0);
@@ -467,6 +506,35 @@ fn test_frame_parse_and_serialize() {
     assert_eq!(frame.payload, b"frame-payload");
     assert!(!frame.is_ipv6);
     assert_eq!(frame.serialize().unwrap(), bytes);
+}
+
+#[test]
+fn test_frame_ipv6_hop_by_hop_roundtrip() {
+    let payload = b"hbh-frame";
+    let bytes = build_ipv6_hop_by_hop_frame(payload, 9);
+    let frame = Frame::new(NfAttribute::new(bytes.clone())).unwrap();
+
+    assert!(frame.is_ipv6);
+    assert_eq!(frame.payload, payload);
+    assert_eq!(
+        frame.hop_by_hop.as_deref(),
+        Some(&[wire::PROTO_TCP, 0, 1, 4, 0, 0, 0, 0][..])
+    );
+
+    let serialized = frame.serialize().unwrap();
+    assert_eq!(serialized, bytes);
+
+    let ip = &serialized[EthernetHeader::LEN..];
+    assert_eq!(ip[6], wire::PROTO_HOP_BY_HOP);
+    assert_eq!(
+        u16::from_be_bytes([ip[4], ip[5]]) as usize,
+        8 + TcpHeader::MIN_LEN + payload.len()
+    );
+    assert_eq!(ip[wire::Ipv6Header::LEN], wire::PROTO_TCP);
+
+    let reparsed = Frame::new(NfAttribute::new(serialized)).unwrap();
+    assert_eq!(reparsed.payload, payload);
+    assert_eq!(reparsed.hop_by_hop, frame.hop_by_hop);
 }
 
 #[test]

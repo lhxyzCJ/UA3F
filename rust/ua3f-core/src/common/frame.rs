@@ -31,6 +31,9 @@ pub struct Frame {
     pub src_addr: String,
     pub dst_addr: String,
     pub is_ipv6: bool,
+    /// Raw IPv6 Hop-by-Hop header bytes retained from decoding. gopacket's
+    /// `IPv6` layer keeps this header and serializes it again.
+    pub hop_by_hop: Option<Vec<u8>>,
     /// TCP payload.
     pub payload: Vec<u8>,
 }
@@ -126,6 +129,7 @@ impl Frame {
             src_addr,
             dst_addr,
             is_ipv6: ip.is_ipv6,
+            hop_by_hop: ip.hop_by_hop,
             payload,
         })
     }
@@ -139,11 +143,12 @@ impl Frame {
         let mut tcp = self.tcp.clone();
         tcp.seq = seq;
         let mut out = self.ethernet.to_bytes();
-        out.extend_from_slice(&wire::encode_ip_tcp(
+        out.extend_from_slice(&wire::encode_ip_tcp_with_hop_by_hop(
             self.ipv4.as_ref(),
             self.ipv6.as_ref(),
             &tcp,
             payload,
+            self.hop_by_hop.as_deref(),
         )?);
         Ok(out)
     }

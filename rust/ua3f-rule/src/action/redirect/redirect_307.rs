@@ -54,9 +54,18 @@ impl Action for Redirect307 {
             .conn_link
             .as_ref()
             .ok_or(RedirectError::ClientConnNil)?;
-        conn_link.write_l(response.as_bytes())?;
-
-        Ok(false)
+        // The redirect decision is terminal even when the response cannot be
+        // written (closed client or a writer queue that stayed full past the
+        // timeout): forwarding the request to the origin afterwards would
+        // bypass the configured redirect and could append the origin response
+        // to a partial redirect.
+        match conn_link.write_l(response.as_bytes()) {
+            Ok(()) => Ok(false),
+            Err(error) => {
+                log::error!("redirect response write error={error}");
+                Ok(false)
+            }
+        }
     }
 
     fn direction(&self) -> Direction {
