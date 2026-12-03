@@ -516,7 +516,10 @@ impl HttpServerInner {
             request.host = target.host_header.clone();
         }
         let expect_continue = should_send_continue(&request, &plan);
-        let request_body_rules = has_body_rules(&self.base.rewriter, Direction::Request);
+        // A cross-host `REDIRECT-HEADER` forwards `metadata.request.body`, so
+        // redirect rules need the body materialised just like body rules do.
+        let request_body_rules = has_body_rules(&self.base.rewriter, Direction::Request)
+            || !self.base.rewriter.redirect_rules().is_empty();
         let response_body_rules = has_body_rules(&self.base.rewriter, Direction::Response);
 
         let mut metadata = Metadata::new();

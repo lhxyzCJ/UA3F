@@ -7,14 +7,14 @@ use ua3f_core::common::metadata::go_string_from_bytes;
 use ua3f_core::common::{Action, ActionType, BoxError, Direction, Metadata};
 use ua3f_core::statistics::Recorder;
 
-use crate::regex::{compile, replace_all};
+use crate::regex::{compile_source, replace_all, CompiledRegex};
 
 use super::super::ActionError;
 
 pub struct ReplaceRegex {
     // Kept for parity with the Go struct; the body action never reads it.
     _recorder: Option<Arc<Recorder>>,
-    replace_regex: fancy_regex::Regex,
+    replace_regex: CompiledRegex,
     replace_value: String,
     direction: Direction,
     contine: bool,
@@ -28,7 +28,7 @@ impl ReplaceRegex {
         contine: bool,
         direction: Direction,
     ) -> Option<Self> {
-        let replace_regex = match compile(replace_regex) {
+        let replace_regex = match compile_source(replace_regex) {
             Ok(regex) => regex,
             Err(error) => {
                 ::log::error!("regexp2.Compile error={error}");

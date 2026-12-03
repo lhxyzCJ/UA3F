@@ -250,28 +250,94 @@ fn repeated_options_use_the_last_value() {
 }
 
 #[test]
-fn numeric_options_accept_go_integer_widths() {
+fn numeric_flags_use_go_base_zero_parsing() {
+    // pflag uses strconv.ParseInt/ParseUint with base 0: a leading zero is
+    // legacy octal, and 0x/0b/0o prefixes and `_` separators are accepted.
+    for (argument, expected) in [
+        ("010", 8),
+        ("0x1F90", 8080),
+        ("0X1f90", 8080),
+        ("1_000", 1000),
+        ("0b1010", 10),
+        ("0o10", 8),
+    ] {
+        let cli = Cli::try_parse_from(["ua3f", "-p", argument]).expect("parse");
+        assert_eq!(cli.port, Some(expected), "-p {argument}");
+    }
+
     let cli = Cli::try_parse_from([
         "ua3f",
-        "-p",
-        "65536",
         "--l3-rewrite-ttl-value",
-        "256",
+        "0x40",
         "--desync-reorder-bytes",
-        "4294967296",
+        "0x1_000",
+        "--desync-reorder-packets",
+        "0b1000",
         "--desync-inject-ttl",
-        "256",
+        "0o7",
     ])
     .expect("parse");
-    assert_eq!(cli.port, Some(65536));
-    assert_eq!(cli.l3_rewrite_ttl_value, Some(256));
-    assert_eq!(cli.desync_reorder_bytes, Some(4_294_967_296));
-    assert_eq!(cli.desync_inject_ttl, Some(256));
+    assert_eq!(cli.l3_rewrite_ttl_value, Some(64));
+    assert_eq!(cli.desync_reorder_bytes, Some(4096));
+    assert_eq!(cli.desync_reorder_packets, Some(8));
+    assert_eq!(cli.desync_inject_ttl, Some(7));
+
+    // The same base-0 rules apply to unsigned flags (`010` is octal).
+    let cli = Cli::try_parse_from([
+        "ua3f",
+        "--desync-reorder-bytes",
+        "010",
+        "--desync-reorder-packets",
+        "1_000",
+    ])
+    .expect("parse");
+    assert_eq!(cli.desync_reorder_bytes, Some(8));
+    assert_eq!(cli.desync_reorder_packets, Some(1000));
 
     // Go's `Int`/pflag accepts negative values (and rejects them later during
     // validation).
     let cli = Cli::try_parse_from(["ua3f", "-p", "-1"]).expect("parse");
     assert_eq!(cli.port, Some(-1));
+}
+
+#[test]
+fn numeric_flags_reject_invalid_octal_and_width_overflow_at_parse_time() {
+    // `08080` and `09` are invalid base-0 octal, matching Go's
+    // `strconv.ParseInt: parsing "...": invalid syntax`.
+    for argument in ["08080", "09"] {
+        let error = Cli::try_parse_from(["ua3f", "-p", argument])
+            .expect_err("invalid octal must fail")
+            .to_string();
+        assert!(error.contains("invalid syntax"), "-p {argument}: {error}");
+    }
+
+    // Go's pflag accepts 64-bit uints, but mapstructure then enforces the
+    // destination width; fail early with its message.
+    for (flag, value, type_name) in [
+        ("--desync-reorder-bytes", "4294967296", "uint32"),
+        ("--desync-reorder-packets", "4294967297", "uint32"),
+        ("--desync-inject-ttl", "256", "uint8"),
+    ] {
+        let error = Cli::try_parse_from(["ua3f", flag, value])
+            .expect_err("out-of-range value must fail")
+            .to_string();
+        assert!(
+            error.contains(&format!("cannot parse value as '{type_name}'")),
+            "{flag} {value}: {error}"
+        );
+    }
+
+    // Destination-width upper bounds are accepted.
+    let cli = Cli::try_parse_from([
+        "ua3f",
+        "--desync-reorder-bytes",
+        "4294967295",
+        "--desync-inject-ttl",
+        "255",
+    ])
+    .expect("parse");
+    assert_eq!(cli.desync_reorder_bytes, Some(u64::from(u32::MAX)));
+    assert_eq!(cli.desync_inject_ttl, Some(u64::from(u8::MAX)));
 }
 
 #[test]
@@ -374,12 +440,12 @@ fn version_ignores_invalid_typed_config() {
     assert_eq!(stdout(&output), format!("UA3F version {APP_VERSION}\n"));
 
     // Out-of-range/negative numeric flags are accepted by clap (Go's Int/Uint
-    // widths) and must not be validated before `-v` runs.
+    // widths) and must not be validated before `-v` runs. The uint32/uint8
+    // flags are an exception: their width failure is a parse error.
     for args in [
         vec!["-p", "-1", "-v"],
         vec!["-p", "65536", "-v"],
         vec!["--l3-rewrite-ttl-value", "256", "-v"],
-        vec!["--desync-inject-ttl", "256", "-v"],
     ] {
         let output = ua3f_command().args(args).output().expect("run ua3f");
         assert!(output.status.success(), "{}", stderr(&output));
@@ -496,6 +562,144 @@ fn help_still_exits_zero() {
 }
 
 #[test]
+fn empty_yaml_sections_keep_environment_and_flag_overrides() {
+    let _lock = env_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.yaml");
+    // Empty sections are YAML nulls. Viper's AllSettings is order-dependent
+    // here (Go applies the overrides only sometimes); the documented
+    // precedence says file < env < flag, so Rust always applies them.
+    std::fs::write(
+        &path,
+        "server-mode: HTTP\nbind-address: 127.0.0.1\nport: 8080\ndesync:\nl3-rewrite:\nmitm:\n",
+    )
+    .expect("write config");
+
+    let _reorder = EnvGuard::set("UA3F_DESYNC_REORDER", "true");
+    let _inject_ttl = EnvGuard::set("UA3F_DESYNC_INJECT_TTL", "7");
+    let cli = Cli::try_parse_from([
+        "ua3f",
+        "-c",
+        path.to_str().expect("path"),
+        "--l3-rewrite-ttl",
+        "--l3-rewrite-ttl-value",
+        "128",
+        "--mitm",
+    ])
+    .expect("parse");
+
+    let cfg = cli.config().expect("null sections must accept overrides");
+    assert!(cfg.desync.reorder);
+    assert_eq!(cfg.desync.inject_ttl, 7);
+    assert!(cfg.l3_rewrite.ttl);
+    assert_eq!(cfg.l3_rewrite.ttl_value, 128);
+    assert!(cfg.mitm.enabled);
+}
+
+#[test]
+fn dotenv_config_files_reach_validation_and_reject_hyphenated_keys() {
+    let _lock = env_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    for extension in ["env", "dotenv"] {
+        let path = dir.path().join(format!("config.{extension}"));
+        std::fs::write(&path, "port=99999\n").expect("write config");
+        let cli = Cli::try_parse_from(["ua3f", "-c", path.to_str().expect("path")]).expect("parse");
+        let error = cli.config().expect_err("99999 must fail validation");
+        assert!(matches!(error, ConfigError::Validation(_)), "{error:?}");
+        assert!(error.to_string().contains("'max' tag"), "{error}");
+    }
+
+    // gotenv.StrictParse only accepts `[\w.]+` keys, so Viper rejects the
+    // hyphenated YAML-style spelling before the config is built.
+    let path = dir.path().join("bad.env");
+    std::fs::write(&path, "server-mode=HTTP\n").expect("write config");
+    let cli = Cli::try_parse_from(["ua3f", "-c", path.to_str().expect("path")]).expect("parse");
+    let error = cli.config().expect_err("hyphenated dotenv key must fail");
+    assert!(matches!(error, ConfigError::Dotenv(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("doesn't match format"),
+        "{error}"
+    );
+}
+
+#[test]
+fn completion_command_prints_scripts_and_supports_help() {
+    for (shell, needle) in [
+        ("bash", "_ua3f"),
+        ("zsh", "#compdef ua3f"),
+        ("fish", "complete -c ua3f"),
+        ("powershell", "Register-ArgumentCompleter"),
+    ] {
+        let output = ua3f_command()
+            .args(["completion", shell])
+            .output()
+            .expect("run ua3f");
+        assert!(output.status.success(), "{shell}: {}", stderr(&output));
+        assert!(
+            stdout(&output).contains(needle),
+            "{shell}: {}",
+            stdout(&output)
+        );
+    }
+
+    let output = ua3f_command()
+        .args(["completion", "--help"])
+        .output()
+        .expect("run ua3f");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Usage:"), "{}", stdout(&output));
+
+    let output = ua3f_command()
+        .args(["help", "completion"])
+        .output()
+        .expect("run ua3f");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("completion"),
+        "{}",
+        stdout(&output)
+    );
+
+    let output = ua3f_command().arg("completion").output().expect("run ua3f");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Usage:"), "{}", stdout(&output));
+}
+
+#[test]
+fn root_flags_conflict_with_subcommands_like_cobra() {
+    for args in [
+        vec!["-p", "1234", "cert", "generate"],
+        vec!["-c", "/missing", "cert", "generate"],
+        vec!["-v", "cert"],
+    ] {
+        let output = ua3f_command().args(&args).output().expect("run ua3f");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).starts_with("Error: "),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+
+    let output = ua3f_command().arg("-v").output().expect("run ua3f");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("UA3F version {APP_VERSION}\n"));
+
+    let output = ua3f_command()
+        .args(["cert", "generate"])
+        .output()
+        .expect("run ua3f");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stdout(&output).trim().is_empty());
+}
+
+#[test]
 fn config_file_format_is_dispatched_by_extension() {
     let _lock = env_lock();
     let dir = tempfile::tempdir().expect("tempdir");
@@ -520,8 +724,7 @@ fn config_file_format_is_dispatched_by_extension() {
 
     let unknown = dir.path().join("config.ini");
     std::fs::write(&unknown, "port=1\n").expect("write ini");
-    let cli =
-        Cli::try_parse_from(["ua3f", "-c", unknown.to_str().expect("path")]).expect("parse");
+    let cli = Cli::try_parse_from(["ua3f", "-c", unknown.to_str().expect("path")]).expect("parse");
     assert!(matches!(
         cli.config(),
         Err(ConfigError::UnsupportedType(extension)) if extension == "ini"

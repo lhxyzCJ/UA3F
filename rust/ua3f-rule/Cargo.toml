@@ -21,6 +21,7 @@ url = "2"
 rustls-native-certs = "0.8"
 socket2.workspace = true
 log.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,7 +1,8 @@
 //! `.NET`/regexp2 regex compatibility tests (audit findings A1-A7).
 
 use ua3f_rule::regex::{
-    compile, compile_case_insensitive, compile_with_backtrack_limit, replace_all, RegexError,
+    compile, compile_case_insensitive, compile_source, compile_with_backtrack_limit, replace_all,
+    RegexError,
 };
 
 #[test]
@@ -312,8 +313,30 @@ fn backtracking_limit_is_a_test_only_guard() {
 }
 
 #[test]
+fn compiled_regex_keeps_the_configured_source() {
+    // Go's regexp2.String() returns the exact compiler input, while
+    // fancy-regex's as_str() would expose the translated `$`/`\Z` anchor.
+    let regex = compile_source("^/old$").expect("regex");
+    assert_eq!(regex.as_str(), "^/old$");
+    assert_eq!(regex.inner().as_str(), "^/old(?=\\n?\\z)");
+
+    let upper_z = compile_source(r"foo\Z").expect("regex");
+    assert_eq!(upper_z.as_str(), r"foo\Z");
+    assert_eq!(
+        replace_all(&upper_z, "foo\n", "bar").expect("replace"),
+        "bar\n"
+    );
+
+    // The translated behavior is still used for matching.
+    assert!(regex.is_match("/old").expect("match"));
+    assert!(regex.is_match("/old\n").expect("match"));
+    assert!(!regex.is_match("/old2").expect("match"));
+}
+
+#[test]
 fn case_insensitive_prefix_still_compiles_after_anchor_translation() {
     let regex = compile_case_insensitive(r"foo$").expect("regex");
+    assert_eq!(regex.as_str(), "(?i)foo$");
     assert_eq!(
         replace_all(&regex, "FOO\n", "bar").expect("replace"),
         "bar\n"

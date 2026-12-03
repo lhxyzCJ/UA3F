@@ -228,22 +228,116 @@ fn test_packet_ipv6_hop_by_hop_tcp() {
     assert_eq!(packet.src_addr, "2001:db8::1:12345");
     assert_eq!(packet.dst_addr, "2001:db8::2:443");
 
-    // Serializing a modified Hop-by-Hop packet drops the extension header and
-    // makes TCP the IPv6 next header (Go's `Packet.Serialize` behavior).
+    // Go's gopacket keeps the decoded Hop-by-Hop layer: `IPv6.SerializeTo`
+    // sets the IPv6 next header to Hop-by-Hop, includes the extension header
+    // in the IPv6 payload length, and writes the original options before TCP.
     let serialized = packet.serialize().unwrap();
-    assert_eq!(serialized[6], wire::PROTO_TCP);
+    assert_eq!(serialized[6], wire::PROTO_HOP_BY_HOP);
     assert_eq!(
         u16::from_be_bytes([serialized[4], serialized[5]]) as usize,
-        TcpHeader::MIN_LEN + 5
+        8 + TcpHeader::MIN_LEN + 5
     );
     assert_eq!(
         serialized.len(),
-        wire::Ipv6Header::LEN + TcpHeader::MIN_LEN + 5
+        wire::Ipv6Header::LEN + 8 + TcpHeader::MIN_LEN + 5
+    );
+    assert_eq!(
+        &serialized[wire::Ipv6Header::LEN..wire::Ipv6Header::LEN + 8],
+        &[wire::PROTO_TCP, 0, 0, 0, 0, 0, 0, 0]
     );
 
     let reparsed = Packet::new(NfAttribute::new(serialized)).unwrap();
     assert_eq!(reparsed.tcp.src_port, 12345);
     assert_eq!(reparsed.payload, b"hello");
+}
+
+#[test]
+fn test_packet_ipv6_hop_by_hop_rewrites_the_extension_next_header_to_tcp() {
+    let tcp = tcp_header(5, TcpHeader::ACK);
+    let payload = b"hello";
+    let original_options = [17u8, 0, 5, 2, 0, 0, 1, 0]; // Router Alert, next=UDP
+
+    // The decoded Hop-by-Hop header claims UDP, so no TCP layer is parsed even
+    // though a TCP segment follows. Emulate the state after a UA rewrite.
+    let mut header = ipv6_header();
+    header.next_header = wire::PROTO_HOP_BY_HOP;
+    header.payload_length = (original_options.len() + tcp.header_len() + payload.len()) as u16;
+    let mut bytes = header.to_bytes();
+    bytes.extend_from_slice(&original_options);
+    bytes.extend_from_slice(&tcp.to_bytes());
+    bytes.extend_from_slice(payload);
+
+    let mut packet = Packet::new(NfAttribute::new(bytes)).unwrap();
+    assert_eq!(
+        packet.hop_by_hop.as_deref(),
+        Some(original_options.as_slice())
+    );
+    assert_eq!(packet.tcp.src_port, 0);
+
+    packet.tcp = tcp_header(5, TcpHeader::ACK);
+    packet.payload = payload.to_vec();
+    let serialized = packet.serialize().unwrap();
+
+    assert_eq!(serialized[6], wire::PROTO_HOP_BY_HOP);
+    assert_eq!(
+        serialized[wire::Ipv6Header::LEN],
+        wire::PROTO_TCP,
+        "the Hop-by-Hop next-header must be rewritten to TCP"
+    );
+    assert_eq!(
+        &serialized[wire::Ipv6Header::LEN + 1..wire::Ipv6Header::LEN + 8],
+        &original_options[1..]
+    );
+    assert_eq!(
+        u16::from_be_bytes([serialized[4], serialized[5]]) as usize,
+        original_options.len() + TcpHeader::MIN_LEN + payload.len()
+    );
+    assert_eq!(
+        serialized.len(),
+        wire::Ipv6Header::LEN + original_options.len() + TcpHeader::MIN_LEN + payload.len()
+    );
+
+    let reparsed = Packet::new(NfAttribute::new(serialized)).unwrap();
+    assert_eq!(reparsed.tcp.src_port, 12345);
+    assert_eq!(reparsed.payload, payload);
+}
+
+#[test]
+fn test_packet_ipv6_hop_by_hop_jumbo_payload_length() {
+    let payload = vec![0x5a; 65_515];
+    let tcp = tcp_header(5, TcpHeader::ACK);
+    let hbh_len = 8usize;
+    let payload_len = hbh_len + tcp.header_len() + payload.len();
+    assert!(payload_len > usize::from(u16::MAX));
+
+    let mut header = ipv6_header();
+    header.next_header = wire::PROTO_HOP_BY_HOP;
+    header.payload_length = 0; // Jumbogram: real length is in the HBH option.
+    let mut bytes = header.to_bytes();
+    let mut hbh = [6u8, 0, 0xC2, 4, 0, 0, 0, 0];
+    hbh[4..8].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    bytes.extend_from_slice(&hbh);
+    bytes.extend_from_slice(&tcp.to_bytes());
+    bytes.extend_from_slice(&payload);
+
+    let packet = Packet::new(NfAttribute::new(bytes)).unwrap();
+    assert_eq!(packet.hop_by_hop.as_deref(), Some(hbh.as_slice()));
+    assert_eq!(packet.payload.len(), payload.len());
+
+    // gopacket writes IPv6 length 0 for jumbograms and puts the complete
+    // extension+TCP+payload length in the Hop-by-Hop jumbo option.
+    let serialized = packet.serialize().unwrap();
+    assert_eq!(serialized[6], wire::PROTO_HOP_BY_HOP);
+    assert_eq!(u16::from_be_bytes([serialized[4], serialized[5]]), 0);
+    assert_eq!(
+        u32::from_be_bytes(serialized[44..48].try_into().unwrap()),
+        payload_len as u32
+    );
+    assert_eq!(serialized.len(), wire::Ipv6Header::LEN + payload_len);
+
+    let reparsed = Packet::new(NfAttribute::new(serialized)).unwrap();
+    assert_eq!(reparsed.tcp.src_port, 12345);
+    assert_eq!(reparsed.payload, payload);
 }
 
 #[test]

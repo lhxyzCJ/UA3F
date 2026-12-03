@@ -19,13 +19,47 @@
 //! - Unicode case folding is not identical (audit A4); this remains a
 //!   documented divergence, covered by an ignored differential test.
 //!
-//! Note that [`fancy_regex::Regex::as_str`] returns the translated pattern
-//! when `$`/`\Z` anchors were rewritten, so `/rules` reports that internal
-//! form for such patterns.
+//! [`fancy_regex::Regex::as_str`] returns the translated pattern when
+//! `$`/`\Z` anchors were rewritten. [`CompiledRegex`] keeps the source pattern
+//! alongside the compiled regex so rule JSON and logs report exactly what
+//! `regexp2.Regexp.String()` reports in Go.
+
+use std::ops::Deref;
 
 use fancy_regex::{Captures, Regex, RegexBuilder};
 
-pub use fancy_regex::Regex as CompiledRegex;
+/// A compiled regex together with the exact pattern it was compiled from.
+///
+/// `CompiledRegex::as_str` returns the configured source rather than
+/// `fancy_regex`'s anchor-translated form, matching
+/// `regexp2.Regexp.String()`. It dereferences to [`Regex`], so matching and
+/// replacement helpers accept it unchanged.
+#[derive(Debug)]
+pub struct CompiledRegex {
+    inner: Regex,
+    source: String,
+}
+
+impl CompiledRegex {
+    /// The exact compiler input, including the `(?i)` prefix Go adds for
+    /// case-insensitive rules.
+    pub fn as_str(&self) -> &str {
+        &self.source
+    }
+
+    /// The underlying compiled regex.
+    pub fn inner(&self) -> &Regex {
+        &self.inner
+    }
+}
+
+impl Deref for CompiledRegex {
+    type Target = Regex;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
 
 /// A regex that failed to compile or to run.
 #[derive(Debug, thiserror::Error)]
@@ -64,9 +98,27 @@ pub fn compile_with_backtrack_limit(pattern: &str, limit: usize) -> Result<Regex
         .map_err(|error| RegexError::Compile(error.to_string()))
 }
 
+/// Compiles a pattern and retains the configured source for JSON/logging.
+///
+/// Matching behavior is identical to [`compile`]; unlike the raw
+/// [`fancy_regex::Regex`], [`CompiledRegex::as_str`] reports the untranslated
+/// pattern (audit R5).
+pub fn compile_source(pattern: &str) -> Result<CompiledRegex, RegexError> {
+    let inner = compile(pattern)?;
+    Ok(CompiledRegex {
+        inner,
+        source: pattern.to_string(),
+    })
+}
+
 /// Compiles a pattern with the Go code's `(?i)` prefix (`header.ReplaceRegex`).
-pub fn compile_case_insensitive(pattern: &str) -> Result<Regex, RegexError> {
-    compile(&format!("(?i){pattern}"))
+///
+/// As in Go, the reported source includes that prefix:
+/// `compile_case_insensitive("^/old$").as_str()` is `(?i)^/old$`.
+pub fn compile_case_insensitive(pattern: &str) -> Result<CompiledRegex, RegexError> {
+    let source = format!("(?i){pattern}");
+    let inner = compile(&source)?;
+    Ok(CompiledRegex { inner, source })
 }
 
 /// `regexp2.Regexp.Replace(value, replacement, -1, -1)`: replaces every match.

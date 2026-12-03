@@ -335,6 +335,32 @@ fn header_replace_regex_maps_invalid_bytes_when_it_matches() {
 }
 
 #[test]
+fn regex_actions_report_the_configured_pattern_in_json() {
+    // Go reports `regexp2.Regexp.String()`, the compiler input. Header/body
+    // REPLACE-REGEX and redirects must not expose the internal `$` -> `\z`
+    // anchor translation; header rules include the `(?i)` prefix Go adds.
+    let action = HeaderReplaceRegex::new(
+        None,
+        "User-Agent",
+        "^/old$",
+        "new",
+        false,
+        Direction::Request,
+    )
+    .unwrap();
+    assert_eq!(action.to_json()["regex"], "(?i)^/old$");
+
+    let action = BodyReplaceRegex::new(None, "^/old$", "new", false, Direction::Request).unwrap();
+    assert_eq!(action.to_json()["regex"], "^/old$");
+
+    let action = action::Redirect302::new("^/old$", "http://example.com$&").unwrap();
+    assert_eq!(action.to_json()["regex"], "^/old$");
+
+    let action = action::Redirect307::new("^/old$", "http://example.com$&").unwrap();
+    assert_eq!(action.to_json()["regex"], "^/old$");
+}
+
+#[test]
 fn header_replace_regex_returns_none_on_invalid_pattern() {
     assert!(HeaderReplaceRegex::new(
         None,
@@ -1034,4 +1060,363 @@ fn redirect_header_accepts_unicode_idn_same_host_targets() {
         "/new/path",
         "the Unicode host must match the intercepted Host header"
     );
+}
+
+#[test]
+fn redirect_header_same_host_ignores_userinfo() {
+    let mut metadata = metadata_with_request("example.com", "");
+    let action = action::RedirectHeader::new(
+        r"^http://example\.com",
+        "http://user:pass@example.com/new",
+    )
+    .expect("action");
+    assert!(
+        action.execute(&mut metadata).expect("execute"),
+        "Go compares Request.Host with u.Host, which excludes userinfo"
+    );
+    assert_eq!(metadata.request.as_ref().unwrap().uri.path(), "/new/path");
+}
+
+#[test]
+fn redirect_header_same_host_preserves_explicit_default_ports() {
+    for (scheme, port) in [("http", 80), ("https", 443)] {
+        let host = format!("example.com:{port}");
+        let mut metadata = metadata_with_request(&host, "");
+        if scheme == "https" {
+            metadata.request.as_mut().unwrap().tls = true;
+        }
+        let url = format!("{scheme}://example.com:{port}/new");
+        let action = action::RedirectHeader::new(
+            &format!(r"^{scheme}://example\.com:{port}"),
+            url,
+        )
+        .expect("action");
+        assert!(
+            action.execute(&mut metadata).expect("execute"),
+            "explicit :{port} is part of Go's u.Host and must match the request"
+        );
+        assert_eq!(metadata.request.as_ref().unwrap().uri.path(), "/new/path");
+    }
+}
+
+#[test]
+fn redirect_header_cross_host_host_header_excludes_userinfo() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let request = read_request_head(&mut stream);
+        let lower = request.to_ascii_lowercase();
+        assert!(request.starts_with("GET /secret/path?q=1 HTTP/1.1\r\n"), "{request}");
+        assert!(
+            lower.contains(&format!("\r\nhost: 127.0.0.1:{port}\r\n")),
+            "outgoing Host must be the authority without userinfo: {request}"
+        );
+        assert!(!lower.contains("user:pass"), "{request}");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .expect("response");
+    });
+
+    let mut metadata = metadata_with_request("example.com", "");
+    let output = Arc::new(Mutex::new(Vec::new()));
+    metadata.conn_link = Some(Arc::new(capture_link(output)));
+
+    let action = action::RedirectHeader::new(
+        r"^http://example\.com",
+        format!("http://user:pass@127.0.0.1:{port}/secret"),
+    )
+    .expect("action");
+    assert!(!action.execute(&mut metadata).expect("execute"));
+    server.join().expect("server");
+}
+
+#[test]
+fn redirect_header_treats_client_write_failure_as_terminal() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    struct FailingWriter;
+    impl ConnWriter for FailingWriter {
+        fn write(&self, _bytes: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "connection writer is full",
+            ))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = read_request_head(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .expect("response");
+    });
+
+    let mut metadata = metadata_with_request("example.com", "");
+    let mut link = ConnLink::new();
+    link.l_writer = Some(Arc::new(FailingWriter));
+    metadata.conn_link = Some(Arc::new(link));
+
+    let action = action::RedirectHeader::new(
+        r"^http://example\.com",
+        format!("http://127.0.0.1:{port}"),
+    )
+    .expect("action");
+    // A terminal redirect must stay terminal even when the response write
+    // fails, so the server cannot append the origin's response to the partial
+    // redirect response.
+    assert!(!action.execute(&mut metadata).expect("execute"));
+    server.join().expect("server");
+}
+
+// ---------------------------------------------------------------------------
+// Auto-gzip predicate parity (R6): HEAD, Range and empty Accept-Encoding
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redirect_header_does_not_add_gzip_for_head() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let request = read_request_head(&mut stream);
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            !lower.contains("\r\naccept-encoding:"),
+            "Go does not add gzip to HEAD requests: {request}"
+        );
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 5\r\n\r\n",
+            )
+            .expect("response");
+    });
+
+    let mut metadata = metadata_with_request("example.com", "");
+    metadata.request.as_mut().unwrap().method = Method::HEAD;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    metadata.conn_link = Some(Arc::new(capture_link(output.clone())));
+
+    let action = action::RedirectHeader::new(
+        r"^http://example\.com",
+        format!("http://127.0.0.1:{port}"),
+    )
+    .expect("action");
+    assert!(!action.execute(&mut metadata).expect("execute"));
+    server.join().expect("server");
+
+    let relayed = output.lock().unwrap().clone();
+    let (head, body) = split_response(&relayed);
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(head.contains("Content-Encoding: gzip\r\n"), "{head}");
+    assert!(head.contains("Content-Length: 5\r\n"), "{head}");
+    assert!(body.is_empty(), "HEAD must not relay a body: {body:?}");
+}
+
+#[test]
+fn redirect_header_leaves_range_206_encoded_and_untouched() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    // A partial gzip stream: decoding it would fail mid-stream.
+    let partial = b"\x1f\x8b\x08\x00\x00";
+    let expected = partial.to_vec();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let request = read_request_head(&mut stream);
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            !lower.contains("accept-encoding: gzip"),
+            "Go does not add gzip to Range requests: {request}"
+        );
+        assert!(lower.contains("\r\nrange: bytes=0-4\r\n"), "{request}");
+        let response = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes 0-4/10\r\nContent-Length: {}\r\n\r\n",
+            expected.len()
+        );
+        stream.write_all(response.as_bytes()).expect("headers");
+        stream.write_all(&expected).expect("body");
+    });
+
+    let mut metadata = metadata_with_request("example.com", "");
+    {
+        let request = metadata.request.as_mut().unwrap();
+        request
+            .headers
+            .insert(http::header::RANGE, HeaderValue::from_static("bytes=0-4"));
+        // An empty Accept-Encoding counts as absent in Go, but the Range
+        // header still suppresses the automatic gzip.
+        request
+            .headers
+            .insert(ACCEPT_ENCODING, HeaderValue::from_static(""));
+    }
+    let output = Arc::new(Mutex::new(Vec::new()));
+    metadata.conn_link = Some(Arc::new(capture_link(output.clone())));
+
+    let action = action::RedirectHeader::new(
+        r"^http://example\.com",
+        format!("http://127.0.0.1:{port}"),
+    )
+    .expect("action");
+    assert!(!action.execute(&mut metadata).expect("execute"));
+    server.join().expect("server");
+
+    let relayed = output.lock().unwrap().clone();
+    let (head, body) = split_response(&relayed);
+    assert!(head.starts_with("HTTP/1.1 206 Partial Content\r\n"), "{head}");
+    assert!(head.contains("Content-Encoding: gzip\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("Content-Length: {}\r\n", partial.len())),
+        "{head}"
+    );
+    assert_eq!(body, partial, "206 body must stay encoded and untouched");
+}
+
+#[test]
+fn redirect_header_empty_accept_encoding_gets_gzip_and_decodes() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(b"empty ae").expect("gzip");
+    let compressed = encoder.finish().expect("gzip finish");
+    let expected = compressed.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let request = read_request_head(&mut stream);
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains("\r\naccept-encoding: gzip\r\n"),
+            "an empty Accept-Encoding is replaced with gzip like Go: {request}"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+            expected.len()
+        );
+        stream.write_all(response.as_bytes()).expect("headers");
+        stream.write_all(&expected).expect("body");
+    });
+
+    let mut metadata = metadata_with_request("example.com", "");
+    metadata
+        .request
+        .as_mut()
+        .unwrap()
+        .headers
+        .insert(ACCEPT_ENCODING, HeaderValue::from_static(""));
+    let output = Arc::new(Mutex::new(Vec::new()));
+    metadata.conn_link = Some(Arc::new(capture_link(output.clone())));
+
+    let action = action::RedirectHeader::new(
+        r"^http://example\.com",
+        format!("http://127.0.0.1:{port}"),
+    )
+    .expect("action");
+    assert!(!action.execute(&mut metadata).expect("execute"));
+    server.join().expect("server");
+
+    let relayed = output.lock().unwrap().clone();
+    let (head, body) = split_response(&relayed);
+    assert!(!head.contains("Content-Encoding"), "{head}");
+    assert!(!head.contains("Content-Length"), "{head}");
+    assert_eq!(body, b"empty ae");
+}
+
+// ---------------------------------------------------------------------------
+// Tokio integration: blocking cross-host redirects (R2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn concurrent_redirects_do_not_starve_the_timer() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    let mut signal_senders = Vec::new();
+    let mut ports = Vec::new();
+    for _ in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let (signal_tx, signal_rx) = mpsc::channel();
+        signal_senders.push(signal_tx);
+        ports.push(port);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_request_head(&mut stream);
+            // Only the timer task can unblock these: if the runtime workers
+            // are parked in the blocking redirect client, it never runs.
+            signal_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("timer signal");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .expect("response");
+        });
+    }
+
+    let timer = {
+        let signal_senders = signal_senders.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            for sender in &signal_senders {
+                let _ = sender.send(());
+            }
+        })
+    };
+
+    let mut redirects = Vec::new();
+    for port in ports {
+        redirects.push(tokio::spawn(async move {
+            let mut metadata = metadata_with_request("example.com", "");
+            let output = Arc::new(Mutex::new(Vec::new()));
+            metadata.conn_link = Some(Arc::new(capture_link(output.clone())));
+            let action = action::RedirectHeader::new(
+                r"^http://example\.com",
+                format!("http://127.0.0.1:{port}"),
+            )
+            .expect("action");
+            // `execute` is synchronous; on the multi-thread runtime the
+            // client runs under `block_in_place`.
+            let contine = action.execute(&mut metadata).expect("execute");
+            (contine, output)
+        }));
+    }
+
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        timer.await.expect("timer");
+        let mut results = Vec::new();
+        for redirect in redirects {
+            results.push(redirect.await.expect("redirect task"));
+        }
+        results
+    })
+    .await
+    .expect("redirects starved the timer task");
+
+    for (contine, output) in joined {
+        assert!(!contine);
+        let relayed = output.lock().unwrap().clone();
+        assert!(
+            String::from_utf8_lossy(&relayed).starts_with("HTTP/1.1 200 OK"),
+            "relayed: {:?}",
+            String::from_utf8_lossy(&relayed)
+        );
+    }
 }

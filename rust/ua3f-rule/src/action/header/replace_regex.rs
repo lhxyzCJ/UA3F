@@ -9,13 +9,13 @@ use ua3f_core::common::{Action, ActionType, BoxError, Direction, Metadata};
 use ua3f_core::log::log_info_with_addr;
 use ua3f_core::statistics::{Record, Recorder, RewriteRecord};
 
-use crate::regex::{compile_case_insensitive, replace_all};
+use crate::regex::{compile_case_insensitive, replace_all, CompiledRegex};
 
 use super::super::ActionError;
 
 pub struct ReplaceRegex {
     recorder: Option<Arc<Recorder>>,
-    replace_regex: fancy_regex::Regex,
+    replace_regex: CompiledRegex,
     replace_header: String,
     replace_value: String,
     direction: Direction,

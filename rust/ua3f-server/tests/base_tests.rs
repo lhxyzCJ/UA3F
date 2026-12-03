@@ -1196,3 +1196,316 @@ async fn mitm_request_is_https_and_records_https_protocol() {
         "Metadata::url must be https"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Request-body materialisation for redirects (R1) and writer backpressure (R3)
+// ---------------------------------------------------------------------------
+
+fn redirect_rule(match_value: &str, target: &str) -> Rule {
+    Rule {
+        rule_type: "URL-REGEX".to_string(),
+        match_value: match_value.to_string(),
+        action: "REDIRECT-HEADER".to_string(),
+        rewrite_regex: match_value.to_string(),
+        rewrite_value: target.to_string(),
+        ..Default::default()
+    }
+}
+
+/// Reads one HTTP/1.1 request (head plus `Content-Length` body) from a
+/// blocking test upstream.
+fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+    use std::io::Read;
+
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    let head_end = loop {
+        if let Some(index) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
+        }
+        let read = stream.read(&mut buffer).expect("read request head");
+        assert_ne!(read, 0, "upstream closed before the request head");
+        data.extend_from_slice(&buffer[..read]);
+    };
+    let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+    let lower = head.to_ascii_lowercase();
+    let length = lower
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while data.len() < head_end + length {
+        let read = stream.read(&mut buffer).expect("read request body");
+        assert_ne!(read, 0, "upstream closed before the request body");
+        data.extend_from_slice(&buffer[..read]);
+    }
+    (head, data[head_end..head_end + length].to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_body_survives_cross_host_redirect() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let body = b"exact-request-body-\x00-\xff-payload".to_vec();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let expected = body.clone();
+    let target = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (head, body) = read_http_request(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nredirected")
+            .expect("response");
+        (head, body)
+    });
+
+    let cfg = Config {
+        rewrite_mode: RewriteMode::Rule,
+        url_redirect_rules: vec![redirect_rule(
+            r"^http://example\.com",
+            &format!("http://127.0.0.1:{port}"),
+        )],
+        ..Default::default()
+    };
+    let server = build_server(cfg).await;
+    let (mut client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let (middle_server, mut origin_side) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TestStream(middle_server)),
+                "127.0.0.1:1111".to_string(),
+                "127.0.0.1:2222".to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    let head = format!(
+        "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    client_side
+        .write_all(head.as_bytes())
+        .await
+        .expect("write head");
+    client_side.write_all(&body).await.expect("write body");
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_until_contains(&mut client_side, b"redirected"),
+    )
+    .await
+    .expect("client response timeout");
+    let response = String::from_utf8_lossy(&response).to_string();
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+
+    let (head, received) = target.join().expect("target");
+    assert!(
+        head.starts_with("POST /upload HTTP/1.1\r\n"),
+        "redirected request: {head}"
+    );
+    assert_eq!(
+        received, expected,
+        "cross-host REDIRECT-HEADER must forward the exact request body"
+    );
+
+    // The redirect was terminal: nothing may be forwarded to the origin.
+    let mut origin_buffer = [0u8; 64];
+    if let Ok(Ok(read)) =
+        tokio::time::timeout(Duration::from_millis(300), origin_side.read(&mut origin_buffer)).await
+    {
+        assert_eq!(
+            read, 0,
+            "origin received bytes after a terminal redirect: {:?}",
+            String::from_utf8_lossy(&origin_buffer[..read])
+        );
+    }
+
+    drop(client_side);
+    drop(origin_side);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+}
+
+#[tokio::test]
+async fn post_without_redirect_rules_still_streams_the_body() {
+    let cfg = Config {
+        rewrite_mode: RewriteMode::Rule,
+        ..Default::default()
+    };
+    let server = build_server(cfg).await;
+    let (mut client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let (middle_server, mut upstream_side) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TestStream(middle_server)),
+                "127.0.0.1:1111".to_string(),
+                "127.0.0.1:2222".to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    client_side
+        .write_all(b"POST /stream HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10\r\n\r\n")
+        .await
+        .expect("write head");
+    let head = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_until_contains(&mut upstream_side, b"\r\n\r\n"),
+    )
+    .await
+    .expect("the head must reach the upstream before the body");
+    assert!(
+        String::from_utf8_lossy(&head).starts_with("POST /stream HTTP/1.1"),
+        "{:?}",
+        String::from_utf8_lossy(&head)
+    );
+
+    client_side
+        .write_all(b"0123456789")
+        .await
+        .expect("write body");
+    let body = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_until_contains(&mut upstream_side, b"0123456789"),
+    )
+    .await
+    .expect("streamed body timeout");
+    assert!(
+        body.windows(10).any(|window| window == b"0123456789"),
+        "upstream did not receive the streamed body: {:?}",
+        String::from_utf8_lossy(&body)
+    );
+
+    upstream_side
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .expect("response");
+    let response = read_until_contains(&mut client_side, b"ok").await;
+    assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+    drop(client_side);
+    drop(upstream_side);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_client_receives_the_complete_redirect_response() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    // More than the writer queue can hold (256 messages): the redirect
+    // action must wait for the writer task instead of truncating.
+    let body_len = 4 * 1024 * 1024 + 256 * 1024;
+    let marker = b"END-OF-REDIRECT";
+    let total_len = body_len + marker.len();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let target = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = read_http_request(&mut stream);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_len}\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).expect("headers");
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut written = 0;
+        while written < body_len {
+            let take = (body_len - written).min(chunk.len());
+            stream.write_all(&chunk[..take]).expect("body chunk");
+            written += take;
+        }
+        stream.write_all(marker).expect("marker");
+    });
+
+    let cfg = Config {
+        rewrite_mode: RewriteMode::Rule,
+        url_redirect_rules: vec![redirect_rule(
+            r"^http://example\.com",
+            &format!("http://127.0.0.1:{port}"),
+        )],
+        ..Default::default()
+    };
+    let server = build_server(cfg).await;
+    let (mut client_side, middle_client) = tokio::io::duplex(64 * 1024);
+    let (middle_server, mut origin_side) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_conn_link(
+                Box::new(TestStream(middle_client)),
+                Box::new(TestStream(middle_server)),
+                "127.0.0.1:1111".to_string(),
+                "127.0.0.1:2222".to_string(),
+                Protocol::Tcp,
+            )
+            .await;
+    });
+
+    client_side
+        .write_all(b"GET /large HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await
+        .expect("write request");
+    // Let the redirect fill the writer queue before the slow client reads.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut response = Vec::new();
+    let mut read_buffer = [0u8; 256 * 1024];
+    loop {
+        let read = tokio::time::timeout(
+            Duration::from_secs(10),
+            client_side.read(&mut read_buffer),
+        )
+        .await
+        .expect("slow client stalled")
+        .expect("client read");
+        if read == 0 {
+            break;
+        }
+        response.extend_from_slice(&read_buffer[..read]);
+        // Only the tail can contain a marker split across reads; avoid an
+        // O(n^2) full-buffer scan in a debug build.
+        let tail = response.len().saturating_sub(read + 14);
+        if response[tail..]
+            .windows(15)
+            .any(|window| window == b"END-OF-REDIRECT")
+        {
+            break;
+        }
+    }
+    let response = String::from_utf8_lossy(&response).to_string();
+    assert!(
+        response.starts_with("HTTP/1.1 200 OK"),
+        "response: {:?}",
+        response.get(..64).unwrap_or(&response)
+    );
+    assert!(
+        response.contains(&format!("Content-Length: {total_len}\r\n")),
+        "response head lost its framing: {:?}",
+        response.get(..256).unwrap_or(&response)
+    );
+    assert!(
+        response.ends_with("END-OF-REDIRECT"),
+        "redirect response was truncated after {} bytes",
+        response.len()
+    );
+
+    let mut origin_buffer = [0u8; 64];
+    if let Ok(Ok(read)) =
+        tokio::time::timeout(Duration::from_millis(300), origin_side.read(&mut origin_buffer)).await
+    {
+        assert_eq!(
+            read, 0,
+            "origin received a replayed request after a redirect: {:?}",
+            String::from_utf8_lossy(&origin_buffer[..read])
+        );
+    }
+
+    target.join().expect("target");
+    drop(client_side);
+    drop(origin_side);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+}

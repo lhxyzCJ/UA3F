@@ -7,8 +7,6 @@ use thiserror::Error;
 
 use super::wire::{self, Ipv4Header, Ipv6Header, TcpHeader, WireError};
 
-/// IPv6 next-header value for Hop-by-Hop options.
-const PROTO_HOP_BY_HOP: u8 = 0;
 /// IPv6 Hop-by-Hop Jumbo Payload option type (RFC 2675).
 const IPV6_HOP_BY_HOP_JUMBO: u8 = 0xC2;
 /// IPv4 `More Fragments` flag in the raw flags/fragment field.
@@ -90,6 +88,10 @@ pub(crate) struct IpLayer {
     pub(crate) payload_end: usize,
     /// Next header after consuming an IPv6 Hop-by-Hop extension.
     pub(crate) next_header: u8,
+    /// Raw IPv6 Hop-by-Hop header bytes, including the next-header byte.
+    /// gopacket keeps this layer on the decoded `IPv6` layer and serializes it
+    /// again, so it must survive decoding.
+    pub(crate) hop_by_hop: Option<Vec<u8>>,
     /// IPv4 packet with `MF` set or a non-zero fragment offset.
     pub(crate) fragmented: bool,
 }
@@ -136,6 +138,7 @@ pub(crate) fn decode_ip_layer(data: &[u8]) -> Result<IpLayer, PacketError> {
                 ipv6: None,
                 is_ipv6: false,
                 payload_end,
+                hop_by_hop: None,
                 fragmented,
             })
         }
@@ -144,19 +147,18 @@ pub(crate) fn decode_ip_layer(data: &[u8]) -> Result<IpLayer, PacketError> {
             let mut next_header = ipv6.next_header;
             let mut transport_offset = Ipv6Header::LEN;
             let mut payload_end = Ipv6Header::LEN + ipv6.payload_length as usize;
+            let mut hop_by_hop = None;
 
-            if next_header == PROTO_HOP_BY_HOP {
-                let hop_by_hop = parse_hop_by_hop(&data[Ipv6Header::LEN..])?;
-                transport_offset += hop_by_hop.actual_length;
-                next_header = hop_by_hop.next_header;
+            if next_header == wire::PROTO_HOP_BY_HOP {
+                let hop = parse_hop_by_hop(&data[Ipv6Header::LEN..])?;
+                transport_offset += hop.actual_length;
+                next_header = hop.next_header;
 
-                if ipv6.payload_length != 0
-                    && (ipv6.payload_length as usize) < hop_by_hop.actual_length
-                {
+                if ipv6.payload_length != 0 && (ipv6.payload_length as usize) < hop.actual_length {
                     return Err(WireError::InvalidHeaderLength(ipv6.payload_length as usize).into());
                 }
 
-                match (ipv6.payload_length, hop_by_hop.jumbo_length) {
+                match (ipv6.payload_length, hop.jumbo_length) {
                     (0, Some(jumbo_length)) => {
                         payload_end = Ipv6Header::LEN + jumbo_length as usize;
                     }
@@ -175,6 +177,7 @@ pub(crate) fn decode_ip_layer(data: &[u8]) -> Result<IpLayer, PacketError> {
                         payload_end = Ipv6Header::LEN + length as usize;
                     }
                 }
+                hop_by_hop = Some(hop.raw);
             } else if ipv6.payload_length == 0 {
                 return Err(WireError::InvalidHeaderLength(0).into());
             }
@@ -188,6 +191,7 @@ pub(crate) fn decode_ip_layer(data: &[u8]) -> Result<IpLayer, PacketError> {
                 ipv6: Some(ipv6),
                 is_ipv6: true,
                 payload_end: payload_end.min(data.len()),
+                hop_by_hop,
                 fragmented: false,
             })
         }
@@ -228,6 +232,8 @@ fn validate_ipv4_options(mut data: &[u8]) -> Result<(), PacketError> {
 }
 
 struct HopByHop {
+    /// Raw bytes, including the next-header byte and the header length.
+    raw: Vec<u8>,
     actual_length: usize,
     next_header: u8,
     jumbo_length: Option<u32>,
@@ -293,6 +299,7 @@ fn parse_hop_by_hop(data: &[u8]) -> Result<HopByHop, PacketError> {
     }
 
     Ok(HopByHop {
+        raw: data[..actual_length].to_vec(),
         actual_length,
         next_header: data[0],
         jumbo_length,
@@ -343,6 +350,9 @@ pub struct Packet {
     pub dst_addr: String,
     pub dst_ip: IpAddr,
     pub is_ipv6: bool,
+    /// Raw IPv6 Hop-by-Hop header bytes retained from decoding. gopacket's
+    /// `IPv6` layer keeps this header and serializes it again.
+    pub hop_by_hop: Option<Vec<u8>>,
     /// TCP payload.
     pub payload: Vec<u8>,
 }
@@ -383,6 +393,7 @@ impl Packet {
             dst_addr,
             dst_ip: ip.dst_ip,
             is_ipv6: ip.is_ipv6,
+            hop_by_hop: ip.hop_by_hop,
             payload,
         })
     }
@@ -390,11 +401,12 @@ impl Packet {
     /// Serializes the packet back to bytes (`Serialize`), fixing lengths and
     /// checksums.
     pub fn serialize(&self) -> Result<Vec<u8>, WireError> {
-        wire::encode_ip_tcp(
+        wire::encode_ip_tcp_with_hop_by_hop(
             self.ipv4.as_ref(),
             self.ipv6.as_ref(),
             &self.tcp,
             &self.payload,
+            self.hop_by_hop.as_deref(),
         )
     }
 

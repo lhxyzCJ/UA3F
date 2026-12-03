@@ -72,18 +72,85 @@ pub fn is_open_wrt() -> bool {
         .any(|command| is_command_available(command))
 }
 
-/// Reports whether `command` is on `PATH` (`IsCommandAvailable`).
+/// Reports whether `command` is on `PATH` (`IsCommandAvailable`, which uses
+/// `exec.LookPath`).
+///
+/// Like Go 1.19+, a command found through a relative `PATH` entry is rejected
+/// (`exec.ErrDot`) unless `GODEBUG=execerrdot=0`; a slash-containing command
+/// is checked directly. Execute permission is checked with `access(2)` so the
+/// owner/group/other bits follow the process credentials instead of accepting
+/// any `x` bit.
 pub fn is_command_available(command: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path).any(|dir| {
+    is_command_available_in(command, &path, allow_relative_commands())
+}
+
+fn is_command_available_in(command: &str, path: &std::ffi::OsStr, allow_relative: bool) -> bool {
+    if command.is_empty() {
+        return false;
+    }
+    if command.contains('/') {
+        return is_executable_file(Path::new(command));
+    }
+    // Go's filepath.SplitList("") is an empty slice (unset PATH does not mean
+    // the current directory); Rust's split_paths yields one empty element.
+    if path.is_empty() {
+        return false;
+    }
+
+    for dir in std::env::split_paths(path) {
+        // Unix shell semantics: an empty PATH element means the current
+        // directory (`exec.LookPath` does the same).
+        let dir = if dir.as_os_str().is_empty() {
+            std::path::PathBuf::from(".")
+        } else {
+            dir
+        };
         let candidate = dir.join(command);
-        match fs::metadata(&candidate) {
-            Ok(metadata) => metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
-            Err(_) => false,
+        if !is_executable_file(&candidate) {
+            continue;
         }
-    })
+        // Go's LookPath returns ErrDot for a relative result by default, so
+        // IsCommandAvailable reports false instead of searching further.
+        if !candidate.is_absolute() {
+            return allow_relative;
+        }
+        return true;
+    }
+    false
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if metadata.is_dir() {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // `faccessat` is not portable enough across the crate's Unix targets;
+    // `access` uses the real uid/gid, which matches Go's fallback mode and
+    // differs only when effective and real credentials diverge.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// `GODEBUG=execerrdot=0` restores the pre-Go-1.19 behavior of accepting a
+/// relative command found on `PATH`.
+fn allow_relative_commands() -> bool {
+    std::env::var("GODEBUG")
+        .ok()
+        .map(|value| {
+            value.split(',').any(|setting| {
+                setting
+                    .split_once('=')
+                    .is_some_and(|(key, value)| key == "execerrdot" && value == "0")
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Reports whether a process matching `pattern` is running (`IsCommandRunning`).
@@ -226,4 +293,64 @@ pub fn get_group_id(group_name: &str) -> Result<u32, DaemonError> {
         }
     }
     Err(DaemonError::GroupNotFound(group_name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_command_available_in;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn look_path_checks_execute_bits_and_rejects_relative_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let command = dir.path().join("ua3f-lookpath-test");
+        fs::write(&command, "#!/bin/sh\n").expect("write command");
+
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(!is_command_available_in(
+            "ua3f-lookpath-test",
+            dir.path().as_os_str(),
+            false
+        ));
+
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(is_command_available_in(
+            "ua3f-lookpath-test",
+            dir.path().as_os_str(),
+            false
+        ));
+        // An empty PATH is not the current directory (Go's SplitList special case).
+        assert!(!is_command_available_in(
+            "ua3f-lookpath-test",
+            std::ffi::OsStr::new(""),
+            false
+        ));
+
+        // A slash-containing command is checked directly.
+        assert!(is_command_available_in(
+            command.to_str().expect("path"),
+            dir.path().as_os_str(),
+            false
+        ));
+
+        // Go's ErrDot: a relative PATH result is rejected by default and only
+        // accepted with GODEBUG=execerrdot=0.
+        let relative_dir =
+            tempfile::tempdir_in(std::env::current_dir().expect("cwd")).expect("relative tempdir");
+        let relative_command = relative_dir.path().join("ua3f-relative-test");
+        fs::write(&relative_command, "#!/bin/sh\n").expect("write command");
+        fs::set_permissions(&relative_command, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let relative_path = relative_dir.path().file_name().expect("file name");
+        assert!(!is_command_available_in(
+            "ua3f-relative-test",
+            relative_path,
+            false
+        ));
+        assert!(is_command_available_in(
+            "ua3f-relative-test",
+            relative_path,
+            true
+        ));
+    }
 }

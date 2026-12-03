@@ -8,9 +8,11 @@ use ua3f_core::common::{Action, ActionTarget, Metadata, Rule, RuleType};
 use ua3f_core::config;
 use ua3f_core::statistics::Recorder;
 
+use crate::regex::CompiledRegex;
+
 pub struct HeaderRegex {
     action: Arc<dyn Action>,
-    regex: Option<fancy_regex::Regex>,
+    regex: Option<CompiledRegex>,
     header: String,
 }
 

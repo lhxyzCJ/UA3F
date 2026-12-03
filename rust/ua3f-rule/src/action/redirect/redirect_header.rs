@@ -3,20 +3,20 @@
 //! response when it points at another host.
 
 use ua3f_core::common::{Action, ActionType, BoxError, Direction, Metadata};
-use url::{Host, Url};
+use url::Url;
 
-use crate::regex::{compile, replace_all};
+use crate::regex::{compile_source, replace_all, CompiledRegex};
 
 use super::{client, RedirectError};
 
 pub struct RedirectHeader {
-    regex: fancy_regex::Regex,
+    regex: CompiledRegex,
     replace_value: String,
 }
 
 impl RedirectHeader {
     pub fn new(regex: &str, replace_value: impl Into<String>) -> Option<Self> {
-        let regex = match compile(regex) {
+        let regex = match compile_source(regex) {
             Ok(regex) => regex,
             Err(error) => {
                 log::error!("Failed to compile regex for RedirectHeader error={error}");
@@ -68,20 +68,12 @@ impl Action for RedirectHeader {
             .as_ref()
             .ok_or(RedirectError::RequestNil)?;
 
-        // `url::Url` normalizes away an explicit default port (`:80`); the
-        // raw ASCII authority keeps Go's `u.Host` spelling for the comparison.
-        let raw_authority = if request_url.is_ascii() {
-            request_url
-                .parse::<http::Uri>()
-                .ok()
-                .and_then(|uri| uri.authority().map(|authority| authority.as_str().to_string()))
-        } else {
-            None
-        };
-        let same_host = match raw_authority {
-            Some(authority) => request.host == authority,
-            None => same_authority(&request.host, &url),
-        };
+        // Go compares `metadata.Request.Host == u.Host`, where `URL.Host`
+        // excludes userinfo but preserves the explicit default port and the
+        // raw spelling (no IDNA normalization). `url::Url` normalizes both
+        // away, so derive the comparison authority from the replacement text.
+        let authority = go_authority(&request_url);
+        let same_host = authority == Some(request.host.as_str());
 
         if same_host {
             metadata
@@ -103,8 +95,33 @@ impl Action for RedirectHeader {
             .conn_link
             .as_ref()
             .ok_or(RedirectError::ClientConnNil)?;
-        client::send_request(conn_link, request, no_fragment.as_str())?;
-        Ok(false)
+        // The outgoing request must not carry the replacement URL's userinfo;
+        // `dial_url` still uses the normalized host for DNS/TLS, while
+        // `host_header` is Go's raw `u.Host` spelling.
+        let mut dial_url = url.clone();
+        dial_url.set_fragment(None);
+        let _ = dial_url.set_username("");
+        let _ = dial_url.set_password(None);
+        let host_header = authority
+            .map(str::to_string)
+            .unwrap_or_else(|| client::authority_string(&url));
+
+        let result = run_blocking(|| {
+            client::send_request(conn_link, request, dial_url.as_str(), &host_header)
+        });
+        match result {
+            Ok(()) => Ok(false),
+            // A response-write failure (closed client or a full writer queue
+            // that stayed full past the timeout) leaves a partial redirect
+            // response on the client connection. Return the terminal redirect
+            // decision anyway so the server does not append the origin's
+            // response to it.
+            Err(error @ RedirectError::Io(_)) | Err(error @ RedirectError::ResponseBody(_)) => {
+                log::error!("redirect response write error={error}");
+                Ok(false)
+            }
+            Err(error) => Err(Box::new(error)),
+        }
     }
 
     fn direction(&self) -> Direction {
@@ -120,50 +137,31 @@ impl Action for RedirectHeader {
     }
 }
 
-/// Whether the redirect target names the same authority as the intercepted
-/// request (`metadata.Request.Host == u.Host` in Go). Hosts are compared after
-/// IDNA normalization so a Unicode host matches its punycode spelling.
-fn same_authority(request_host: &str, url: &Url) -> bool {
-    let Some(url_host) = url.host() else {
-        return false;
-    };
-    let (host, port) = split_host_port(request_host);
-    let Ok(request_host) = Host::parse(host.trim_matches(['[', ']'])) else {
-        return false;
-    };
-    let request_host = match request_host {
-        Host::Domain(domain) => domain,
-        Host::Ipv4(address) => address.to_string(),
-        Host::Ipv6(address) => address.to_string(),
-    };
-    let url_host = match url_host {
-        Host::Domain(domain) => domain.to_string(),
-        Host::Ipv4(address) => address.to_string(),
-        Host::Ipv6(address) => address.to_string(),
-    };
-    request_host.eq_ignore_ascii_case(&url_host) && port == url.port()
+/// Go's `URL.Host` for a raw replacement URL: the authority between `//` and
+/// the path/query/fragment, with any userinfo removed. The host spelling and
+/// an explicit default port are preserved; no IDNA normalization is applied,
+/// matching Go's raw string comparison.
+fn go_authority(raw_url: &str) -> Option<&str> {
+    let (_, rest) = raw_url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    Some(match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    })
 }
 
-/// Splits a `Host` header authority without requiring ASCII (`http::Authority`
-/// rejects the Unicode hosts `net/url` accepts).
-fn split_host_port(authority: &str) -> (&str, Option<u16>) {
-    if let Some(rest) = authority.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            let host = &rest[..end];
-            let port = rest[end + 1..]
-                .strip_prefix(':')
-                .and_then(|port| port.parse().ok());
-            return (host, port);
+/// Runs the blocking redirect client without parking a Tokio worker when the
+/// current runtime can move its other tasks to another thread.
+fn run_blocking<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle)
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
+            tokio::task::block_in_place(f)
         }
+        _ => f(),
     }
-    if authority.matches(':').count() == 1 {
-        if let Some((host, port)) = authority.rsplit_once(':') {
-            if let Ok(port) = port.parse::<u16>() {
-                return (host, Some(port));
-            }
-        }
-    }
-    (authority, None)
 }
 
 #[cfg(test)]
@@ -171,16 +169,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idn_hosts_match_after_normalization() {
-        let url = Url::parse("http://bücher.example/new").expect("url");
-        assert_eq!(url.host_str(), Some("xn--bcher-kva.example"));
+    fn go_authority_matches_url_host_semantics() {
         assert_eq!(
-            Host::parse("bücher.example"),
-            Ok(Host::Domain("xn--bcher-kva.example".to_string()))
+            go_authority("http://example.com/x"),
+            Some("example.com")
         );
-        assert!(same_authority("bücher.example", &url));
-        // An explicit default port changes Go's `u.Host`, so it is not equal.
-        assert!(!same_authority("bücher.example:80", &url));
-        assert!(!same_authority("example.com", &url));
+        assert_eq!(
+            go_authority("http://user:pass@example.com/x"),
+            Some("example.com")
+        );
+        assert_eq!(
+            go_authority("http://example.com:80/x?q=1"),
+            Some("example.com:80")
+        );
+        assert_eq!(
+            go_authority("https://example.com:443/x#frag"),
+            Some("example.com:443")
+        );
+        assert_eq!(
+            go_authority("http://[2001:db8::1]:8080/x"),
+            Some("[2001:db8::1]:8080")
+        );
+        assert_eq!(go_authority("/relative"), None);
+    }
+
+    #[test]
+    fn idn_comparison_is_raw_not_normalized() {
+        // Go: `Request.Host == u.Host` compares the raw spellings, so a
+        // punycode Host header does not match a Unicode replacement host.
+        assert_eq!(
+            go_authority("http://bücher.example/new"),
+            Some("bücher.example")
+        );
+        assert_ne!(
+            go_authority("http://bücher.example/new"),
+            Some("xn--bcher-kva.example")
+        );
     }
 }

@@ -6,8 +6,8 @@
 use std::io::Write as _;
 use std::path::Path;
 
-use clap::{CommandFactory, Parser, Subcommand};
-use ua3f_core::config::{Config, ConfigError, Settings};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use ua3f_core::config::{go_parse_int, go_parse_uint, Config, ConfigError, Settings};
 use ua3f_mitm::mitm::Ca;
 
 pub const APP_VERSION: &str = match option_env!("UA3F_VERSION") {
@@ -15,7 +15,8 @@ pub const APP_VERSION: &str = match option_env!("UA3F_VERSION") {
     None => "Development",
 };
 
-/// Subcommands (`ua3f cert ...`), mirroring `cmd/cert.go`.
+/// Subcommands (`ua3f cert ...`), mirroring `cmd/cert.go` plus Cobra's
+/// automatically added `completion` command.
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
     /// Manage MitM CA certificates
@@ -23,6 +24,20 @@ pub enum Commands {
         #[command(subcommand)]
         command: Option<CertCommand>,
     },
+    /// Generate the autocompletion script for the specified shell
+    Completion {
+        /// The shell to generate the autocompletion script for
+        #[arg(value_enum)]
+        shell: Option<CompletionShell>,
+    },
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -146,11 +161,58 @@ fn parse_go_bool(value: &str) -> Result<bool, String> {
     }
 }
 
+/// pflag's `Int` parser (`strconv.ParseInt(s, 0, 64)`).
+fn parse_go_int_flag(value: &str) -> Result<i64, String> {
+    go_parse_int(value, 64)
+        .ok_or_else(|| format!("strconv.ParseInt: parsing \"{value}\": invalid syntax"))
+}
+
+/// pflag's `Uint` parser (`strconv.ParseUint(s, 0, 64)`).
+fn parse_go_uint64_flag(value: &str) -> Result<u64, String> {
+    go_parse_uint(value, 64)
+        .ok_or_else(|| format!("strconv.ParseUint: parsing \"{value}\": invalid syntax"))
+}
+
+/// pflag accepts the full 64-bit `uint`, but Viper passes a changed flag value
+/// to mapstructure as a string and mapstructure enforces the destination
+/// width, so `uint32` flags fail during config build in Go. Checking here
+/// keeps the failure at parse time and uses mapstructure's message.
+fn parse_go_uint32_flag(value: &str) -> Result<u64, String> {
+    parse_go_uint_width(value, 32, "uint32")
+}
+
+fn parse_go_uint8_flag(value: &str) -> Result<u64, String> {
+    parse_go_uint_width(value, 8, "uint8")
+}
+
+fn parse_go_uint_width(value: &str, bits: u32, type_name: &str) -> Result<u64, String> {
+    match go_parse_uint(value, 64) {
+        Some(parsed) => {
+            let max = if bits >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            if parsed <= max {
+                Ok(parsed)
+            } else {
+                Err(format!(
+                    "cannot parse value as '{type_name}': strconv.ParseUint: parsing \"{value}\": value out of range"
+                ))
+            }
+        }
+        None => Err(format!(
+            "strconv.ParseUint: parsing \"{value}\": invalid syntax"
+        )),
+    }
+}
+
 #[derive(Parser, Debug, Clone, Default)]
 #[command(
     name = "ua3f",
     about = "Advanced HTTP Rewriting Tool",
-    disable_version_flag = true
+    disable_version_flag = true,
+    args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -169,6 +231,7 @@ pub struct Cli {
         short = 'p',
         long = "port",
         allow_hyphen_values = true,
+        value_parser = parse_go_int_flag,
         overrides_with = "port"
     )]
     pub port: Option<i64>,
@@ -316,6 +379,7 @@ pub struct Cli {
     #[arg(
         long = "l3-rewrite-ttl-value",
         allow_hyphen_values = true,
+        value_parser = parse_go_uint64_flag,
         overrides_with = "l3_rewrite_ttl_value"
     )]
     pub l3_rewrite_ttl_value: Option<u64>,
@@ -378,6 +442,7 @@ pub struct Cli {
     #[arg(
         long = "desync-reorder-bytes",
         allow_hyphen_values = true,
+        value_parser = parse_go_uint32_flag,
         overrides_with = "desync_reorder_bytes"
     )]
     pub desync_reorder_bytes: Option<u64>,
@@ -385,6 +450,7 @@ pub struct Cli {
     #[arg(
         long = "desync-reorder-packets",
         allow_hyphen_values = true,
+        value_parser = parse_go_uint32_flag,
         overrides_with = "desync_reorder_packets"
     )]
     pub desync_reorder_packets: Option<u64>,
@@ -403,6 +469,7 @@ pub struct Cli {
     #[arg(
         long = "desync-inject-ttl",
         allow_hyphen_values = true,
+        value_parser = parse_go_uint8_flag,
         overrides_with = "desync_inject_ttl"
     )]
     pub desync_inject_ttl: Option<u64>,
@@ -690,11 +757,127 @@ fn set_u64(settings: &mut Settings, key: &str, value: u64) {
 /// `ua3f cert` without a subcommand prints the cert help to stdout and exits
 /// 0, matching Cobra's command-without-RunE behavior.
 pub fn print_cert_help() -> Result<(), String> {
+    print_subcommand_help("cert")
+}
+
+/// `ua3f completion` without a shell prints the completion help and exits 0,
+/// like Cobra's parent completion command.
+pub fn print_completion_help() -> Result<(), String> {
+    print_subcommand_help("completion")
+}
+
+fn print_subcommand_help(name: &str) -> Result<(), String> {
     let mut command = Cli::command();
-    let cert = command
-        .find_subcommand_mut("cert")
-        .ok_or_else(|| "cert subcommand is not configured".to_string())?;
-    cert.print_help().map_err(|error| error.to_string())
+    let subcommand = command
+        .find_subcommand_mut(name)
+        .ok_or_else(|| format!("{name} subcommand is not configured"))?;
+    subcommand.print_help().map_err(|error| error.to_string())
+}
+
+/// Shell completion scripts for `ua3f completion <shell>`. Cobra's scripts
+/// are much larger; these cover the command/subcommand surface with working
+/// shell-native completion functions.
+pub fn completion_script(shell: CompletionShell) -> &'static str {
+    match shell {
+        CompletionShell::Bash => {
+            r#"# bash completion for ua3f
+_ua3f() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local commands="cert completion help"
+    local flags="-c --config -m --mode -b --bind -p --port -l --log-level -f --ua -r --ua-regex -s --partial -x --rewrite-mode --api-server --api-server-secret -v --version -g --generate-config --ttl --ipid --tcpts --tcpwin --block-quic --l3-rewrite-ttl --l3-rewrite-ttl-value --desync-reorder --desync-reorder-bytes --desync-reorder-packets --desync-inject --desync-inject-ttl --desync-ports --mitm --mitm-hostname --mitm-ca-p12 --mitm-ca-p12-base64 --mitm-ca-passphrase --mitm-insecure-skip-verify --bpf-offload"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        if [[ ${cur} == -* ]]; then
+            COMPREPLY=( $(compgen -W "${flags}" -- "${cur}") )
+        else
+            COMPREPLY=( $(compgen -W "${commands}" -- "${cur}") )
+        fi
+        return 0
+    fi
+    case "${COMP_WORDS[1]}" in
+        cert)
+            if [[ ${COMP_CWORD} -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "generate export" -- "${cur}") )
+            elif [[ ${cur} == -* ]]; then
+                COMPREPLY=( $(compgen -W "--passphrase --output --p12-base64" -- "${cur}") )
+            fi
+            ;;
+        completion)
+            if [[ ${COMP_CWORD} -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "${cur}") )
+            fi
+            ;;
+        help)
+            if [[ ${COMP_CWORD} -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "${commands}" -- "${cur}") )
+            fi
+            ;;
+    esac
+    return 0
+}
+complete -F _ua3f ua3f
+"#
+        }
+        CompletionShell::Zsh => {
+            r#"#compdef ua3f
+_ua3f() {
+    local -a commands
+    commands=(
+        'cert:Manage MitM CA certificates'
+        'completion:Generate the autocompletion script for the specified shell'
+        'help:Print help for a command'
+    )
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'ua3f command' commands
+        return
+    fi
+    case $words[2] in
+        cert)
+            (( CURRENT == 3 )) && _values 'cert command' generate export
+            ;;
+        completion)
+            (( CURRENT == 3 )) && _values 'shell' bash zsh fish powershell
+            ;;
+        help)
+            (( CURRENT == 3 )) && _values 'command' cert completion help
+            ;;
+    esac
+}
+_ua3f "$@"
+"#
+        }
+        CompletionShell::Fish => {
+            r#"complete -c ua3f -f
+complete -c ua3f -n '__fish_use_subcommand' -a cert -d 'Manage MitM CA certificates'
+complete -c ua3f -n '__fish_use_subcommand' -a completion -d 'Generate the autocompletion script for the specified shell'
+complete -c ua3f -n '__fish_use_subcommand' -a help -d 'Print help for a command'
+complete -c ua3f -n '__fish_seen_subcommand_from cert' -a generate -d 'Generate a new CA certificate'
+complete -c ua3f -n '__fish_seen_subcommand_from cert' -a export -d 'Export the CA certificate in PEM format'
+complete -c ua3f -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish powershell'
+complete -c ua3f -n '__fish_seen_subcommand_from help' -a 'cert completion help'
+"#
+        }
+        CompletionShell::Powershell => {
+            r#"Register-ArgumentCompleter -Native -CommandName ua3f -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $elements = $commandAst.CommandElements
+    $commands = @('cert', 'completion', 'help')
+    $candidates = if ($elements.Count -le 2) {
+        $commands
+    } else {
+        switch ($elements[1].Value) {
+            'cert' { @('generate', 'export') }
+            'completion' { @('bash', 'zsh', 'fish', 'powershell') }
+            'help' { $commands }
+            default { @() }
+        }
+    }
+    $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
+"#
+        }
+    }
 }
 
 /// `-g`: write the template to `config.yaml` in the current directory.

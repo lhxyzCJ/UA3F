@@ -896,12 +896,13 @@ fn test_yaml_dotted_key_beats_explicit_nested_mapping() {
 }
 
 #[test]
-fn test_yaml_dotted_key_through_null_section_is_ignored() {
-    // Viper's nested lookup stops at a nil section, so the dotted key is not
-    // promoted into that section.
+fn test_yaml_dotted_key_through_null_section_is_applied() {
+    // Go's Viper lookup is order-dependent for a null parent section; the
+    // documented precedence favors the more specific dotted key, so it is
+    // promoted into an empty mapping (a non-null scalar still blocks it).
     let cfg = from_yaml_str("desync: null\ndesync.reorder: true\n")
         .expect("null section with dotted sibling should parse");
-    assert!(!cfg.desync.reorder);
+    assert!(cfg.desync.reorder);
 }
 
 // ---------------------------------------------------------------------------
@@ -1406,4 +1407,91 @@ header-rewrite:
     assert_eq!(cfg.header_rules[0].match_value, "");
     assert!(!cfg.header_rules[0].continue_);
     assert_eq!(cfg.header_rules[0].enabled, None);
+}
+
+#[test]
+fn test_null_sections_allow_settings_and_dotted_overrides() {
+    // Go's Viper result for a null parent section is order-dependent, but its
+    // documented precedence is config file < env/flags, so blank sections
+    // must not discard explicitly supplied overrides.
+    let mut settings = settings_from_yaml(
+        "server-mode: HTTP\nbind-address: 127.0.0.1\nport: 8080\ndesync:\nl3-rewrite:\nmitm:\n",
+    );
+    settings.set_bool("desync.reorder", true);
+    settings.set_str("desync.inject-ttl", "7");
+    settings.set_i64("l3-rewrite.ttl-value", 128);
+    settings.set_bool("mitm.enabled", true);
+
+    let cfg = settings.to_config().expect("null sections + overrides");
+    assert!(cfg.desync.reorder);
+    assert_eq!(cfg.desync.inject_ttl, 7);
+    assert_eq!(cfg.l3_rewrite.ttl_value, 128);
+    assert!(cfg.mitm.enabled);
+
+    // Dotted YAML keys through a null parent take the same path.
+    let cfg = from_yaml_str(
+        "desync:\ndesync.reorder: true\ndesync.inject-ttl: 9\n\
+         l3-rewrite:\nl3-rewrite.ttl: true\nmitm:\nmitm.enabled: true\n",
+    )
+    .expect("dotted keys through null sections");
+    assert!(cfg.desync.reorder);
+    assert_eq!(cfg.desync.inject_ttl, 9);
+    assert!(cfg.l3_rewrite.ttl);
+    assert!(cfg.mitm.enabled);
+
+    // A non-null scalar section still blocks the dotted path and remains a
+    // mapstructure failure, matching Go.
+    assert!(from_yaml_str("desync: 5\ndesync.reorder: true\n").is_err());
+    assert!(from_yaml_str("mitm: \"x\"\nmitm.enabled: true\n").is_err());
+}
+
+#[test]
+fn test_dotenv_codec_matches_gotenv_strict_parse() {
+    let mut settings = Settings::new();
+    settings
+        .merge_str_with_extension(
+            "# comment\n\n\
+             PORT=\"8080\" # double quoted\n\
+             TTL='TRUE' # single quoted values stay literal\n\
+             TCP_TIMESTAMP=\"tr\\ue\" # \\u unescapes to u\n\
+             export IPID=1\n",
+            "env",
+        )
+        .expect("dotenv should parse");
+    let cfg = settings.to_config().expect("dotenv config");
+    assert_eq!(cfg.port, 8080);
+    assert!(cfg.ttl);
+    assert!(cfg.tcp_timestamp);
+    assert!(cfg.ipid);
+
+    // The `dotenv` extension is the same codec, and `KEY: VALUE` is accepted.
+    let mut settings = Settings::new();
+    settings
+        .merge_str_with_extension("PORT: 9090\nTCP_INITIAL_WINDOW=\"true\"\n", "dotenv")
+        .expect("dotenv extension");
+    let cfg = settings.to_config().expect("dotenv config");
+    assert_eq!(cfg.port, 9090);
+    assert!(cfg.tcp_initial_window);
+
+    // StrictParse rejects hyphenated keys and malformed lines.
+    for contents in ["server-mode=HTTP\n", "not a key value pair\n"] {
+        let mut settings = Settings::new();
+        let error = settings
+            .merge_str_with_extension(contents, "env")
+            .expect_err("invalid dotenv must fail");
+        assert!(matches!(error, ConfigError::Dotenv(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("doesn't match format"),
+            "{error}"
+        );
+    }
+
+    // Dotenv values are strings, so numeric range validation still runs.
+    let mut settings = Settings::new();
+    settings
+        .merge_str_with_extension("port=99999\n", "env")
+        .expect("parse");
+    let error = settings.to_config().expect_err("port should be invalid");
+    assert!(matches!(error, ConfigError::Validation(_)), "{error:?}");
+    assert!(error.to_string().contains("'max' tag"), "{error}");
 }

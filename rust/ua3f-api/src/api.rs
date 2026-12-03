@@ -1,25 +1,35 @@
 //! Port of `internal/api/` (`api.go`, `logs.go`, `routes.go`).
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{
     rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade,
 };
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Extension, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
+use hyper_util::service::TowerToHyperService;
 use serde_json::json;
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use tokio::task::JoinSet;
 use tokio_stream::wrappers::UnboundedReceiverStream;
+use tower::ServiceExt;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::timeout::TimeoutLayer;
 
@@ -30,6 +40,12 @@ use ua3f_core::log::Broadcaster;
 /// Go's `http.Server.WriteTimeout` (covers handler/response latency; streaming
 /// bodies need their own deadline).
 const API_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Go's `http.Server.ReadHeaderTimeout`.
+const API_READ_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Go's `http.Server.ReadTimeout` for reading a request body.
+const API_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Go's `http.Server.IdleTimeout` between keep-alive requests.
+const API_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Go's `http.Server.WriteTimeout` ends the chunked `/logs` stream after 30 s.
 const LOGS_STREAM_DEADLINE: Duration = Duration::from_secs(30);
 /// Go sets a per-message 10 s write deadline on `/logs` WebSockets.
@@ -180,17 +196,7 @@ impl ApiServer {
 
         log::info!("api-server started addr={addr}");
         let handle = tokio::spawn(async move {
-            let result = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await;
-            if let Err(error) = result {
-                log::error!("api-server serve error: {error}");
-            }
+            serve_api(listener, router, shutdown_rx).await;
         });
         self.handle = Some(handle);
         Ok(())
@@ -275,10 +281,10 @@ pub fn router(state: Arc<ApiState>) -> Router {
             auth_middleware,
         ))
         // Go: ReadTimeout 10s, ReadHeaderTimeout 5s, WriteTimeout 30s,
-        // IdleTimeout 60s. `axum::serve` does not expose per-connection read,
-        // header-read or idle deadlines; the 30 s layer covers handler and
-        // response-start latency, and the streaming handlers below carry their
-        // own write deadlines.
+        // IdleTimeout 60s. The connection-level read deadlines live in
+        // `TimeoutIo`; this layer still bounds handler and response-start
+        // latency, and the streaming handlers below carry their own write
+        // deadlines.
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             API_WRITE_TIMEOUT,
@@ -297,24 +303,478 @@ fn normalize_bind_addr(addr: &str) -> String {
     }
 }
 
+/// Linux `SOMAXCONN`; Go's `net.Listen` uses the kernel-derived
+/// `somaxconn` and falls back to this value when it cannot be read.
+/// Keep in sync with `ua3f_server::tproxy::listen_backlog`, which applies the
+/// same policy to the tproxy/redirect listeners.
+const FALLBACK_LISTEN_BACKLOG: i32 = 4096;
+
+fn listen_backlog() -> i32 {
+    listen_backlog_from("/proc/sys/net/core/somaxconn")
+}
+
+fn listen_backlog_from(path: &str) -> i32 {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return FALLBACK_LISTEN_BACKLOG;
+    };
+    match contents.trim().parse::<i32>() {
+        Ok(backlog) if (1..(1 << 16)).contains(&backlog) => backlog,
+        _ => FALLBACK_LISTEN_BACKLOG,
+    }
+}
+
+/// Binds like `net.Listen("tcp", addr)`: `SO_REUSEADDR` plus the host
+/// `somaxconn` backlog, not the std/mio default of 128.
+fn bind_listener_sync(addr: &str) -> io::Result<std::net::TcpListener> {
+    let mut addresses = addr.to_socket_addrs()?;
+    let address = addresses.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no socket address for {addr}"),
+        )
+    })?;
+    let domain = if address.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    // `normalize_bind_addr` turns Go's empty host into `[::]`; Go listens
+    // dual-stack there. Linux defaults to that, but request it explicitly.
+    if address.is_ipv6() && address.ip().is_unspecified() {
+        let _ = socket.set_only_v6(false);
+    }
+    socket.bind(&address.into())?;
+    socket.listen(listen_backlog())?;
+    socket.set_nonblocking(true)?;
+    Ok(std::net::TcpListener::from(socket))
+}
+
 /// Binds like `net.Listen("tcp", addr)`: an empty host listens on all
 /// interfaces (IPv6 dual-stack first, then the IPv4 wildcard as Go's
 /// `favoriteAddrFamily` fallback does).
 async fn bind_listener(addr: &str) -> io::Result<tokio::net::TcpListener> {
     let normalized = normalize_bind_addr(addr);
-    match tokio::net::TcpListener::bind(&normalized).await {
-        Ok(listener) => Ok(listener),
+    let listener = match bind_listener_sync(&normalized) {
+        Ok(listener) => listener,
         Err(error) => {
             if let Some(port) = addr.strip_prefix(':') {
                 if port.parse::<u16>().is_ok() {
                     log::warn!(
                         "api-server dual-stack bind failed, falling back to IPv4 addr={normalized} error={error}"
                     );
-                    return tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await;
+                    bind_listener_sync(&format!("0.0.0.0:{port}"))?
+                } else {
+                    return Err(error);
                 }
+            } else {
+                return Err(error);
             }
-            Err(error)
         }
+    };
+    tokio::net::TcpListener::from_std(listener)
+}
+
+/// Accepts API connections with a hyper-util connection builder instead of
+/// `axum::serve`, because the latter exposes no way to configure read
+/// deadlines. `TimeoutIo` implements the Go `http.Server` read/header/idle
+/// deadlines; hyper's own header timer is only an idle-plus-header backstop so
+/// idle keep-alive connections keep Go's full `IdleTimeout` and a request that
+/// starts just before the idle deadline still gets its full header budget.
+async fn serve_api(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    mut shutdown: oneshot::Receiver<()>,
+) {
+    let (shutdown_tx, _) = watch::channel(false);
+    let mut connections = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        log::error!("api-server accept error: {error}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                };
+                let router = router.clone();
+                let shutdown = shutdown_tx.subscribe();
+                connections.spawn(async move {
+                    serve_api_connection(stream, peer, router, shutdown).await;
+                });
+            }
+        }
+        while connections.try_join_next().is_some() {}
+    }
+
+    drop(listener);
+    drop(shutdown_tx);
+    while connections.join_next().await.is_some() {}
+    log::info!("api-server stopped");
+}
+
+async fn serve_api_connection(
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    // Set only when the router actually returns `101 Switching Protocols`.
+    // A request that merely carries upgrade-looking headers but is rejected
+    // (or served chunked) must keep its normal read deadlines.
+    let upgraded = Arc::new(AtomicBool::new(false));
+    let io = TokioIo::new(TimeoutIo::new(stream, upgraded.clone()));
+    let read_upgraded = upgraded.clone();
+    let service = router
+        .layer(Extension(ConnectInfo(peer)))
+        .layer(middleware::from_fn(move |request, next: Next| {
+            let read_upgraded = read_upgraded.clone();
+            async move {
+                let response = next.run(request).await;
+                if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                    read_upgraded.store(true, Ordering::SeqCst);
+                }
+                response
+            }
+        }))
+        .map_request(|request: hyper::Request<hyper::body::Incoming>| request.map(Body::new));
+    let hyper_service = TowerToHyperService::new(service);
+
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(API_IDLE_TIMEOUT + API_READ_HEADER_TIMEOUT);
+    let mut connection = std::pin::pin!(builder.serve_connection_with_upgrades(io, hyper_service));
+
+    let mut graceful = false;
+    loop {
+        tokio::select! {
+            result = connection.as_mut() => {
+                if let Err(error) = result {
+                    log::debug!("api-server connection error: {error}");
+                }
+                break;
+            }
+            _ = shutdown.changed(), if !graceful => {
+                graceful = true;
+                connection.as_mut().graceful_shutdown();
+            }
+        }
+    }
+}
+
+/// Connection-level deadlines matching Go's HTTP server:
+///
+/// * initial request headers and each later request's headers must arrive
+///   within [`API_READ_HEADER_TIMEOUT`] once the first byte is seen;
+/// * a request (headers plus body) must finish within [`API_READ_TIMEOUT`];
+/// * an idle keep-alive connection is closed after [`API_IDLE_TIMEOUT`];
+/// * a successful WebSocket upgrade is exempt from the read deadlines because
+///   the upgraded connection is long-lived (Go leaves the hijacked connection
+///   open as well).
+struct TimeoutIo {
+    inner: tokio::net::TcpStream,
+    phase: ReadPhase,
+    upgraded: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+    request_started: Instant,
+    header_buf: Vec<u8>,
+    body_remaining: Option<u64>,
+    body_chunked: bool,
+    chunk_tail: Vec<u8>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    sleep_deadline: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadPhase {
+    Headers,
+    Body,
+    Idle,
+    Upgraded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyPlan {
+    None,
+    Length(u64),
+    Chunked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RequestPlan {
+    body: BodyPlan,
+}
+
+impl TimeoutIo {
+    fn new(inner: tokio::net::TcpStream, upgraded: Arc<AtomicBool>) -> Self {
+        let now = Instant::now();
+        Self {
+            inner,
+            phase: ReadPhase::Headers,
+            upgraded,
+            deadline: Some(now + API_READ_HEADER_TIMEOUT),
+            request_started: now,
+            header_buf: Vec::new(),
+            body_remaining: None,
+            body_chunked: false,
+            chunk_tail: Vec::new(),
+            sleep: None,
+            sleep_deadline: None,
+        }
+    }
+
+    fn enter_upgraded_if_needed(&mut self) {
+        if self.phase != ReadPhase::Upgraded && self.upgraded.load(Ordering::SeqCst) {
+            self.phase = ReadPhase::Upgraded;
+            self.deadline = None;
+            self.header_buf.clear();
+            self.body_remaining = None;
+            self.body_chunked = false;
+            self.chunk_tail.clear();
+        }
+    }
+
+    fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(deadline) = self.deadline else {
+            return Poll::Pending;
+        };
+        if self.sleep_deadline != Some(deadline) {
+            self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline.into())));
+            self.sleep_deadline = Some(deadline);
+        }
+        let Some(sleep) = self.sleep.as_mut() else {
+            return Poll::Pending;
+        };
+        if sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "api-server connection read deadline exceeded",
+            )));
+        }
+        Poll::Pending
+    }
+
+    fn observe_read(&mut self, data: &[u8]) {
+        let now = Instant::now();
+        match self.phase {
+            ReadPhase::Headers => {
+                self.header_buf.extend_from_slice(data);
+                self.finish_headers_if_complete(now);
+            }
+            ReadPhase::Idle => {
+                // First byte of the next request: Go starts the 5 s header
+                // deadline once a request begins, while idle keep-alive waits
+                // up to IdleTimeout before that.
+                self.phase = ReadPhase::Headers;
+                self.request_started = now;
+                self.deadline = Some(now + API_READ_HEADER_TIMEOUT);
+                self.header_buf.clear();
+                self.header_buf.extend_from_slice(data);
+                self.finish_headers_if_complete(now);
+            }
+            ReadPhase::Body => self.observe_body(data, now),
+            ReadPhase::Upgraded => {}
+        }
+    }
+
+    fn finish_headers_if_complete(&mut self, now: Instant) {
+        let Some(end) = find_header_end(&self.header_buf) else {
+            // Let hyper reject oversized headers; do not grow without bound.
+            if self.header_buf.len() > 64 * 1024 {
+                self.header_buf.clear();
+            }
+            return;
+        };
+        let header = self.header_buf[..end].to_vec();
+        let leftover = self.header_buf[end..].to_vec();
+        self.header_buf.clear();
+        let plan = parse_request_head(&header);
+
+        match plan.body {
+            BodyPlan::None => self.start_idle(now),
+            BodyPlan::Length(remaining) => {
+                self.phase = ReadPhase::Body;
+                self.body_chunked = false;
+                self.chunk_tail.clear();
+                self.deadline = Some(self.request_started + API_READ_TIMEOUT);
+                self.body_remaining = Some(remaining);
+                self.observe_body(&leftover, now);
+            }
+            BodyPlan::Chunked => {
+                self.phase = ReadPhase::Body;
+                self.body_chunked = true;
+                self.body_remaining = None;
+                self.chunk_tail.clear();
+                self.deadline = Some(self.request_started + API_READ_TIMEOUT);
+                self.observe_body(&leftover, now);
+            }
+        }
+    }
+
+    fn observe_body(&mut self, data: &[u8], now: Instant) {
+        if let Some(remaining) = self.body_remaining {
+            let read = data.len() as u64;
+            if read >= remaining {
+                self.start_idle(now);
+            } else {
+                self.body_remaining = Some(remaining - read);
+            }
+            return;
+        }
+        if self.body_chunked && chunked_body_complete(&mut self.chunk_tail, data) {
+            self.start_idle(now);
+        }
+    }
+
+    fn start_idle(&mut self, now: Instant) {
+        self.phase = ReadPhase::Idle;
+        self.deadline = Some(now + API_IDLE_TIMEOUT);
+        self.header_buf.clear();
+        self.body_remaining = None;
+        self.body_chunked = false;
+        self.chunk_tail.clear();
+    }
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+}
+
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = value.split_first() {
+        if *first == b' ' || *first == b'\t' {
+            value = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = value.split_last() {
+        if *last == b' ' || *last == b'\t' {
+            value = rest;
+        } else {
+            break;
+        }
+    }
+    value
+}
+
+fn header_value_has_token(value: &[u8], token: &[u8]) -> bool {
+    value
+        .split(|byte| *byte == b',')
+        .any(|candidate| trim_ows(candidate).eq_ignore_ascii_case(token))
+}
+
+fn parse_request_head(header: &[u8]) -> RequestPlan {
+    let mut content_length = None;
+    let mut chunked = false;
+
+    for line in header.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        let value = &line[colon + 1..];
+        if name.eq_ignore_ascii_case(b"content-length") {
+            content_length = std::str::from_utf8(value)
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok());
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding")
+            && header_value_has_token(value, b"chunked")
+        {
+            chunked = true;
+        }
+    }
+
+    let body = if chunked {
+        BodyPlan::Chunked
+    } else {
+        match content_length {
+            Some(0) | None => BodyPlan::None,
+            Some(length) => BodyPlan::Length(length),
+        }
+    };
+    RequestPlan { body }
+}
+
+/// Best-effort detection of the terminal `0\r\n\r\n` chunk (possibly split
+/// across reads). Trailer headers after the zero chunk are accepted with the
+/// same rolling-window search.
+fn chunked_body_complete(tail: &mut Vec<u8>, data: &[u8]) -> bool {
+    let mut window = Vec::with_capacity(tail.len() + data.len());
+    window.extend_from_slice(tail);
+    window.extend_from_slice(data);
+    let complete = window.windows(5).any(|candidate| candidate == b"0\r\n\r\n");
+    let keep = window.len().saturating_sub(4);
+    *tail = window[keep..].to_vec();
+    complete
+}
+
+impl AsyncRead for TimeoutIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.enter_upgraded_if_needed();
+        if let Poll::Ready(error) = self.poll_deadline(cx) {
+            return Poll::Ready(error);
+        }
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let filled = buf.filled().len() - before;
+                if filled > 0 {
+                    let data = buf.filled()[before..].to_vec();
+                    self.observe_read(&data);
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl AsyncWrite for TimeoutIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 }
 
@@ -596,24 +1056,40 @@ async fn logs(
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
+    // Go calls `websocket.IsWebSocketUpgrade` before `Upgrader.Upgrade`:
+    //   tokenListContainsValue(r.Header, "Connection", "upgrade") &&
+    //   tokenListContainsValue(r.Header, "Upgrade", "websocket")
+    // Both headers are comma-separated token lists, header lines repeat, and
+    // comparisons are case-insensitive. A plain GET (or a request that only
+    // looks like an upgrade to axum's substring check) streams chunked logs.
+    if !is_websocket_upgrade(&headers) {
+        return handle_chunked(state);
+    }
     match ws {
         Ok(ws) => ws.on_upgrade(move |socket| handle_websocket(socket, state)),
-        Err(rejection) => {
-            // Go checks `websocket.IsWebSocketUpgrade` (case-insensitive
-            // `Upgrade: websocket`) before calling `Upgrade`; only requests
-            // that actually attempt an upgrade get the 400/426 rejection.
-            // A plain GET still streams logs as a chunked response.
-            let attempts_upgrade = headers
-                .get(header::UPGRADE)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
-            if attempts_upgrade {
-                rejection.into_response()
-            } else {
-                handle_chunked(state)
-            }
-        }
+        Err(rejection) => rejection.into_response(),
     }
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    header_token_list_contains(headers, header::CONNECTION, "upgrade")
+        && header_token_list_contains(headers, header::UPGRADE, "websocket")
+}
+
+/// Gorilla's `tokenListContainsValue`: every header line is a comma-separated
+/// list, tokens are trimmed of optional whitespace and compared
+/// case-insensitively. `HeaderMap::get_all` preserves repeated header lines.
+fn header_token_list_contains(
+    headers: &HeaderMap,
+    name: axum::http::HeaderName,
+    expected: &str,
+) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|byte| *byte == b',')
+            .any(|token| trim_ows(token).eq_ignore_ascii_case(expected.as_bytes()))
+    })
 }
 
 async fn handle_websocket(mut socket: WebSocket, state: Arc<ApiState>) {
@@ -1480,5 +1956,88 @@ mod tests {
         // An invalid first header is ignored entirely, like chi's RealIP.
         headers.insert("true-client-ip", HeaderValue::from_static("not-an-ip"));
         assert_eq!(forwarded_ip(&headers), None);
+    }
+
+    #[test]
+    fn websocket_upgrade_predicate_matches_gorilla_token_lists() {
+        let request = |connection: &[&str], upgrade: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in connection {
+                headers.append(header::CONNECTION, HeaderValue::from_str(value).unwrap());
+            }
+            for value in upgrade {
+                headers.append(header::UPGRADE, HeaderValue::from_str(value).unwrap());
+            }
+            is_websocket_upgrade(&headers)
+        };
+
+        assert!(request(&["keep-alive, Upgrade"], &["WebSocket"]));
+        assert!(request(&["upgrade, keep-alive"], &["websocket"]));
+        assert!(request(&["keep-alive", "Upgrade"], &["h2c", "websocket"]));
+        assert!(request(&[" Upgrade "], &[" WebSocket "]));
+
+        assert!(!request(&[], &["websocket"]));
+        assert!(!request(&["keep-alive"], &["websocket"]));
+        assert!(!request(&["notupgrade"], &["websocket"]));
+        assert!(!request(&["upgrade"], &[]));
+        assert!(!request(&["upgrade"], &["h2c"]));
+    }
+
+    #[test]
+    fn listen_backlog_follows_somaxconn_with_a_sane_fallback() {
+        let path = std::env::temp_dir().join(format!(
+            "ua3f-api-somaxconn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "2048\n").unwrap();
+        assert_eq!(listen_backlog_from(path.to_str().unwrap()), 2048);
+        std::fs::write(&path, "0\n").unwrap();
+        assert_eq!(
+            listen_backlog_from(path.to_str().unwrap()),
+            FALLBACK_LISTEN_BACKLOG
+        );
+        std::fs::write(&path, "not-a-number\n").unwrap();
+        assert_eq!(
+            listen_backlog_from(path.to_str().unwrap()),
+            FALLBACK_LISTEN_BACKLOG
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            listen_backlog_from("/nonexistent/ua3f-somaxconn"),
+            FALLBACK_LISTEN_BACKLOG
+        );
+        assert!(listen_backlog() > 0);
+    }
+
+    #[test]
+    fn request_head_parser_tracks_body_length_and_chunking() {
+        let plan = parse_request_head(
+            b"GET /logs HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\n\r\n",
+        );
+        assert_eq!(plan.body, BodyPlan::None);
+
+        let plan = parse_request_head(b"POST /version HTTP/1.1\r\nContent-Length: 12\r\n\r\n");
+        assert_eq!(plan.body, BodyPlan::Length(12));
+
+        let plan =
+            parse_request_head(b"POST /version HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
+        assert_eq!(plan.body, BodyPlan::Chunked);
+
+        let plan = parse_request_head(b"GET /version HTTP/1.1\r\nUpgrade: websocket\r\n\r\n");
+        assert_eq!(plan.body, BodyPlan::None);
+    }
+
+    #[test]
+    fn chunked_terminal_marker_can_span_reads() {
+        let mut tail = Vec::new();
+        assert!(!chunked_body_complete(&mut tail, b"0\r\n"));
+        assert!(chunked_body_complete(&mut tail, b"\r\n"));
+        let mut tail = Vec::new();
+        assert!(!chunked_body_complete(&mut tail, b"hello0\r\n\r"));
+        assert!(chunked_body_complete(&mut tail, b"\n"));
     }
 }

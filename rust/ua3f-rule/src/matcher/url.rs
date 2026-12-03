@@ -6,9 +6,11 @@ use ua3f_core::common::{Action, ActionTarget, Metadata, Rule, RuleType};
 use ua3f_core::config;
 use ua3f_core::statistics::Recorder;
 
+use crate::regex::{compile_source, CompiledRegex};
+
 pub struct UrlRegex {
     action: Arc<dyn Action>,
-    regex: Option<fancy_regex::Regex>,
+    regex: Option<CompiledRegex>,
 }
 
 impl UrlRegex {
@@ -18,7 +20,7 @@ impl UrlRegex {
         target: ActionTarget,
     ) -> Option<Arc<dyn Rule>> {
         let action = super::new_action(rule, recorder, target)?;
-        let regex = match crate::regex::compile(&rule.match_value) {
+        let regex = match compile_source(&rule.match_value) {
             Ok(regex) => Some(regex),
             Err(error) => {
                 log::error!("regexp2.Compile error={error}");

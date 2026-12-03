@@ -411,27 +411,24 @@ impl PassThroughRecordList {
 // ConnectionRecordList
 // ---------------------------------------------------------------------------
 
-/// A connection list event. Add and remove share one channel so the worker
-/// wakes immediately for either, like the Go `select` over both channels.
-enum ConnectionEvent {
-    Add(ConnectionRecord),
-    Remove(ConnectionRecord),
-}
-
 /// `statistics.ConnectionRecordList`.
+///
+/// Go has separate `chan *ConnectionRecord` add/remove queues with 100 slots
+/// each (`conn.go`). The add queue is `ListCore`'s channel; removes use a
+/// second channel so a burst of adds cannot consume removal capacity.
 pub struct ConnectionRecordList {
     core: ListCore<ConnectionRecord>,
-    event_sender: SyncSender<ConnectionEvent>,
-    event_receiver: Mutex<Option<Receiver<ConnectionEvent>>>,
+    remove_sender: SyncSender<ConnectionRecord>,
+    remove_receiver: Mutex<Option<Receiver<ConnectionRecord>>>,
 }
 
 impl ConnectionRecordList {
     pub fn new(dump_file: impl Into<PathBuf>) -> Self {
-        let (event_sender, event_receiver) = sync_channel(CHANNEL_CAPACITY);
+        let (remove_sender, remove_receiver) = sync_channel(CHANNEL_CAPACITY);
         Self {
             core: ListCore::new(dump_file),
-            event_sender,
-            event_receiver: Mutex::new(Some(event_receiver)),
+            remove_sender,
+            remove_receiver: Mutex::new(Some(remove_receiver)),
         }
     }
 
@@ -439,24 +436,29 @@ impl ConnectionRecordList {
         &self.core.dump_file
     }
 
-    /// Queues an add through the worker channel (`Recorder.AddRecord`).
+    /// Queues an add through the add channel (`Recorder.AddRecord`).
     pub fn queue_add(&self, record: ConnectionRecord) {
-        let _ = self.event_sender.try_send(ConnectionEvent::Add(record));
+        let _ = self.core.sender.try_send(record);
     }
 
-    /// Queues a remove through the worker channel (`Recorder.RemoveRecord`).
+    /// Queues a remove through the separate remove channel
+    /// (`Recorder.RemoveRecord`).
     pub fn queue_remove(&self, record: ConnectionRecord) {
-        let _ = self.event_sender.try_send(ConnectionEvent::Remove(record));
+        let _ = self.remove_sender.try_send(record);
     }
 
     pub fn run(self: &Arc<Self>) {
         if self.core.started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(event_receiver) = self.event_receiver.lock().unwrap().take() else {
+        let Some(add_receiver) = self.core.receiver.lock().unwrap().take() else {
             return;
         };
-        let list = Arc::clone(self);
+        let Some(remove_receiver) = self.remove_receiver.lock().unwrap().take() else {
+            return;
+        };
+
+        let add_list = Arc::clone(self);
         thread::spawn(move || {
             let mut next_dump = Instant::now() + DUMP_INTERVAL;
             let mut next_cleanup = Instant::now() + CLEANUP_INTERVAL;
@@ -464,21 +466,29 @@ impl ConnectionRecordList {
                 let wait = next_dump
                     .min(next_cleanup)
                     .saturating_duration_since(Instant::now());
-                match event_receiver.recv_timeout(wait) {
-                    Ok(ConnectionEvent::Add(record)) => list.add(record),
-                    Ok(ConnectionEvent::Remove(record)) => list.remove(&record),
+                match add_receiver.recv_timeout(wait) {
+                    Ok(record) => add_list.add(record),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
                 let now = Instant::now();
                 if now >= next_dump {
-                    list.dump();
+                    add_list.dump();
                     next_dump = now + DUMP_INTERVAL;
                 }
                 if now >= next_cleanup {
-                    list.cleanup();
+                    add_list.cleanup();
                     next_cleanup = now + CLEANUP_INTERVAL;
                 }
+            }
+        });
+
+        // Removals take effect immediately; the add worker continues to own
+        // dump/cleanup timing like Go's single select loop.
+        let remove_list = Arc::clone(self);
+        thread::spawn(move || {
+            while let Ok(record) = remove_receiver.recv() {
+                remove_list.remove(&record);
             }
         });
     }
@@ -645,7 +655,8 @@ impl Recorder {
 
 #[cfg(test)]
 mod tests {
-    use super::write_dump_lines;
+    use super::{write_dump_lines, ConnectionRecord, ConnectionRecordList, CHANNEL_CAPACITY};
+    use crate::sniff::Protocol;
     use std::io::{self, Write};
 
     struct FailFirstWrite {
@@ -681,5 +692,38 @@ mod tests {
 
         assert_eq!(writer.calls, 2, "every line must be attempted");
         assert_eq!(writer.written, b"second\n");
+    }
+
+    #[test]
+    fn connection_add_and_remove_channels_have_independent_capacity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let list = ConnectionRecordList::new(dir.path().join("conn_stats"));
+
+        for index in 0..CHANNEL_CAPACITY {
+            let record = ConnectionRecord::new(Protocol::Tcp, format!("10.0.0.{index}"), "dest:80");
+            assert!(
+                list.core.sender.try_send(record).is_ok(),
+                "add slot {index} should be available"
+            );
+        }
+        let record = ConnectionRecord::new(Protocol::Tcp, "10.0.1.1", "dest:80");
+        assert!(
+            list.core.sender.try_send(record).is_err(),
+            "the add channel must drop after its 100 slots"
+        );
+
+        // A full add channel must not consume the remove channel's capacity.
+        for index in 0..CHANNEL_CAPACITY {
+            let record = ConnectionRecord::new(Protocol::Tcp, format!("10.0.2.{index}"), "dest:80");
+            assert!(
+                list.remove_sender.try_send(record).is_ok(),
+                "remove slot {index} should be available"
+            );
+        }
+        let record = ConnectionRecord::new(Protocol::Tcp, "10.0.3.1", "dest:80");
+        assert!(
+            list.remove_sender.try_send(record).is_err(),
+            "the remove channel must drop after its 100 slots"
+        );
     }
 }

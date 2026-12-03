@@ -3,14 +3,20 @@
 //! The Go implementation asks netlink for every interface, its encapsulation
 //! type and its IPv4 routes. This port uses `getifaddrs(3)` for the interface
 //! list/flags/addresses, `/sys/class/net/<name>/type` for the ARPHRD
-//! encapsulation and `/proc/net/route` for the IPv4 default routes. No extra
-//! netlink crate is needed and the observable selection rules match
-//! `internal/bpf/tc/tc.go`:
+//! encapsulation and `/proc/net/route` plus an `ip -4 route show table all`
+//! fallback for the IPv4 default routes. No extra netlink crate is needed and
+//! the observable selection rules match `internal/bpf/tc/tc.go`:
 //!
 //! * loopback interfaces and `lo`/`br-lan` are skipped silently;
 //! * the interface must be ARPHRD_ETHER or ARPHRD_PPP ("ether"/"ppp");
 //! * the interface must have an IPv4 address;
 //! * the interface must carry an IPv4 default route (0.0.0.0/0).
+//!
+//! Go's `netlink.RouteList(nil, AF_INET)` dumps every IPv4 routing table.
+//! `/proc/net/route` only exposes the main table, so the `ip` fallback is
+//! needed on policy-routed/multi-WAN hosts where the default route lives in a
+//! policy table (for example mwan3's table 100). The fallback is best-effort:
+//! if `ip` is missing or fails, the main-table result is preserved.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::CStr;
@@ -211,10 +217,90 @@ pub fn parse_default_route_interfaces(contents: &str) -> HashSet<String> {
     interfaces
 }
 
-/// Reads `/proc/net/route` (`RouteList(nil, AF_INET)` in Go).
+/// Parses `ip -4 route show table all` output, collecting interface names
+/// from every default route, including multipath `nexthop` continuation
+/// lines.
+///
+/// Examples:
+///
+/// ```text
+/// default via 192.0.2.1 dev eth0 proto dhcp metric 100
+/// default via 198.51.100.1 dev ppp0 table 100
+/// default proto static metric 10
+///         nexthop via 203.0.113.1 dev wan0 weight 1
+///         nexthop via 203.0.113.2 dev wan1 weight 1
+/// ```
+pub fn parse_ip_route_default_interfaces(contents: &str) -> HashSet<String> {
+    let mut interfaces = HashSet::new();
+    let mut in_default = false;
+    for line in contents.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            in_default = false;
+            continue;
+        }
+        // Multipath route members are indented; keep collecting their `dev`
+        // tokens until the next top-level route starts.
+        let continuation = line.starts_with(' ') || line.starts_with('\t');
+        if !continuation {
+            in_default = trimmed == "default"
+                || trimmed.starts_with("default ")
+                || trimmed.starts_with("default\t");
+        }
+        if !in_default {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        for (index, field) in fields.iter().enumerate() {
+            if *field == "dev" {
+                if let Some(name) = fields.get(index + 1) {
+                    interfaces.insert((*name).to_string());
+                }
+            }
+        }
+    }
+    interfaces
+}
+
+/// Best-effort all-table IPv4 default route dump (Go uses
+/// `netlink.RouteList(nil, AF_INET)`). `/proc/net/route` is main-table only,
+/// so this fallback covers policy-routed/multi-WAN hosts when the `ip`
+/// command is available. Failure is non-fatal.
+fn ip_default_route_interfaces() -> Option<HashSet<String>> {
+    let output = std::process::Command::new("ip")
+        .args(["-4", "route", "show", "table", "all"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        log::debug!(
+            "ip route all-table fallback failed status={:?} stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return None;
+    }
+    let contents = String::from_utf8_lossy(&output.stdout);
+    Some(parse_ip_route_default_interfaces(&contents))
+}
+
+/// Reads `/proc/net/route` (`RouteList(nil, AF_INET)` in Go) and merges the
+/// all-table `ip` fallback.
 pub fn default_route_interfaces() -> io::Result<HashSet<String>> {
-    let contents = std::fs::read_to_string("/proc/net/route")?;
-    Ok(parse_default_route_interfaces(&contents))
+    let mut interfaces = match std::fs::read_to_string("/proc/net/route") {
+        Ok(contents) => parse_default_route_interfaces(&contents),
+        Err(error) => {
+            // Preserve the old error unless the fallback can supply a usable
+            // result on hosts without /proc/net/route.
+            match ip_default_route_interfaces() {
+                Some(interfaces) if !interfaces.is_empty() => return Ok(interfaces),
+                _ => return Err(error),
+            }
+        }
+    };
+    if let Some(extra) = ip_default_route_interfaces() {
+        interfaces.extend(extra);
+    }
+    Ok(interfaces)
 }
 
 /// `NewTC` interface selection: applies the skip rules, logs every rejected
@@ -320,6 +406,38 @@ lo\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0
         assert!(routes.contains("ppp0"));
         assert!(routes.contains("lo"));
         assert!(!routes.contains("eth1"));
+    }
+
+    #[test]
+    fn parses_all_table_default_routes_from_ip_output() {
+        let contents = "\
+default via 192.0.2.1 dev eth0 proto dhcp metric 100
+default via 198.51.100.1 dev ppp0 table 100
+default proto static metric 10
+\tnexthop via 203.0.113.1 dev wan0 weight 1
+\tnexthop via 203.0.113.2 dev wan1 weight 1
+10.0.0.0/8 dev eth1 scope link table 200
+default dev wlan0 scope link metric 20
+";
+        let routes = parse_ip_route_default_interfaces(contents);
+        assert!(routes.contains("eth0"));
+        assert!(routes.contains("ppp0"), "policy-table default route");
+        assert!(routes.contains("wan0"), "multipath nexthop");
+        assert!(routes.contains("wan1"), "multipath nexthop");
+        assert!(routes.contains("wlan0"));
+        assert!(!routes.contains("eth1"), "non-default route ignored");
+    }
+
+    #[test]
+    fn ip_parser_handles_unreachable_and_non_default_lines() {
+        let contents = "\
+unreachable default metric 4278198272
+blackhole 198.51.100.0/24
+default via 192.0.2.1 dev eth0
+";
+        let routes = parse_ip_route_default_interfaces(contents);
+        let expected: HashSet<String> = ["eth0".to_string()].into_iter().collect();
+        assert_eq!(routes, expected);
     }
 
     #[test]

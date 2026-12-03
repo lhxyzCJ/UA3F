@@ -38,18 +38,24 @@ const DEFAULT_USER_AGENT: &str = "Go-http-client/1.1";
 
 /// `sendRequest`: performs the request and relays its response to the client
 /// side of `link`.
-pub fn send_request(link: &ConnLink, request: &HttpRequest, url: &str) -> Result<(), RedirectError> {
+///
+/// `host` is Go's `URL.Host` spelling for the replacement URL (userinfo
+/// stripped, explicit default port preserved); it is used verbatim for the
+/// outgoing `Host` header.
+pub fn send_request(
+    link: &ConnLink,
+    request: &HttpRequest,
+    url: &str,
+    host: &str,
+) -> Result<(), RedirectError> {
     let parsed = Url::parse(url).map_err(|error| RedirectError::Url(error.to_string()))?;
     let method = request.method.clone();
     let is_head = method == http::Method::HEAD;
-
-    // `url` strips an explicit default port (`http://x:80`); keep the raw
-    // authority for the Host header when the URL is ASCII like Go's `u.Host`.
-    let authority = url
-        .parse::<http::Uri>()
-        .ok()
-        .and_then(|uri| uri.authority().map(|authority| authority.as_str().to_string()))
-        .unwrap_or_else(|| authority_string(&parsed));
+    let host = if host.is_empty() {
+        authority_string(&parsed)
+    } else {
+        host.to_string()
+    };
     let chunked = request.chunked
         || header_token(&request.headers, header::TRANSFER_ENCODING, "chunked");
     let mut headers = request.headers.clone();
@@ -68,20 +74,23 @@ pub fn send_request(link: &ConnLink, request: &HttpRequest, url: &str) -> Result
         );
     }
     // Go's transport adds `Accept-Encoding: gzip` only when the request did
-    // not already have it, and only then transparently decompresses. When the
+    // not already have a (non-empty) `Accept-Encoding` or `Range`, and the
+    // method is not HEAD; only then does it transparently decompress. When the
     // caller supplied the header we forward it and relay the compressed body
     // untouched.
-    let added_gzip = !headers.contains_key(header::ACCEPT_ENCODING);
+    let added_gzip = method != http::Method::HEAD
+        && header_is_empty(&headers, header::ACCEPT_ENCODING)
+        && header_is_empty(&headers, header::RANGE);
     if added_gzip {
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("gzip"),
         );
     }
-    if !authority.is_empty() {
+    if !host.is_empty() {
         headers.insert(
             header::HOST,
-            HeaderValue::from_str(&authority)
+            HeaderValue::from_bytes(host.as_bytes())
                 .map_err(|error| RedirectError::Request(error.to_string()))?,
         );
     }
@@ -153,7 +162,7 @@ enum OutgoingBody {
     Sized(Vec<u8>),
 }
 
-fn authority_string(url: &Url) -> String {
+pub(super) fn authority_string(url: &Url) -> String {
     let Some(host) = url.host() else {
         return String::new();
     };
@@ -265,6 +274,14 @@ fn header_token(headers: &HeaderMap, name: header::HeaderName, token: &str) -> b
                 .any(|part| part.trim().eq_ignore_ascii_case(token))
         })
         .unwrap_or(false)
+}
+
+/// Go's `Header.Get(name) == ""`: absent or an empty value (first value).
+fn header_is_empty(headers: &HeaderMap, name: header::HeaderName) -> bool {
+    headers
+        .get(name)
+        .map(|value| value.as_bytes().is_empty())
+        .unwrap_or(true)
 }
 
 /// Mirrors the Go `sendRequest` client: dial with `SO_MARK`, follow up to ten

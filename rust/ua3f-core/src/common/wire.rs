@@ -10,6 +10,10 @@ use thiserror::Error;
 
 /// IP protocol number for TCP.
 pub const PROTO_TCP: u8 = 6;
+/// IPv6 next-header value for Hop-by-Hop options.
+pub const PROTO_HOP_BY_HOP: u8 = 0;
+/// IPv6 Hop-by-Hop Jumbo Payload option type (RFC 2675).
+const IPV6_HOP_BY_HOP_JUMBO: u8 = 0xC2;
 /// Ethernet type for IPv4.
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
 /// Ethernet type for IPv6.
@@ -333,6 +337,34 @@ pub fn tcp_checksum_ipv6(src: Ipv6Addr, dst: Ipv6Addr, tcp_bytes: &[u8]) -> u16 
     checksum(&pseudo)
 }
 
+/// Updates an existing RFC 2675 Jumbo Payload option in a raw IPv6
+/// Hop-by-Hop header, mirroring gopacket's `setIPv6PayloadJumboLength`.
+fn set_ipv6_jumbo_payload_length(header: &mut [u8], length: u32) {
+    if header.len() < 8 {
+        return;
+    }
+    let header_len = (header[1] as usize + 1) * 8;
+    let mut offset = 2;
+    while offset + 2 <= header_len && offset + 2 <= header.len() {
+        let option_type = header[offset];
+        if option_type == 0 {
+            // Pad1.
+            offset += 1;
+            continue;
+        }
+        let option_len = header[offset + 1] as usize;
+        let option_end = offset + 2 + option_len;
+        if option_end > header.len() {
+            return;
+        }
+        if option_type == IPV6_HOP_BY_HOP_JUMBO && option_len == 4 {
+            header[offset + 2..option_end].copy_from_slice(&length.to_be_bytes());
+            return;
+        }
+        offset = option_end;
+    }
+}
+
 /// Serializes an IP header followed by a TCP header and payload, fixing lengths
 /// and computing the IP and TCP checksums.
 pub fn encode_ip_tcp(
@@ -340,6 +372,25 @@ pub fn encode_ip_tcp(
     ipv6: Option<&Ipv6Header>,
     tcp: &TcpHeader,
     payload: &[u8],
+) -> Result<Vec<u8>, WireError> {
+    encode_ip_tcp_with_hop_by_hop(ipv4, ipv6, tcp, payload, None)
+}
+
+/// Serializes an IP header followed by a TCP header and payload, optionally
+/// preserving an IPv6 Hop-by-Hop extension header.
+///
+/// Like gopacket's `IPv6.SerializeTo`, a preserved Hop-by-Hop header makes the
+/// IPv6 fixed header's next-header `PROTO_HOP_BY_HOP`, is included in the IPv6
+/// payload length, and precedes the TCP header. The extension header's own
+/// next-header is rewritten to TCP because the caller is serializing a
+/// (possibly rewritten) TCP segment. The TCP checksum still uses TCP as the
+/// upper-layer protocol in the IPv6 pseudo-header.
+pub fn encode_ip_tcp_with_hop_by_hop(
+    ipv4: Option<&Ipv4Header>,
+    ipv6: Option<&Ipv6Header>,
+    tcp: &TcpHeader,
+    payload: &[u8],
+    hop_by_hop: Option<&[u8]>,
 ) -> Result<Vec<u8>, WireError> {
     let tcp_len = tcp.header_len() + payload.len();
 
@@ -363,14 +414,41 @@ pub fn encode_ip_tcp(
             Ok(out)
         }
         (None, Some(ipv6)) => {
+            let hop_by_hop = hop_by_hop.filter(|bytes| !bytes.is_empty());
+            let extension_len = hop_by_hop.map_or(0, |bytes| bytes.len());
+            let payload_len = extension_len + tcp_len;
+
             let mut ip = ipv6.clone();
-            ip.next_header = PROTO_TCP;
-            ip.payload_length = tcp_len as u16;
+            ip.next_header = if hop_by_hop.is_some() {
+                PROTO_HOP_BY_HOP
+            } else {
+                PROTO_TCP
+            };
+            let mut extension = hop_by_hop.map(|bytes| {
+                let mut extension = bytes.to_vec();
+                extension[0] = PROTO_TCP;
+                extension
+            });
+            if let Some(extension) = extension.as_mut() {
+                if payload_len > usize::from(u16::MAX) {
+                    // gopacket's `FixLengths` writes 0 into the fixed header
+                    // and updates the RFC 2675 jumbo option.
+                    ip.payload_length = 0;
+                    set_ipv6_jumbo_payload_length(extension, payload_len as u32);
+                } else {
+                    ip.payload_length = payload_len as u16;
+                }
+            } else {
+                ip.payload_length = tcp_len as u16;
+            }
 
             let checksum = tcp_checksum_ipv6(ip.src, ip.dst, &tcp_bytes);
             tcp_bytes[16..18].copy_from_slice(&checksum.to_be_bytes());
 
             let mut out = ip.to_bytes();
+            if let Some(extension) = extension {
+                out.extend_from_slice(&extension);
+            }
             out.extend_from_slice(&tcp_bytes);
             Ok(out)
         }

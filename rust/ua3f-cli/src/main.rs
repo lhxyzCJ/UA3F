@@ -13,7 +13,8 @@ use ua3f_core::log::{log_header, set_log_conf};
 use ua3f_server::server::{new_desync_server, new_netlink_server, new_server};
 
 use ua3f_cli::cli::{
-    generate_template, print_cert_help, run_cert_command, Cli, Commands, APP_VERSION,
+    completion_script, generate_template, print_cert_help, print_completion_help, run_cert_command,
+    Cli, Commands, APP_VERSION,
 };
 
 /// Restartable wrapper that can be installed in `ApiState` before `start` is
@@ -102,6 +103,15 @@ async fn run(cli: Cli) -> Result<(), String> {
                 return match command {
                     Some(command) => run_cert_command(command),
                     None => print_cert_help(),
+                };
+            }
+            Commands::Completion { shell } => {
+                return match shell {
+                    Some(shell) => {
+                        print!("{}", completion_script(*shell));
+                        Ok(())
+                    }
+                    None => print_completion_help(),
                 };
             }
         }

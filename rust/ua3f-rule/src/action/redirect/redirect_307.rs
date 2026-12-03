@@ -2,18 +2,18 @@
 
 use ua3f_core::common::{Action, ActionType, BoxError, Direction, Metadata};
 
-use crate::regex::{compile, replace_all};
+use crate::regex::{compile_source, replace_all, CompiledRegex};
 
 use super::RedirectError;
 
 pub struct Redirect307 {
-    regex: fancy_regex::Regex,
+    regex: CompiledRegex,
     replace_value: String,
 }
 
 impl Redirect307 {
     pub fn new(regex: &str, replace_value: impl Into<String>) -> Option<Self> {
-        let regex = match compile(regex) {
+        let regex = match compile_source(regex) {
             Ok(regex) => regex,
             Err(error) => {
                 log::error!("Failed to compile regex for Redirect307 error={error}");

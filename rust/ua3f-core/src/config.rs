@@ -15,6 +15,7 @@
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_yaml::{Mapping, Value};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
@@ -32,6 +33,8 @@ pub enum ConfigError {
     Json(String),
     #[error("failed to parse TOML config: {0}")]
     Toml(String),
+    #[error("failed to parse dotenv config: {0}")]
+    Dotenv(String),
     #[error("Unsupported Config Type \"{0}\"")]
     UnsupportedType(String),
     #[error("failed to unmarshal config: {0}")]
@@ -1008,8 +1011,13 @@ impl Settings {
             .and_then(file_extension)
             .unwrap_or("");
         // Viper checks the extension before it touches the file, so an
-        // unknown type is reported even when the path does not exist.
-        if !matches!(extension, "yaml" | "yml" | "json" | "toml") {
+        // unknown type is reported even when the path does not exist. The
+        // registered decoders are YAML, JSON, TOML and the dotenv codec
+        // (`env`/`dotenv`); ini/properties/hcl/tfvars fail in Go too.
+        if !matches!(
+            extension,
+            "yaml" | "yml" | "json" | "toml" | "env" | "dotenv"
+        ) {
             return Err(ConfigError::UnsupportedType(extension.to_string()));
         }
         let contents = std::fs::read_to_string(path).map_err(|error| ConfigError::Read {
@@ -1034,6 +1042,7 @@ impl Settings {
             "yaml" | "yml" => self.merge_yaml_str(contents),
             "json" => self.merge_json_str(contents),
             "toml" => self.merge_toml_str(contents),
+            "env" | "dotenv" => self.merge_dotenv_str(contents),
             other => Err(ConfigError::UnsupportedType(other.to_string())),
         }
     }
@@ -1083,6 +1092,25 @@ impl Settings {
         }
     }
 
+    /// Merge a `.env`/`.dotenv` document through Viper's dotenv codec, which
+    /// uses `gotenv.StrictParse` (keys without hyphens, optional `export`,
+    /// quoting and `${VAR}` expansion).
+    fn merge_dotenv_str(&mut self, contents: &str) -> Result<(), ConfigError> {
+        let entries = parse_dotenv(contents).map_err(ConfigError::Dotenv)?;
+        let mut map = Mapping::new();
+        for (key, value) in entries {
+            map.insert(Value::String(key), Value::String(value));
+        }
+        let value = normalize_value(Value::Mapping(map));
+        match value {
+            Value::Mapping(map) => {
+                deep_merge(&mut self.map, map);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Set one dotted key (`l3-rewrite.ttl-value`), highest priority.
     pub fn set(&mut self, key: &str, value: Value) {
         set_path(&mut self.map, key, value);
@@ -1124,6 +1152,304 @@ pub fn from_file(path: &Path) -> Result<Config, ConfigError> {
 /// final dot, including for hidden files such as `.yaml`.
 fn file_extension(name: &str) -> Option<&str> {
     name.rfind('.').map(|index| &name[index + 1..])
+}
+
+// ---------------------------------------------------------------------------
+// Dotenv (Viper's gotenv.StrictParse codec)
+// ---------------------------------------------------------------------------
+
+/// Parse a `.env` document the way Viper's `dotenv` decoder does
+/// (`gotenv.StrictParse`): every non-empty, non-comment line must match
+/// `KEY=VALUE` (or `KEY: VALUE`), keys are `[\w.]+` (so hyphens are rejected),
+/// `export ` is optional, quotes and `${VAR}` expansion follow gotenv, and
+/// malformed lines are an error instead of being skipped.
+fn parse_dotenv(contents: &str) -> Result<Vec<(String, String)>, String> {
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let lines = split_dotenv_lines(contents);
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut lookup: HashMap<String, String> = HashMap::new();
+
+    let mut index = 0;
+    while index < lines.len() {
+        let mut line = lines[index].trim().to_string();
+        index += 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        // gotenv joins subsequent physical lines until the opening quote is
+        // closed; a still-open quote at EOF is a hard error.
+        let mut quote = dotenv_open_quote(&line);
+        while let Some(open) = quote {
+            if index >= lines.len() {
+                return Err("missing quotes".to_string());
+            }
+            line.push('\n');
+            line.push_str(lines[index]);
+            index += 1;
+            if dotenv_line_closes_quote(lines[index - 1], open) {
+                quote = None;
+            }
+        }
+
+        let (key, value) = parse_dotenv_line(&line, &lookup)?;
+        if let Some(entry) = entries.iter_mut().find(|(existing, _)| *existing == key) {
+            entry.1 = value.clone();
+        } else {
+            entries.push((key.clone(), value.clone()));
+        }
+        lookup.insert(key, value);
+    }
+
+    Ok(entries)
+}
+
+/// Split on CR, LF or CRLF, like gotenv's custom `bufio.Scanner` split.
+fn split_dotenv_lines(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' || bytes[index] == b'\n' {
+            lines.push(&text[start..index]);
+            if bytes[index] == b'\r' && index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                index += 1;
+            }
+            start = index + 1;
+        }
+        index += 1;
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
+/// Detects an opening quote that is missing its closing quote on this line.
+/// The delimiter and quote scan mirror gotenv's pre-parse logic.
+fn dotenv_open_quote(line: &str) -> Option<char> {
+    let index = line.find('=').or_else(|| line.find(':'))?;
+    if index == 0 || index + 1 >= line.len() {
+        return None;
+    }
+    let value = line[index + 1..].trim();
+    let quote = value.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = value[quote.len_utf8()..].trim();
+    if dotenv_contains_unescaped_quote(rest, quote) {
+        None
+    } else {
+        Some(quote)
+    }
+}
+
+fn dotenv_line_closes_quote(line: &str, quote: char) -> bool {
+    let trimmed = line.trim_end();
+    dotenv_contains_unescaped_quote(trimmed, quote)
+}
+
+fn dotenv_contains_unescaped_quote(text: &str, quote: char) -> bool {
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the byte index of the closing quote when the value starts with one
+/// and only whitespace or a `#` comment follows it.
+fn find_dotenv_closing_quote(value: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (index, ch) in value.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            let suffix = value[index + ch.len_utf8()..].trim();
+            if suffix.is_empty() || suffix.starts_with('#') {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+fn parse_dotenv_line(
+    line: &str,
+    lookup: &HashMap<String, String>,
+) -> Result<(String, String), String> {
+    let original = line.trim();
+    let mut rest = original;
+    if let Some(after) = rest.strip_prefix("export") {
+        if after.starts_with(char::is_whitespace) {
+            rest = after.trim_start();
+        }
+    }
+
+    let key_end = rest
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'))
+        .unwrap_or(rest.len());
+    if key_end == 0 {
+        return Err(dotenv_format_error(original));
+    }
+    let key = rest[..key_end].to_string();
+    rest = &rest[key_end..];
+
+    let after_separator = if let Some(after) = rest.trim_start().strip_prefix('=') {
+        after.trim_start()
+    } else if let Some(after) = rest.trim_start().strip_prefix(':') {
+        if !after.starts_with(char::is_whitespace) {
+            return Err(dotenv_format_error(original));
+        }
+        after.trim_start()
+    } else {
+        return Err(dotenv_format_error(original));
+    };
+
+    let raw = after_separator.trim_end();
+    let (value, double_quoted, single_quoted) = match raw.chars().next() {
+        Some(quote @ ('"' | '\'')) => match find_dotenv_closing_quote(raw, quote) {
+            Some(close) => (
+                raw[quote.len_utf8()..close].to_string(),
+                quote == '"',
+                quote == '\'',
+            ),
+            None => unquoted_dotenv_value(raw),
+        },
+        _ => unquoted_dotenv_value(raw),
+    };
+
+    let value = if double_quoted {
+        let value = value.replace("\\n", "\n").replace("\\r", "\r");
+        dotenv_unescape_except_dollar(&value)
+    } else {
+        value
+    };
+    let value = if single_quoted {
+        value
+    } else {
+        expand_dotenv_vars(&value, lookup)
+    };
+
+    Ok((key, value))
+}
+
+/// The unquoted regex alternative (`[^#\n]+`) followed by gotenv's
+/// `strings.TrimSpace`; a fully quoted value is still unquoted here only when
+/// the strict quoted branch did not apply.
+fn unquoted_dotenv_value(raw: &str) -> (String, bool, bool) {
+    let value = raw.split('#').next().unwrap_or("").trim().to_string();
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        (value[1..value.len() - 1].to_string(), true, false)
+    } else if bytes.len() >= 2 && bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
+        (value[1..value.len() - 1].to_string(), false, true)
+    } else {
+        (value, false, false)
+    }
+}
+
+fn dotenv_format_error(line: &str) -> String {
+    format!("line `{line}` doesn't match format")
+}
+
+/// gotenv unescapes every `\X` except `\$` (which is left for the variable
+/// expansion pass) after handling the `\n`/`\r` escapes.
+fn dotenv_unescape_except_dollar(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\\' && index + 1 < chars.len() && chars[index + 1] != '$' {
+            out.push(chars[index + 1]);
+            index += 2;
+        } else {
+            out.push(chars[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// gotenv's `variablePattern` expansion. Unescaped variables are looked up in
+/// the process environment first, then in values parsed earlier in the file;
+/// `\$` escapes an expansion. Single-quoted values skip this pass entirely.
+fn expand_dotenv_vars(value: &str, lookup: &HashMap<String, String>) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\\' && index + 1 < chars.len() && chars[index + 1] == '$' {
+            let (_, end) = dotenv_variable_match(&chars, index + 1);
+            out.extend(&chars[index + 1..end]);
+            index = end;
+            continue;
+        }
+        if chars[index] == '$' {
+            let (name, end) = dotenv_variable_match(&chars, index);
+            match name {
+                Some(name) => {
+                    let replacement = std::env::var(&name)
+                        .ok()
+                        .or_else(|| lookup.get(&name).cloned())
+                        .unwrap_or_default();
+                    out.push_str(&replacement);
+                }
+                None => out.extend(&chars[index..end]),
+            }
+            index = end;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+/// Matches gotenv's `(\\)?(\$)(\{?([A-Z0-9_]+)?\}?)` suffix starting at `$`.
+/// Returns the optional variable name and the exclusive end index.
+fn dotenv_variable_match(chars: &[char], dollar: usize) -> (Option<String>, usize) {
+    let mut index = dollar + 1;
+    let mut braced = false;
+    if index < chars.len() && chars[index] == '{' {
+        braced = true;
+        index += 1;
+    }
+    let name_start = index;
+    while index < chars.len()
+        && (chars[index].is_ascii_uppercase()
+            || chars[index].is_ascii_digit()
+            || chars[index] == '_')
+    {
+        index += 1;
+    }
+    let name = if index > name_start {
+        Some(chars[name_start..index].iter().collect())
+    } else {
+        None
+    };
+    if braced && index < chars.len() && chars[index] == '}' {
+        index += 1;
+    }
+    (name, index)
 }
 
 /// Recursively lowercase mapping keys (Viper `insensitiviseMap`) and expand
@@ -1177,18 +1503,38 @@ fn insert_dotted(map: &mut Mapping, parts: &[String], value: Value) {
     };
     let mut current = map;
     for part in parents {
-        let key = Value::String(part.clone());
-        if !current.contains_key(&key) {
-            current.insert(key.clone(), Value::Mapping(Mapping::new()));
-        }
-        current = match current.get_mut(&key) {
-            Some(Value::Mapping(next)) => next,
-            // Viper ignores dotted paths that run through a non-map value
-            // (for example `desync: null` + `desync.reorder: true`).
-            _ => return,
+        let Some(next) = child_mapping(current, part) else {
+            // Viper ignores dotted paths that run through a non-map scalar.
+            // A null parent is treated as an empty mapping so an explicitly
+            // blank section (`desync:`) does not discard the dotted value.
+            return;
         };
+        current = next;
     }
     current.insert(Value::String(last.clone()), value);
+}
+
+/// Returns the nested mapping for `part`, creating it when absent. An explicit
+/// YAML `null` section is replaced by an empty mapping and then descended into;
+/// a non-null scalar still blocks the path (Go's Viper cannot traverse it).
+///
+/// Go's `viper.Unmarshal` builds `AllSettings` from an unordered key list, so
+/// with a null parent it applies or drops nested env/flag values
+/// nondeterministically. Applying them is deterministic and follows Viper's
+/// documented precedence (config file < environment < flags).
+fn child_mapping<'a>(current: &'a mut Mapping, part: &str) -> Option<&'a mut Mapping> {
+    let key = Value::String(part.to_string());
+    if !current.contains_key(&key) {
+        current.insert(key.clone(), Value::Mapping(Mapping::new()));
+    }
+    let value = current.get_mut(&key)?;
+    if value.is_null() {
+        *value = Value::Mapping(Mapping::new());
+    }
+    match value {
+        Value::Mapping(next) => Some(next),
+        _ => None,
+    }
 }
 
 fn deep_merge(base: &mut Mapping, over: Mapping) {
@@ -1207,20 +1553,13 @@ fn deep_merge(base: &mut Mapping, over: Mapping) {
 fn set_path(map: &mut Mapping, path: &str, value: Value) {
     let parts: Vec<&str> = path.split('.').collect();
     let mut current = map;
-    for (index, part) in parts.iter().enumerate() {
-        let key = Value::String((*part).to_string());
-        if index + 1 == parts.len() {
-            current.insert(key, value);
+    for part in &parts[..parts.len() - 1] {
+        let Some(next) = child_mapping(current, part) else {
             return;
-        }
-        if !current.contains_key(&key) {
-            current.insert(key.clone(), Value::Mapping(Mapping::new()));
-        }
-        current = match current.get_mut(&key) {
-            Some(Value::Mapping(next)) => next,
-            _ => return,
         };
+        current = next;
     }
+    current.insert(Value::String(parts[parts.len() - 1].to_string()), value);
 }
 
 // ---------------------------------------------------------------------------
@@ -1404,7 +1743,10 @@ fn go_float_to_u64(value: f64) -> u64 {
 /// `0x`/`0b`/`0o` prefix or a leading zero (legacy octal), and `_` separators
 /// are accepted between digits. Whitespace is not trimmed, and `+`/`-` are
 /// accepted for the signed variant.
-fn go_parse_int(text: &str, bits: u32) -> Option<i64> {
+///
+/// Public so the CLI can apply pflag's base-0 parsing to numeric flags while
+/// the YAML numeric path continues to use it through the weak decoders.
+pub fn go_parse_int(text: &str, bits: u32) -> Option<i64> {
     let (negative, base, digits, explicit_prefix) = split_go_number(text, true)?;
     let magnitude = parse_go_digits(digits, base, explicit_prefix)?;
     let limit: u128 = if negative {
@@ -1425,7 +1767,7 @@ fn go_parse_int(text: &str, bits: u32) -> Option<i64> {
 
 /// Go `strconv.ParseUint(text, 0, bits)`: like [`go_parse_int`] but a sign is
 /// rejected and the result must fit the requested bit width.
-fn go_parse_uint(text: &str, bits: u32) -> Option<u64> {
+pub fn go_parse_uint(text: &str, bits: u32) -> Option<u64> {
     let (_, base, digits, explicit_prefix) = split_go_number(text, false)?;
     let magnitude = parse_go_digits(digits, base, explicit_prefix)?;
     let limit: u128 = if bits >= 64 {

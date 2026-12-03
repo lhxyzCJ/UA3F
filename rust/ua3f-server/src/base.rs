@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf};
 use tokio::net::TcpStream;
@@ -425,21 +425,46 @@ async fn race_client_prelude(
     }
 }
 
+/// Maximum time a rule action waits for room in a full writer queue before
+/// reporting `WouldBlock`. A slow client is normal; truncating the response is
+/// not, so wait generously while the writer task drains the socket.
+const WRITE_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// `ConnWriter` adapter that pushes bytes into the ordered writer channel.
 struct ChannelWriter(mpsc::Sender<Msg>);
 
 impl ConnWriter for ChannelWriter {
     fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        self.0
-            .try_send(Msg::Data(bytes.to_vec()))
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    io::Error::new(io::ErrorKind::WouldBlock, "connection writer is full")
+        let deadline = Instant::now() + WRITE_QUEUE_TIMEOUT;
+        let mut backoff = Duration::from_micros(100);
+        let mut message = Msg::Data(bytes.to_vec());
+        loop {
+            match self.0.try_send(message) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "connection writer is full",
+                        ));
+                    }
+                    // Retry with a short, capped backoff. `write` stays
+                    // synchronous; on a multi-thread runtime the redirect
+                    // action runs via `block_in_place`, leaving the writer
+                    // task free to drain the queue.
+                    std::thread::sleep(backoff.min(deadline - now));
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                    message = returned;
                 }
-                mpsc::error::TrySendError::Closed(_) => {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "connection writer is closed")
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "connection writer is closed",
+                    ));
                 }
-            })
+            }
+        }
     }
 }
 
@@ -1250,9 +1275,12 @@ impl BaseServer {
         self.record_connection(protocol, link);
         link.done_sniff();
 
-        // Streaming is only safe when no body rule can mutate this direction:
-        // otherwise the body has to be materialised before the rules run.
-        let stream_bodies = !self.has_body_rules(Direction::Request);
+        // Streaming is only safe when no body rule can mutate this direction
+        // and no redirect rule may consume the body: a cross-host
+        // `REDIRECT-HEADER` forwards `metadata.request.body`, so the body has
+        // to be materialised before the rewrite.
+        let stream_bodies = !self.has_body_rules(Direction::Request)
+            && self.rewriter.redirect_rules().is_empty();
 
         loop {
             let fast = sniff_required(reader, sniff::sniff_http_fast).await;
@@ -1605,16 +1633,40 @@ fn rewriter_has_body_rules(rewriter: &Arc<dyn Rewriter>, direction: Direction) -
     })
 }
 
-/// Locks the shared metadata, applies the request rewrite and releases the
-/// guard before returning (the guard must never cross an await point).
+/// Applies the request rewrite. When redirect rules exist, the rewrite runs
+/// on a scratch copy so the shared metadata mutex is not held across the
+/// synchronous (blocking) cross-host redirect client.
+///
+/// The real metadata already carries the current request, so the concurrent
+/// response task still sees the correct method (for HEAD handling) while the
+/// rules run. Only the request is merged back; request-direction actions do
+/// not mutate the response.
 fn rewrite_request_into(
     rewriter: &Arc<dyn Rewriter>,
     metadata: &Mutex<Metadata>,
     request: HttpRequest,
 ) -> RewriteDecision {
-    let mut metadata = metadata.lock().unwrap_or_else(|error| error.into_inner());
-    metadata.update_request(request);
-    rewriter.rewrite_request(&mut metadata)
+    // Without redirect rules the rewrite cannot block, so keep the original
+    // in-place path and avoid the scratch copy.
+    if rewriter.redirect_rules().is_empty() {
+        let mut metadata = metadata.lock().unwrap_or_else(|error| error.into_inner());
+        metadata.update_request(request);
+        return rewriter.rewrite_request(&mut metadata);
+    }
+
+    let mut scratch = Metadata::new();
+    {
+        let mut metadata = metadata.lock().unwrap_or_else(|error| error.into_inner());
+        metadata.update_request(request);
+        scratch.conn_link = metadata.conn_link.clone();
+        scratch.request = metadata.request.clone();
+    }
+    let decision = rewriter.rewrite_request(&mut scratch);
+    if let Some(request) = scratch.request {
+        let mut metadata = metadata.lock().unwrap_or_else(|error| error.into_inner());
+        metadata.update_request(request);
+    }
+    decision
 }
 
 /// Locks the shared metadata, applies the response rewrite and releases the

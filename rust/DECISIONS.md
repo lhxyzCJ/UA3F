@@ -203,14 +203,29 @@ place. `Metadata.packet` is therefore `Option<Box<Packet>>` (not
 `Arc<Packet>`), so `PacketRewriter` can mutate `packet.payload` and then let
 the server serialize the packet back to netfilter.
 
-## A15. Cross-host `REDIRECT-HEADER` is deferred
+## A15. Cross-host `REDIRECT-HEADER` is implemented
 
-`redirect.Header` either rewrites `Request.URL` in place (same host) or, for a
-different host, builds a new request marked with `SO_MARK 0xc9` and writes the
-response back. The same-host path is ported; the cross-host path needs the
-server's socket/mark plumbing and returns `RedirectError::CrossHost` until the
-server layer exists. The URL-only `REDIRECT-302`/`REDIRECT-307` responses are
-fully ported.
+`redirect.Header` either rewrites `Request.URL` in place (same host) or builds a
+new request and relays the upstream response through `ConnLink::write_l`, like
+Go. Both paths are ported:
+
+* the cross-host client is a per-request `ureq` agent with `SO_MARK 0xc9`, no
+  environment proxy, Go's default User-Agent, 10 redirects, and request
+  framing (`Content-Length`/chunked/`Content-Length: 0`) preserved;
+* gzip is added only when the client did not supply `Accept-Encoding` and the
+  method is not HEAD/Range, matching Go's transport; client-supplied encodings
+  are relayed untouched;
+* response bodies stream to the client, and the blocking exchange runs under
+  `block_in_place` on a multi-thread runtime so it does not stall the Tokio
+  workers;
+* the writer retries a full `ConnLink` queue with backoff instead of silently
+  truncating the response;
+* same-host detection compares Go's raw `URL.Host` spelling without userinfo
+  or IDNA normalization.
+
+Known limitation: `ureq`'s `http::Response` discards the upstream reason
+phrase, so a custom reason phrase is replaced with the canonical one (E1c).
+The URL-only `REDIRECT-302`/`REDIRECT-307` responses are fully ported.
 
 ## A16. pprof routes answer 501
 
@@ -395,3 +410,87 @@ Known limitations: loading requires `CAP_BPF`/`CAP_NET_ADMIN` (or root), as in
 Go; TCX filter ordering uses aya defaults (the Go code also uses default
 ordering); the netlink fallback attaches with `ETH_P_ALL` because aya does not
 expose the protocol field (the programs ignore non-IPv4 traffic).
+
+## A23. Second review round: streaming, redirects and remaining deviations
+
+A second module-by-module audit (reports under `/tmp/ua3f-audit/round2-*.md`)
+re-checked every first-round fix and found the remaining items below. All
+functional findings were fixed; the deviations that remain are deliberate or
+library-limited.
+
+**Now implemented**
+
+* HTTP request/response bodies are streamed whenever no body rule (and, for
+  requests, no redirect rule) needs the bytes: `Content-Length`, raw chunked
+  framing with trailers, and close-delimited bodies are copied with
+  backpressure. SSE/long-poll responses reach the client before upstream EOF;
+  bodies over 64 MiB stream instead of failing.
+* Buffered bodies (body rules, cross-host redirects, auto-gzip responses) keep
+  the 64 MiB defensive cap and abort before allocating past it.
+* `Expect: 100-continue` is answered only after Reject/Drop/Redirect checks and
+  only for HTTP/1.1 requests with a framed body; a rejected request never gets
+  an interim response. Rust answers the client itself and removes `Expect`
+  before forwarding (Go forwards the header and relies on the origin/transport
+  handshake) — the observable request/response body flow matches, the
+  header-level interleaving is intentionally simpler.
+* API connections now have Go's 5 s header-read, 10 s whole-request and 60 s
+  idle deadlines via a `TimeoutIo` wrapper around hyper; the 30 s handler
+  timeout and `/logs` deadlines remain. `/logs` uses gorilla's two-header
+  token-list upgrade predicate.
+* All Go `net.Listen` equivalents (API, SOCKS5 CONNECT/BIND, TPROXY,
+  REDIRECT) use the host `somaxconn` backlog.
+* TC interface selection merges `/proc/net/route` with
+  `ip -4 route show table all`, so policy-routed/multi-WAN default routes are
+  eligible. If `ip` is unavailable the main-table behavior remains.
+* Classic TC filters use Go's `priority = handle = 1 + index`; sockmap falls
+  back to raw `BPF_PROG_ATTACH` when `BPF_LINK_CREATE` fails.
+* IPv6 Hop-by-Hop packets retain the extension header and serialize it the way
+  gopacket does (`NextHeader = 0`, extension included in the payload length,
+  HBH next-header rewritten to TCP), including jumbogram lengths.
+* `/rules*` reports the configured regex source rather than the internal
+  `$`/`\Z` translation, matching `regexp2.Regexp.String()`.
+* Rule JSON accepts Viper/`encoding/json` spellings, null fields, top-level
+  null and empty sections; numeric CLI flags use pflag's base-0 parsing and
+  enforce `uint32`/`uint8` widths; `.env`/`.dotenv` files and the `completion`
+  subcommand are supported; root flags conflict with subcommands like Cobra.
+
+**Deliberate/accepted deviations**
+
+* **pprof** (`A16`): index/profile/trace answer 501; `cmdline` and `symbol`
+  are minimal. Go runtime profiles have no faithful Rust equivalent.
+* **Regex dialect**: constructs that fancy-regex would silently interpret
+  differently from regexp2 are rejected with a clear error (`\0`, `\cX`,
+  class subtraction, conditionals, balancing groups, POSIX classes, …).
+  .NET Unicode case folding still differs (A4); an ignored differential test
+  records the five known cases.
+* **MitM**: certificate/client-handshake failures replay the ClientHello and
+  raw-forward. An upstream **server**-handshake failure closes the connection
+  because tokio-rustls has already consumed the stream. In Global mode a
+  server-first protocol abandons interception and forwards both directions
+  raw, rather than also running `ProcessLR` (the safe subset of F12).
+* **Drop actions** consume the buffered/discarded message body instead of
+  leaving leftover bytes for the next sniff (Go's behavior is arguably a bug;
+  Rust keeps the stream aligned).
+* **Plain HTTP proxy** (`F17`): no `ProxyFromEnvironment`, connection pool,
+  HTTP/2 ALPN or 101 Upgrade relay in the buffered absolute-form path. CONNECT
+  and the marked redirect client are unaffected.
+* **Cross-host redirect** loses a custom upstream reason phrase (`ureq` drops
+  it) and punycodes Unicode Host spellings (Go preserves the raw spelling for
+  the Host header, while both dial the same IDN host).
+* **TC**: classic attach keeps `ETH_P_ALL` because aya hardcodes the protocol
+  field; TCX is attempted on kernels >= 6.6 rather than unconditionally.
+  eBPF loading needs CAP_BPF/CAP_NET_ADMIN, as in Go.
+* **Desync nft table**: setup/cleanup use `inet UA3F_DESYNC`, matching Go. The
+  generic `Firewall::table()` accessor still reports the default `UA3F`
+  because desync binds its own `Nft` table; runtime behavior is unaffected.
+* **API edges**: JSON bodies omit Go's trailing newline; `/config` keeps
+  accepted key-order/serialization differences; the log header's Go version
+  fallback is a build-time constant.
+* **Config edges**: Go's Viper result for an explicit empty YAML section is
+  nondeterministic (its `AllSettings` map order); Rust deterministically
+  applies env/flag/dotted overrides. YAML timestamps stay strings where Go
+  decodes `time.Time` and rejects the type.
+* **Daemon**: command availability mirrors `exec.LookPath` but uses
+  `access(2)` (real IDs) rather than Go's effective-ID `eaccess` behavior.
+* `Frame` does not retain IPv6 extension headers; no production caller
+  serializes a modified frame.

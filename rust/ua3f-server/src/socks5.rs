@@ -6,7 +6,7 @@
 //! [`BaseServer::serve_conn_link`]; UDP traffic is relayed directly.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ use ua3f_netfilter::bpf::Sockmap;
 use ua3f_rewrite::rewrite::new_rewriter;
 
 use crate::base::{self, BaseServer};
+use crate::tproxy::listen_backlog;
 
 const VERSION: u8 = 0x05;
 const METHOD_NO_AUTH: u8 = 0x00;
@@ -319,11 +320,37 @@ impl Socks5Server {
     }
 }
 
+/// `net.Listen("tcp", addr)` parity: `SO_REUSEADDR` plus the host
+/// `somaxconn` backlog. std's `TcpListener::bind` would use 128.
+fn bind_socks5_listener(addr: &str) -> io::Result<std::net::TcpListener> {
+    let mut addresses = addr.to_socket_addrs()?;
+    let address = addresses.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no socket address for {addr}"),
+        )
+    })?;
+    let domain = if address.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    if address.is_ipv6() && address.ip().is_unspecified() {
+        let _ = socket.set_only_v6(false);
+    }
+    socket.bind(&address.into())?;
+    socket.listen(listen_backlog())?;
+    socket.set_nonblocking(true)?;
+    Ok(std::net::TcpListener::from(socket))
+}
+
 impl Server for Socks5Server {
     fn start(&mut self) -> Result<(), ServerError> {
         if self.listener.is_none() {
             let addr = format!("{}:{}", self.base.cfg.bind_address, self.base.cfg.port);
-            let listener = std::net::TcpListener::bind(&addr)
+            let listener = bind_socks5_listener(&addr)
                 .map_err(|error| ServerError::Message(format!("net.Listen: {error}")))?;
             self.start_with_listener(listener)?;
         } else {
@@ -638,13 +665,27 @@ fn bind_dual_stack_tcp() -> io::Result<std::net::TcpListener> {
     if let Ok(socket) = socket {
         if socket.set_only_v6(false).is_ok() {
             let address: std::net::SocketAddr = "[::]:0".parse().expect("IPv6 unspecified");
-            if socket.bind(&address.into()).is_ok() && socket.listen(1024).is_ok() {
+            let backlog = listen_backlog();
+            if socket.set_reuse_address(true).is_ok()
+                && socket.bind(&address.into()).is_ok()
+                && socket.listen(backlog).is_ok()
+            {
                 socket.set_nonblocking(true)?;
                 return Ok(std::net::TcpListener::from(socket));
             }
         }
     }
-    std::net::TcpListener::bind(("0.0.0.0", 0))
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    let address: std::net::SocketAddr = "0.0.0.0:0".parse().expect("IPv4 unspecified");
+    socket.bind(&address.into())?;
+    socket.listen(listen_backlog())?;
+    socket.set_nonblocking(true)?;
+    Ok(std::net::TcpListener::from(socket))
 }
 
 /// `listener.AcceptTCP` in `handleBind`: the Go server closes the listener
@@ -834,6 +875,15 @@ fn build_udp_datagram(source: &Address, data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_listeners_use_the_somaxconn_backlog_policy() {
+        let listener = bind_socks5_listener("127.0.0.1:0").expect("bind socks5 listener");
+        assert!(listener.local_addr().expect("addr").port() > 0);
+        let bind_listener = bind_dual_stack_tcp().expect("bind BIND listener");
+        assert!(bind_listener.local_addr().expect("addr").port() > 0);
+        assert!(listen_backlog() > 0);
+    }
 
     #[test]
     fn parses_standard_udp_datagram() {

@@ -200,6 +200,19 @@ fn url_regex_matches_the_full_url_case_sensitively() {
 }
 
 #[test]
+fn regex_matchers_report_the_configured_pattern_in_json() {
+    // Go's regexp2.String() returns the configured pattern. HEADER-REGEX is
+    // compiled with `(?i)` and reports that prefix; URL-REGEX is not.
+    let rule = make_rule("HEADER-REGEX", "User-Agent", "^/old$");
+    let matcher = HeaderRegex::new(&rule, None, ActionTarget::Header).unwrap();
+    assert_eq!(matcher.to_json()["regex"], "(?i)^/old$");
+
+    let rule = make_rule("URL-REGEX", "", "^/old$");
+    let matcher = UrlRegex::new(&rule, None, ActionTarget::Header).unwrap();
+    assert_eq!(matcher.to_json()["url_regex"], "^/old$");
+}
+
+#[test]
 fn final_matches_everything() {
     let rule = make_rule("FINAL", "", "");
     let matcher = Final::new(&rule, None, ActionTarget::Header).unwrap();
