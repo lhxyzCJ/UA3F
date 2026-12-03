@@ -9,7 +9,7 @@
 //! [`BaseServer::serve_conn_link`] (dials marked via `base.Connect`).
 
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -47,6 +47,7 @@ use ua3f_netfilter::bpf::Sockmap;
 use ua3f_rewrite::rewrite::new_rewriter;
 
 use crate::base::{self, BaseServer};
+use crate::tproxy::listen_backlog;
 
 /// `base.SO_MARK` (the socket mark the Go server uses for its own dials).
 pub const SO_MARK: i32 = 0xc9;
@@ -280,10 +281,36 @@ impl HttpServer {
 
     fn bind(&mut self) -> Result<TcpListener, ServerError> {
         let addr = format!("{}:{}", self.base.cfg.bind_address, self.base.cfg.port);
-        let listener = TcpListener::bind(&addr)
-            .map_err(|error| ServerError::Message(format!("lc.Listen: {error}")))?;
-        listener.set_nonblocking(true)?;
-        Ok(listener)
+        let bind = || -> io::Result<TcpListener> {
+            // Go's `net.Listen` sets SO_REUSEADDR and uses the kernel-derived
+            // `somaxconn` backlog; std's `TcpListener::bind` would hardcode 128.
+            let mut addresses = addr.to_socket_addrs()?;
+            let address = addresses.next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("no socket address for {addr}"),
+                )
+            })?;
+            let domain = if address.is_ipv4() {
+                socket2::Domain::IPV4
+            } else {
+                socket2::Domain::IPV6
+            };
+            let socket = socket2::Socket::new(
+                domain,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )?;
+            socket.set_reuse_address(true)?;
+            if address.is_ipv6() && address.ip().is_unspecified() {
+                let _ = socket.set_only_v6(false);
+            }
+            socket.bind(&address.into())?;
+            socket.listen(listen_backlog())?;
+            socket.set_nonblocking(true)?;
+            Ok(TcpListener::from(socket))
+        };
+        bind().map_err(|error| ServerError::Message(format!("lc.Listen: {error}")))
     }
 
     fn start_with_listener(&mut self, listener: TcpListener) -> Result<(), ServerError> {
@@ -1087,11 +1114,19 @@ impl HttpServerInner {
             let body = match response_plan.read_buffered(&mut dest_reader).await {
                 Ok(body) => body,
                 Err(error) => {
-                    // An unread/malformed upstream body cannot be forwarded
-                    // safely; answer like the old buffered path (empty 200)
-                    // and close the client connection.
+                    // The upstream response head was accepted but its body
+                    // cannot be forwarded (malformed framing or the 64 MiB
+                    // cap); report a gateway failure and close.
                     log::warn!("http.ReadResponse body error={error}");
-                    write_empty_ok(writer, client_version, true).await;
+                    write_error(
+                        writer,
+                        client_version,
+                        is_head,
+                        StatusCode::BAD_GATEWAY,
+                        "Bad Gateway",
+                        true,
+                    )
+                    .await;
                     self.base
                         .recorder
                         .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
@@ -1105,12 +1140,22 @@ impl HttpServerInner {
             response.close_delimited = body.close_delimited;
             if let Err(error) = prepare_upstream_response(&mut response, auto_gzip, client_version)
             {
+                // Preparing the buffered body failed (e.g. corrupt gzip):
+                // the upstream response cannot be delivered as success.
                 log::warn!("http.DefaultTransport response error={error}");
-                write_empty_ok(writer, client_version, !keep_alive).await;
+                write_error(
+                    writer,
+                    client_version,
+                    is_head,
+                    StatusCode::BAD_GATEWAY,
+                    "Bad Gateway",
+                    true,
+                )
+                .await;
                 self.base
                     .recorder
                     .remove_record(ua3f_core::statistics::RemoveRecord::Connection(record));
-                return keep_alive;
+                return false;
             }
             normalize_proxy_response(&mut response, client_version);
             metadata.update_response(response);

@@ -771,6 +771,51 @@ async fn http_proxy_auto_gzip_decompresses_the_upstream_body() {
 }
 
 #[tokio::test]
+async fn buffered_response_body_failure_returns_bad_gateway() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let upstream_port = upstream.local_addr().expect("addr").port();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream.accept().await.expect("accept");
+        let mut buffer = [0u8; 4096];
+        let _ = stream.read(&mut buffer).await.expect("read request");
+        // One byte over the 64 MiB buffered-body cap; the cap is checked from
+        // the head, so no such body needs to be sent or allocated.
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 67108865\r\n\r\n",
+            )
+            .await
+            .expect("write response head");
+    });
+
+    let port = free_port();
+    let mut server = start_server(base_config(port));
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let request = format!(
+        "GET http://127.0.0.1:{upstream_port}/gzip HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let response = read_to_eof(&mut client).await;
+    let text = String::from_utf8_lossy(&response).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+        "response: {text:?}"
+    );
+    assert!(
+        text.to_lowercase().contains("\r\nconnection: close\r\n"),
+        "response: {text:?}"
+    );
+    assert!(text.ends_with("Bad Gateway\n"), "response: {text:?}");
+    server.close().expect("close");
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
 async fn http_proxy_expect_continue_waits_for_acceptance_then_forwards_body() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
     let upstream_port = upstream.local_addr().expect("addr").port();
