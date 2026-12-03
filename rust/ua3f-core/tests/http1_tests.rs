@@ -897,7 +897,10 @@ async fn trailer_block_between_4_kib_and_16_kib_is_accepted() {
     }
     raw.extend_from_slice(b"\r\n");
     let mut reader = Http1Reader::new(BytesReader::new(&raw));
-    let request = read_request(&mut reader).await.expect("trailer block");
+    let request = read_request(&mut reader)
+        .await
+        .expect("trailer block")
+        .expect("request");
     assert!(request.body.is_some());
     assert!(reader.buffered().is_empty());
 }
