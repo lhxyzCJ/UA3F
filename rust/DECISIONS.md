@@ -532,7 +532,8 @@ the differences below remain deliberate or library-limited.
   redirects keep `Authorization`.
 * `/logs` forwarding is asynchronous and no longer consumes Tokio blocking
   threads; failed helper/desync restarts retain their handle; API setters await
-  the shared locks; the API listener tries every resolved address.
+  the shared locks; the API listener selects the first IPv4 address like Go's
+  `ListenConfig`.
 * Log directories use mode 0755 and empty `HOME` is ignored; ipset < 6 is
   rejected and a failed nft stdin write reaps the child.
 
@@ -558,3 +559,7 @@ the differences below remain deliberate or library-limited.
   first address can delay a redirect longer.
 * **Old ipset**: versions below 6 are reported as unavailable rather than with
   Go's dedicated `ErrVersionNotSupported` error; setup still fails fast.
+* **Insecure-skip-verify algorithms**: the ring/webpki verifier cannot check
+  P-521 ECDSA or RSA keys outside 2048-8192 bits, so some handshakes that Go's
+  `InsecureSkipVerify` accepts are rejected here. Chain and hostname checks
+  remain disabled as intended.

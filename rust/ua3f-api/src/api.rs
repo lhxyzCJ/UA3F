@@ -338,22 +338,26 @@ fn listen_backlog_from(path: &str) -> i32 {
 }
 
 /// Binds like `net.Listen("tcp", addr)`: `SO_REUSEADDR` plus the host
-/// `somaxconn` backlog, not the std/mio default of 128. Every resolved
-/// address is tried until one binds and listens; the last error wins.
+/// `somaxconn` backlog, not the std/mio default of 128.
 fn bind_listener_sync(addr: &str) -> io::Result<std::net::TcpListener> {
-    let mut last_error: Option<io::Error> = None;
-    for address in addr.to_socket_addrs()? {
-        match bind_address_sync(address) {
-            Ok(listener) => return Ok(listener),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(last_error.unwrap_or_else(|| {
+    let mut addresses = addr.to_socket_addrs()?;
+    let first = addresses.next().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("no socket address for {addr}"),
         )
-    }))
+    })?;
+    // Go's `ListenConfig.Listen` uses `addrs.first(isIPv4)`: prefer an IPv4
+    // address, otherwise use the first resolved address. It binds only that
+    // one and does not retry the others on failure.
+    let address = if first.is_ipv4() {
+        first
+    } else {
+        addresses
+            .find(|candidate| candidate.is_ipv4())
+            .unwrap_or(first)
+    };
+    bind_address_sync(address)
 }
 
 fn bind_address_sync(address: SocketAddr) -> io::Result<std::net::TcpListener> {
