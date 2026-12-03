@@ -6,13 +6,19 @@
 //! dependencies).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Linux log directory (mirrors `determineLogDir`).
 pub const LINUX_LOG_DIR: &str = "/var/log/ua3f";
 /// Main log file name.
 pub const LOG_FILE_NAME: &str = "ua3f.log";
+
+/// Home-directory variable Go's `os.UserHomeDir` reads on this platform.
+#[cfg(windows)]
+const HOME_ENV: &str = "USERPROFILE";
+#[cfg(not(windows))]
+const HOME_ENV: &str = "HOME";
 
 static LOG_DIR: OnceLock<String> = OnceLock::new();
 
@@ -23,8 +29,11 @@ pub fn get_log_dir() -> &'static str {
 
 /// Candidate directories in the same order as Go's `determineLogDir`:
 ///
-/// * Linux: `/var/log/ua3f` first, then `$HOME/.ua3f`;
-/// * every other OS: `$HOME/.ua3f` only.
+/// * Linux: `/var/log/ua3f` first, then the home directory's `.ua3f`;
+/// * every other OS: the home directory's `.ua3f` only.
+///
+/// The home directory uses `$HOME` (`%USERPROFILE%` on Windows) like Go's
+/// `os.UserHomeDir`; an unset or empty variable is treated as no home.
 ///
 /// The first writable candidate wins; if none work the temp directory is used.
 fn preferred_log_dirs(is_linux: bool, home: Option<PathBuf>) -> Vec<PathBuf> {
@@ -39,16 +48,36 @@ fn preferred_log_dirs(is_linux: bool, home: Option<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn determine_log_dir() -> String {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // Go's `os.UserHomeDir` treats an empty variable as unset.
+    let home = std::env::var_os(HOME_ENV)
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
     let candidates = preferred_log_dirs(cfg!(target_os = "linux"), home);
     choose_log_dir(candidates, std::env::temp_dir().join("ua3f"))
+}
+
+/// Go `os.MkdirAll(dir, 0755)`: create missing directories with mode 0755
+/// (before umask); pre-existing directories are left untouched.
+fn mkdir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
 }
 
 /// Returns the first candidate that can be created and written to, or creates
 /// and returns the fallback directory (Go's temp-directory fallback).
 fn choose_log_dir(candidates: Vec<PathBuf>, fallback: PathBuf) -> String {
     for dir in candidates {
-        if fs::create_dir_all(&dir).is_err() {
+        if mkdir_all(&dir).is_err() {
             continue;
         }
         let test_file = dir.join(".write_test");
@@ -57,7 +86,7 @@ fn choose_log_dir(candidates: Vec<PathBuf>, fallback: PathBuf) -> String {
             return dir.to_string_lossy().into_owned();
         }
     }
-    let _ = fs::create_dir_all(&fallback);
+    let _ = mkdir_all(&fallback);
     fallback.to_string_lossy().into_owned()
 }
 

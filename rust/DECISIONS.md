@@ -505,5 +505,10 @@ library-limited.
   decodes `time.Time` and rejects the type.
 * **Daemon**: command availability mirrors `exec.LookPath` but uses
   `access(2)` (real IDs) rather than Go's effective-ID `eaccess` behavior.
+* **Log directory encoding**: `get_log_dir` returns a UTF-8 `&'static str` for
+  the `ua3f-log-path` FFI bridge, so a non-UTF-8 `$HOME`/`%USERPROFILE%` path is
+  lossy at that boundary and may differ from Go's
+  `internal/log/path.go` (`getUserLogDir`/`os.UserHomeDir`), which keeps the raw
+  path.
 * `Frame` retains IPv6 Hop-by-Hop headers and serializes them with the same
   gopacket-compatible rules as `Packet`; its tests cover the PadN vector.
