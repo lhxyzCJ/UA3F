@@ -1,0 +1,30 @@
+name: Regenerate Cargo.lock (temporary)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Regenerate lock file
+        working-directory: rust
+        run: |
+          cp Cargo.lock Cargo.lock.before
+          cargo update -p openssl-sys
+          if ! grep -q 'name = "openssl-src"' Cargo.lock; then
+            echo "openssl-src missing after targeted update; regenerating"
+            cp Cargo.lock.before Cargo.lock
+            cargo generate-lockfile
+          fi
+          git diff --stat
+          grep -A2 'name = "openssl-src"' Cargo.lock || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cargo.lock
+          path: rust/Cargo.lock
