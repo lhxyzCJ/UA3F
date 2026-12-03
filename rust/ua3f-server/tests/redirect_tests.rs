@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ua3f_core::config::Config;
 use ua3f_core::statistics::Recorder;
-use ua3f_netfilter::{Backend, MockRunner, Runner};
+use ua3f_netfilter::{Backend, MockRunner, RunOutput, Runner};
 use ua3f_rewrite::rewrite::new_rewriter;
 
 use ua3f_server::redirect::RedirectServer;
@@ -14,7 +14,18 @@ fn build_server(
     include_lan_routes: bool,
     port: i32,
 ) -> (RedirectServer, Arc<MockRunner>) {
-    let mock = Arc::new(MockRunner::new());
+    let mock = Arc::new(MockRunner::new().with_responder(|program, args, _| {
+        let stdout = if program == "ipset" && args.len() == 1 && args[0] == "--version" {
+            "ipset v7.15, protocol version: 7".to_string()
+        } else {
+            String::new()
+        };
+        Ok(RunOutput {
+            status: Some(0),
+            stdout,
+            stderr: String::new(),
+        })
+    }));
     let runner: Arc<dyn Runner> = mock.clone();
     let cfg = Config {
         port,

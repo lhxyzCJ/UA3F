@@ -910,10 +910,11 @@ async fn trailer_block_accepts_exactly_16_kib_and_rejects_one_more() {
     // Each case has one trailer line plus the final blank line: the total is
     // line.len() + 2 (line CRLF) + 2 (blank line CRLF).
     for (line_len, accepted) in [(16_380usize, true), (16_381usize, false)] {
-        let mut raw =
-            Vec::from(&b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"[..]);
+        let mut raw = Vec::from(
+            &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"[..],
+        );
         raw.extend_from_slice(b"X-Long: ");
-        raw.extend(std::iter::repeat(b'a').take(line_len - 8));
+        raw.extend(std::iter::repeat_n(b'a', line_len - 8));
         raw.extend_from_slice(b"\r\n\r\n");
         let mut reader = Http1Reader::new(BytesReader::new(&raw));
         let result = read_request(&mut reader).await;
