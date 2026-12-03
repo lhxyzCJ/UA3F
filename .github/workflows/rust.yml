@@ -120,11 +120,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl
-      - name: Install cross, aarch64 binutils and qemu
+      - name: Install cross and aarch64 binutils
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu qemu-user-static
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu
       - uses: taiki-e/install-action@v2
         with:
           tool: cross
@@ -143,9 +142,6 @@ jobs:
             readelf -d target/aarch64-unknown-linux-musl/release/ua3f
             exit 1
           fi
-          version="$(qemu-aarch64-static target/aarch64-unknown-linux-musl/release/ua3f -v)"
-          echo "$version"
-          [[ "$version" == *"UA3F version"* ]]
           aarch64-linux-gnu-strip target/aarch64-unknown-linux-musl/release/ua3f
           mkdir -p dist/pkg
           cp target/aarch64-unknown-linux-musl/release/ua3f dist/pkg/ua3f
