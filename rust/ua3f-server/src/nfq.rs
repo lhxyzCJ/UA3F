@@ -269,13 +269,7 @@ fn worker_loop(
     log::debug!("nfqueue worker started id={worker_id}");
     while let Ok(mut message) = receiver.recv() {
         let verdict = process_packet(&mut message, &handler);
-        if result_tx
-            .send(WorkResult {
-                message,
-                verdict,
-            })
-            .is_err()
-        {
+        if result_tx.send(WorkResult { message, verdict }).is_err() {
             break;
         }
     }
@@ -349,8 +343,10 @@ fn run_queue(
 }
 
 fn is_no_buffer_space(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(libc::ENOBUFS) | Some(libc::ENOSPC))
-        || error.to_string().contains("No buffer space")
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOBUFS) | Some(libc::ENOSPC)
+    ) || error.to_string().contains("No buffer space")
 }
 
 fn dispatch(queue: &mut dyn QueueBackend, senders: &[SyncSender<Message>], message: Message) {
@@ -694,10 +690,7 @@ mod tests {
     fn flow_selection_prefers_the_conntrack_id() {
         let payload = tcp_flow_payload([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
         assert_eq!(flow_id_for(Some(17), &payload), 17);
-        assert_eq!(
-            flow_id_for(None, &payload),
-            compute_flow_hash(&payload)
-        );
+        assert_eq!(flow_id_for(None, &payload), compute_flow_hash(&payload));
     }
 
     #[test]

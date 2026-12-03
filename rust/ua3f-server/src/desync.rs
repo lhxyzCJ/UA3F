@@ -14,12 +14,12 @@ use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::Arc;
 
+use ua3f_core::common::wire::{encode_ip_tcp, Ipv4Header, Ipv6Header, TcpHeader};
 use ua3f_core::common::{Packet, Restartable, Rewriter, Server, ServerError};
 use ua3f_core::config::Config;
-use ua3f_core::common::wire::{encode_ip_tcp, Ipv4Header, Ipv6Header, TcpHeader};
 use ua3f_netfilter::{
-    Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner, SystemRunner, DESYNC_INJECT_QUEUE,
-    DESYNC_REORDER_QUEUE, LANSET, SKIP_PORTS,
+    Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner, SystemRunner,
+    DESYNC_INJECT_QUEUE, DESYNC_REORDER_QUEUE, LANSET, SKIP_PORTS,
 };
 
 use crate::base::SO_INJECT_MARK;
@@ -308,7 +308,11 @@ pub fn handle_reorder(packet: &mut Packet) -> NfqVerdict {
 /// `checkTTL`.
 pub fn check_ttl(packet: &Packet, inject_ttl: u8) -> bool {
     let ttl = if packet.is_ipv6 {
-        packet.ipv6.as_ref().map(|header| header.hop_limit).unwrap_or(0)
+        packet
+            .ipv6
+            .as_ref()
+            .map(|header| header.hop_limit)
+            .unwrap_or(0)
     } else {
         packet.ipv4.as_ref().map(|header| header.ttl).unwrap_or(0)
     };
@@ -532,7 +536,17 @@ impl FirewallHooks for DesyncServer {
                 ipt.append(
                     TABLE,
                     REORDER_CHAIN,
-                    &["-p", "tcp", "-m", "multiport", "!", "--dports", &ports, "-j", "RETURN"],
+                    &[
+                        "-p",
+                        "tcp",
+                        "-m",
+                        "multiport",
+                        "!",
+                        "--dports",
+                        &ports,
+                        "-j",
+                        "RETURN",
+                    ],
                 )?;
             }
             let bytes = self.reorder_bytes.to_string();
@@ -542,12 +556,39 @@ impl FirewallHooks for DesyncServer {
                 TABLE,
                 REORDER_CHAIN,
                 &[
-                    "-p", "tcp", "-m", "conntrack", "--ctdir", "ORIGINAL", "--ctstate",
-                    "ESTABLISHED", "-m", "connbytes", "--connbytes-dir", "original",
-                    "--connbytes-mode", "bytes", "--connbytes", &format!("0:{bytes}"), "-m",
-                    "connbytes", "--connbytes-dir", "original", "--connbytes-mode", "packets",
-                    "--connbytes", &format!("0:{packets}"), "-m", "length", "--length",
-                    "41:0xffff", "-j", "NFQUEUE", "--queue-num", &queue, "--queue-bypass",
+                    "-p",
+                    "tcp",
+                    "-m",
+                    "conntrack",
+                    "--ctdir",
+                    "ORIGINAL",
+                    "--ctstate",
+                    "ESTABLISHED",
+                    "-m",
+                    "connbytes",
+                    "--connbytes-dir",
+                    "original",
+                    "--connbytes-mode",
+                    "bytes",
+                    "--connbytes",
+                    &format!("0:{bytes}"),
+                    "-m",
+                    "connbytes",
+                    "--connbytes-dir",
+                    "original",
+                    "--connbytes-mode",
+                    "packets",
+                    "--connbytes",
+                    &format!("0:{packets}"),
+                    "-m",
+                    "length",
+                    "--length",
+                    "41:0xffff",
+                    "-j",
+                    "NFQUEUE",
+                    "--queue-num",
+                    &queue,
+                    "--queue-bypass",
                 ],
             )?;
         }
@@ -559,7 +600,17 @@ impl FirewallHooks for DesyncServer {
                 ipt.append(
                     TABLE,
                     INJECT_CHAIN,
-                    &["-p", "tcp", "-m", "multiport", "!", "--sports", &ports, "-j", "RETURN"],
+                    &[
+                        "-p",
+                        "tcp",
+                        "-m",
+                        "multiport",
+                        "!",
+                        "--sports",
+                        &ports,
+                        "-j",
+                        "RETURN",
+                    ],
                 )?;
             }
             let queue = self.inject_nfq.queue_num().to_string();
@@ -567,8 +618,20 @@ impl FirewallHooks for DesyncServer {
                 TABLE,
                 INJECT_CHAIN,
                 &[
-                    "-p", "tcp", "--tcp-flags", "SYN,ACK", "SYN,ACK", "-m", "conntrack",
-                    "--ctdir", "REPLY", "-j", "NFQUEUE", "--queue-num", &queue, "--queue-bypass",
+                    "-p",
+                    "tcp",
+                    "--tcp-flags",
+                    "SYN,ACK",
+                    "SYN,ACK",
+                    "-m",
+                    "conntrack",
+                    "--ctdir",
+                    "REPLY",
+                    "-j",
+                    "NFQUEUE",
+                    "--queue-num",
+                    &queue,
+                    "--queue-bypass",
                 ],
             )?;
         }
@@ -621,10 +684,8 @@ impl Server for DesyncServer {
 
     fn restart(&mut self, cfg: &Config) -> Result<Box<dyn Server>, ServerError> {
         Server::close(self)?;
-        let mut new_server = Self::with_runner(
-            Arc::new(cfg.clone()),
-            self.firewall.runner().clone(),
-        );
+        let mut new_server =
+            Self::with_runner(Arc::new(cfg.clone()), self.firewall.runner().clone());
         new_server.start()?;
         Ok(Box::new(new_server))
     }
@@ -639,7 +700,8 @@ impl Restartable for DesyncServer {
         // Go closes the old server first: its firewall cleanup must run before
         // the replacement installs rules under the same table/chain names.
         Server::close(self)?;
-        let mut new_server = Self::with_runner(Arc::new(cfg.clone()), self.firewall.runner().clone());
+        let mut new_server =
+            Self::with_runner(Arc::new(cfg.clone()), self.firewall.runner().clone());
         new_server.start()?;
         Ok(Box::new(new_server))
     }
@@ -660,11 +722,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.desync.reorder = reorder;
         cfg.desync.inject = inject;
-        let server = DesyncServer::with_runner_and_backend(
-            Arc::new(cfg),
-            runner,
-            Some(Backend::Ipt),
-        );
+        let server =
+            DesyncServer::with_runner_and_backend(Arc::new(cfg), runner, Some(Backend::Ipt));
         (server, mock)
     }
 
@@ -692,9 +751,16 @@ mod tests {
             &lines,
             "iptables -t mangle -A POSTROUTING -p tcp -j UA3F_REORDER_DESYNC"
         ));
-        assert!(has_command(&lines, "iptables -t mangle -N UA3F_INJECT_DESYNC"));
-        assert!(lines.iter().any(|line| line.contains("--queue-num 10901 --queue-bypass")));
-        assert!(lines.iter().any(|line| line.contains("--queue-num 10902 --queue-bypass")));
+        assert!(has_command(
+            &lines,
+            "iptables -t mangle -N UA3F_INJECT_DESYNC"
+        ));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("--queue-num 10901 --queue-bypass")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("--queue-num 10902 --queue-bypass")));
     }
 
     #[test]
@@ -704,11 +770,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.desync.reorder = true;
         cfg.desync.inject = true;
-        let server = DesyncServer::with_runner_and_backend(
-            Arc::new(cfg),
-            runner,
-            Some(Backend::Nft),
-        );
+        let server =
+            DesyncServer::with_runner_and_backend(Arc::new(cfg), runner, Some(Backend::Nft));
         let firewall = server.firewall().clone();
         firewall
             .setup(&server.base_config(), &server)
@@ -824,7 +887,10 @@ mod tests {
 
     #[test]
     fn parse_ports_accepts_comma_list() {
-        assert_eq!(parse_ports("80, 443,8080").expect("ports"), vec![80, 443, 8080]);
+        assert_eq!(
+            parse_ports("80, 443,8080").expect("ports"),
+            vec![80, 443, 8080]
+        );
         assert!(parse_ports("80,abc").is_err());
         assert_eq!(parse_ports("").expect("empty"), Vec::<u16>::new());
     }

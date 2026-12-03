@@ -26,7 +26,10 @@ fn test_rule_type_roundtrip() {
         assert_eq!(rule_type.as_str(), text);
         assert_eq!(rule_type.to_string(), text);
     }
-    assert_eq!(RuleType::parse("header-keyword"), Some(RuleType::HeaderKeyword));
+    assert_eq!(
+        RuleType::parse("header-keyword"),
+        Some(RuleType::HeaderKeyword)
+    );
     assert_eq!(RuleType::parse("unknown"), None);
 }
 
@@ -49,7 +52,10 @@ fn test_action_type_roundtrip() {
         assert_eq!(action_type.as_str(), text);
         assert_eq!(action_type.to_string(), text);
     }
-    assert_eq!(ActionType::parse("replace-regex"), Some(ActionType::ReplaceRegex));
+    assert_eq!(
+        ActionType::parse("replace-regex"),
+        Some(ActionType::ReplaceRegex)
+    );
     assert_eq!(ActionType::parse("unknown"), None);
 }
 

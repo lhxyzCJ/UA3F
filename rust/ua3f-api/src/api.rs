@@ -459,11 +459,7 @@ async fn serve_api_connection_with_timeouts(
     // A request that merely carries upgrade-looking headers but is rejected
     // (or served chunked) must keep its normal read deadlines.
     let upgraded = Arc::new(AtomicBool::new(false));
-    let io = TokioIo::new(TimeoutIo::with_timeouts(
-        stream,
-        upgraded.clone(),
-        timeouts,
-    ));
+    let io = TokioIo::new(TimeoutIo::with_timeouts(stream, upgraded.clone(), timeouts));
     let read_upgraded = upgraded.clone();
     let service = router
         .layer(Extension(ConnectInfo(peer)))
@@ -764,9 +760,7 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
 }
 
 fn find_crlf(buffer: &[u8]) -> Option<usize> {
-    buffer
-        .windows(2)
-        .position(|window| window == b"\r\n")
+    buffer.windows(2).position(|window| window == b"\r\n")
 }
 
 fn trim_ows(mut value: &[u8]) -> &[u8] {
@@ -924,10 +918,7 @@ impl AsyncRead for TimeoutIo {
         // Hyper may poll the read half while the handler is still running, so
         // only fall back to arming here when a response write already happened
         // (normal responses arm/refresh the deadline in `observe_write`).
-        if self.phase == ReadPhase::Idle
-            && self.deadline.is_none()
-            && self.wrote_since_request
-        {
+        if self.phase == ReadPhase::Idle && self.deadline.is_none() && self.wrote_since_request {
             self.deadline = Some(Instant::now() + self.timeouts.idle);
         }
         if let Poll::Ready(error) = self.poll_deadline(cx) {
@@ -2294,7 +2285,10 @@ mod tests {
     async fn read_until(io: &mut TimeoutIo, marker: &[u8]) -> Vec<u8> {
         let mut received = Vec::new();
         let mut buffer = [0u8; 256];
-        while !received.windows(marker.len()).any(|window| window == marker) {
+        while !received
+            .windows(marker.len())
+            .any(|window| window == marker)
+        {
             let read = io.read(&mut buffer).await.expect("read");
             assert!(read > 0, "connection closed before {marker:?}");
             received.extend_from_slice(&buffer[..read]);
@@ -2446,16 +2440,16 @@ mod tests {
             idle: Duration::from_millis(600),
         };
         let router = Router::new().route("/slow", get(slow_handler));
-        let (mut client, server, shutdown_tx) =
-            start_connection_server(router, timeouts).await;
+        let (mut client, server, shutdown_tx) = start_connection_server(router, timeouts).await;
 
         client
             .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .expect("first request");
-        let response = tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut client))
-            .await
-            .expect("first response timed out");
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut client))
+                .await
+                .expect("first response timed out");
         assert!(response.starts_with(b"HTTP/1.1 200"), "first response");
 
         // Scaled Go scenario: the response took 300 ms of the old 600 ms
@@ -2466,9 +2460,10 @@ mod tests {
             .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .expect("second request");
-        let response = tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut client))
-            .await
-            .expect("second response timed out");
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut client))
+                .await
+                .expect("second response timed out");
         assert!(
             response.starts_with(b"HTTP/1.1 200"),
             "second response on the same keep-alive connection: {}",
@@ -2491,16 +2486,16 @@ mod tests {
             idle: Duration::from_millis(200),
         };
         let router = Router::new().route("/slow", get(slow_handler));
-        let (mut client, server, shutdown_tx) =
-            start_connection_server(router, timeouts).await;
+        let (mut client, server, shutdown_tx) = start_connection_server(router, timeouts).await;
 
         client
             .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .expect("request");
-        let response = tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut client))
-            .await
-            .expect("response timed out");
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut client))
+                .await
+                .expect("response timed out");
         assert!(response.starts_with(b"HTTP/1.1 200"), "response");
 
         // The idle deadline is armed after the response write and must close

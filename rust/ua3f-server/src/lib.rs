@@ -7,8 +7,8 @@
 pub mod base;
 pub mod desync;
 pub mod http;
-pub mod nfq;
 pub mod netlink;
+pub mod nfq;
 pub mod nfqueue;
 pub mod redirect;
 pub mod server;

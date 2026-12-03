@@ -9,7 +9,7 @@ use ua3f_core::common::{ActionTarget, ConnLink, HttpRequest, Metadata, RuleType}
 use ua3f_core::config::Rule as RuleConfig;
 
 use ua3f_rule::matcher::{
-    self, DestPort, Domain, DomainKeyword, DomainSuffix, DomainSet, Final, HeaderKeyword,
+    self, DestPort, Domain, DomainKeyword, DomainSet, DomainSuffix, Final, HeaderKeyword,
     HeaderRegex, IpCidr, IpNetwork, SrcIp, UrlRegex,
 };
 
@@ -84,7 +84,10 @@ fn header_keyword_lowercases_like_go_for_turkish_i() {
         let rule = make_rule("HEADER-KEYWORD", "User-Agent", keyword);
         let matcher = HeaderKeyword::new(&rule, None, ActionTarget::Header).unwrap();
         let mut request = metadata_with_raw_user_agent(header.as_bytes());
-        assert!(matcher.matches(&mut request), "keyword={keyword} header={header}");
+        assert!(
+            matcher.matches(&mut request),
+            "keyword={keyword} header={header}"
+        );
     }
 }
 
@@ -341,14 +344,19 @@ fn new_rule_builds_every_supported_matcher() {
 
 #[test]
 fn cidr_string_is_canonicalized_and_mapped_ipv6_matches_ipv4() {
-    let network = ua3f_rule::matcher::ip_network::IpNetwork::parse_with_default_prefix("192.168.1.5/24")
-        .expect("cidr");
+    let network =
+        ua3f_rule::matcher::ip_network::IpNetwork::parse_with_default_prefix("192.168.1.5/24")
+            .expect("cidr");
     assert_eq!(network.to_cidr_string(), "192.168.1.0/24");
 
-    let network = ua3f_rule::matcher::ip_network::IpNetwork::parse_with_default_prefix("10.0.0.0/8")
-        .expect("cidr");
+    let network =
+        ua3f_rule::matcher::ip_network::IpNetwork::parse_with_default_prefix("10.0.0.0/8")
+            .expect("cidr");
     let mapped: std::net::IpAddr = "::ffff:10.1.2.3".parse().expect("mapped");
-    assert!(network.contains(mapped), "IPv4-mapped IPv6 must match IPv4 CIDR");
+    assert!(
+        network.contains(mapped),
+        "IPv4-mapped IPv6 must match IPv4 CIDR"
+    );
 }
 
 #[test]
@@ -395,10 +403,7 @@ static PROXY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Runs `test` with the proxy variables set exactly as given and restores the
 /// previous values afterwards.
-fn with_proxy_environment<T>(
-    values: &[(&str, Option<&str>)],
-    test: impl FnOnce() -> T,
-) -> T {
+fn with_proxy_environment<T>(values: &[(&str, Option<&str>)], test: impl FnOnce() -> T) -> T {
     let guard = PROXY_ENV_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -478,15 +483,9 @@ fn domain_set_remote_loader_follows_ten_redirects_and_sends_go_user_agent() {
             while std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        stream
-                            .set_nonblocking(false)
-                            .expect("blocking connection");
+                        stream.set_nonblocking(false).expect("blocking connection");
                         let request = read_http_request(&mut stream);
-                        let path = request
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or("/")
-                            .to_string();
+                        let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                         if let Some(step) = path.strip_prefix("/step/") {
                             let step: u32 = step.parse().unwrap_or(0);
                             if step < 7 {
@@ -545,10 +544,7 @@ fn domain_set_remote_loader_stops_at_an_over_long_line() {
             let mut body = b"before.example\n".to_vec();
             body.extend(std::iter::repeat_n(b'a', 70 * 1024));
             body.extend_from_slice(b"\nafter.example\n");
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
             write_http_response(&mut stream, head.as_bytes());
             write_http_response(&mut stream, &body);
         });
@@ -579,10 +575,7 @@ fn domain_set_remote_loader_preserves_invalid_utf8_lines() {
             let (mut stream, _) = listener.accept().expect("accept");
             let _ = read_http_request(&mut stream);
             let body = b"ok.example\nbad\xff.example\n";
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
             write_http_response(&mut stream, head.as_bytes());
             write_http_response(&mut stream, body);
         });
@@ -615,10 +608,7 @@ fn domain_set_remote_loader_honors_no_proxy() {
                 let (mut stream, _) = listener.accept().expect("direct request");
                 let _ = read_http_request(&mut stream);
                 let body = b"direct.example";
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                    body.len()
-                );
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
                 write_http_response(&mut stream, head.as_bytes());
                 write_http_response(&mut stream, body);
             });

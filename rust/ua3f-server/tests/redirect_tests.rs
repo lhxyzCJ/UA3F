@@ -49,7 +49,8 @@ fn iptables_setup_renders_expected_rules() {
         .expect("setup");
     let lines = mock.command_lines();
     assert!(lines.contains(&"ipset create UA3F_LAN hash:net family inet".to_string()));
-    assert!(lines.contains(&"ipset create UA3F_SKIP_IPSET hash:ip family inet timeout 3600".to_string()));
+    assert!(lines
+        .contains(&"ipset create UA3F_SKIP_IPSET hash:ip family inet timeout 3600".to_string()));
     assert!(has_command(&lines, "iptables -t nat -N UA3F"));
     assert!(has_command(
         &lines,
@@ -97,11 +98,15 @@ fn nftables_setup_renders_expected_script() {
         .collect::<Vec<String>>()
         .join("\n");
     assert!(script.contains("add table inet UA3F"));
-    assert!(script.contains("add set inet UA3F UA3F_LAN { type ipv4_addr; flags interval; auto-merge; }"));
-    assert!(script.contains("add chain inet UA3F PREROUTING { type nat hook prerouting priority dstnat - 20; }"));
+    assert!(script
+        .contains("add set inet UA3F UA3F_LAN { type ipv4_addr; flags interval; auto-merge; }"));
+    assert!(script.contains(
+        "add chain inet UA3F PREROUTING { type nat hook prerouting priority dstnat - 20; }"
+    ));
     assert!(script.contains("add rule inet UA3F PREROUTING iifname != \"br-lan\" return"));
     assert!(script.contains("add rule inet UA3F PREROUTING ip daddr @UA3F_SKIP_IPSET return"));
-    assert!(script.contains("add rule inet UA3F PREROUTING tcp dport != {22} counter redirect to :1124"));
+    assert!(script
+        .contains("add rule inet UA3F PREROUTING tcp dport != {22} counter redirect to :1124"));
 }
 
 #[test]
@@ -112,9 +117,7 @@ fn nftables_cleanup_deletes_the_table() {
         .setup(&server.base_config(), &server)
         .expect("setup");
     mock.clear();
-    firewall
-        .cleanup(&server)
-        .expect("cleanup");
+    firewall.cleanup(&server).expect("cleanup");
     let invocations = mock.invocations();
     let script = invocations
         .iter()

@@ -43,13 +43,8 @@ fn enabled_rule_participates_in_matching() {
             } else {
                 (serde_json::to_string(&[rule]).unwrap(), None)
             };
-            let engine = Engine::new(
-                &rules_json,
-                rule_set.as_deref(),
-                None,
-                ActionTarget::Header,
-            )
-            .unwrap();
+            let engine =
+                Engine::new(&rules_json, rule_set.as_deref(), None, ActionTarget::Header).unwrap();
 
             let mut metadata = metadata_with_user_agent("ORIGINAL");
             let (matched, _) = engine.match_with_rule_index(&mut metadata, 0, Direction::Request);
@@ -177,9 +172,18 @@ fn out_of_range_start_index_does_not_match() {
     .unwrap();
     let mut metadata = metadata_with_user_agent("ORIGINAL");
 
-    assert!(engine.match_with_rule_index(&mut metadata, -1, Direction::Request).0.is_none());
-    assert!(engine.match_with_rule_index(&mut metadata, 1, Direction::Request).0.is_none());
-    assert!(engine.match_with_rule_index(&mut metadata, 5, Direction::Request).0.is_none());
+    assert!(engine
+        .match_with_rule_index(&mut metadata, -1, Direction::Request)
+        .0
+        .is_none());
+    assert!(engine
+        .match_with_rule_index(&mut metadata, 1, Direction::Request)
+        .0
+        .is_none());
+    assert!(engine
+        .match_with_rule_index(&mut metadata, 5, Direction::Request)
+        .0
+        .is_none());
 }
 
 #[test]

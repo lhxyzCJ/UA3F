@@ -190,7 +190,9 @@ impl Ipv6Header {
         Ok(Self {
             version,
             traffic_class: ((data[0] & 0x0F) << 4) | (data[1] >> 4),
-            flow_label: (((data[1] & 0x0F) as u32) << 16) | ((data[2] as u32) << 8) | data[3] as u32,
+            flow_label: (((data[1] & 0x0F) as u32) << 16)
+                | ((data[2] as u32) << 8)
+                | data[3] as u32,
             payload_length: u16::from_be_bytes([data[4], data[5]]),
             next_header: data[6],
             hop_limit: data[7],

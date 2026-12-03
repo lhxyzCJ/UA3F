@@ -4,8 +4,8 @@
 
 use ua3f_core::config::ServerMode;
 use ua3f_core::daemon::{
-    determine_group, get_group_id, is_command_available, is_command_running,
-    is_package_installed, set_oom_score_adj, DaemonError,
+    determine_group, get_group_id, is_command_available, is_command_running, is_package_installed,
+    set_oom_score_adj, DaemonError,
 };
 
 #[test]

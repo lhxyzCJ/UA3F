@@ -81,12 +81,7 @@ impl Engine {
             return (None, -1);
         }
 
-        for (index, rule) in self
-            .rules
-            .iter()
-            .enumerate()
-            .skip(start_index as usize)
-        {
+        for (index, rule) in self.rules.iter().enumerate().skip(start_index as usize) {
             let rule_direction = rule.action().direction();
             if rule_direction != Direction::Dual && rule_direction != direction {
                 continue;

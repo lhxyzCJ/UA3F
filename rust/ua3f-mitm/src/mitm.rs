@@ -106,7 +106,8 @@ impl Ca {
     pub fn generate() -> Result<Self, MitmError> {
         let key = generate_ec_key().map_err(MitmError::CaKey)?;
 
-        let mut builder = X509Builder::new().map_err(|error| MitmError::CaCertificate(error.to_string()))?;
+        let mut builder =
+            X509Builder::new().map_err(|error| MitmError::CaCertificate(error.to_string()))?;
         builder
             .set_version(2)
             .map_err(|error| MitmError::CaCertificate(error.to_string()))?;
@@ -115,8 +116,8 @@ impl Ca {
             .set_serial_number(&serial)
             .map_err(|error| MitmError::CaCertificate(error.to_string()))?;
 
-        let mut name = X509NameBuilder::new()
-            .map_err(|error| MitmError::CaCertificate(error.to_string()))?;
+        let mut name =
+            X509NameBuilder::new().map_err(|error| MitmError::CaCertificate(error.to_string()))?;
         name.append_entry_by_nid(Nid::COMMONNAME, "UA3F Generated Root CA")
             .map_err(|error| MitmError::CaCertificate(error.to_string()))?;
         name.append_entry_by_nid(Nid::ORGANIZATIONNAME, "UA3F")
@@ -188,9 +189,9 @@ impl Ca {
         let parsed = pkcs12
             .parse2(passphrase)
             .map_err(|error| MitmError::DecodePkcs12(error.to_string()))?;
-        let cert = parsed.cert.ok_or_else(|| {
-            MitmError::DecodePkcs12("pkcs12: certificate missing".to_string())
-        })?;
+        let cert = parsed
+            .cert
+            .ok_or_else(|| MitmError::DecodePkcs12("pkcs12: certificate missing".to_string()))?;
         let key = parsed
             .pkey
             .ok_or_else(|| MitmError::DecodePkcs12("pkcs12: private key missing".to_string()))?;
@@ -235,7 +236,8 @@ impl Ca {
     fn issue_certificate(&self, host: &str) -> Result<(X509, PKey<Private>), MitmError> {
         let key = generate_ec_key().map_err(MitmError::LeafKey)?;
 
-        let mut builder = X509Builder::new().map_err(|error| MitmError::LeafCertificate(error.to_string()))?;
+        let mut builder =
+            X509Builder::new().map_err(|error| MitmError::LeafCertificate(error.to_string()))?;
         builder
             .set_version(2)
             .map_err(|error| MitmError::LeafCertificate(error.to_string()))?;
@@ -325,7 +327,8 @@ impl Ca {
 }
 
 fn generate_ec_key() -> Result<PKey<Private>, String> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).map_err(|error| error.to_string())?;
+    let group =
+        EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).map_err(|error| error.to_string())?;
     let key = EcKey::generate(&group).map_err(|error| error.to_string())?;
     PKey::from_ec_key(key).map_err(|error| error.to_string())
 }
@@ -384,10 +387,7 @@ impl CertManager {
             .private_key_to_pkcs8()
             .map_err(|error| MitmError::LeafCertificate(error.to_string()))?;
 
-        let chain = vec![
-            CertificateDer::from(leaf_der),
-            CertificateDer::from(ca_der),
-        ];
+        let chain = vec![CertificateDer::from(leaf_der), CertificateDer::from(ca_der)];
         let private_key = PrivateKeyDer::try_from(key_der)
             .map_err(|error| MitmError::TlsConfig(error.to_string()))?;
         let config = rustls::ServerConfig::builder()
@@ -439,9 +439,9 @@ impl HostnameFilter {
             }
             match parse_hostname_entry(part) {
                 Ok(entry) => entries.push(entry),
-                Err(error) => log::error!(
-                    "MitM hostname filter parse error entry={part} error={error}"
-                ),
+                Err(error) => {
+                    log::error!("MitM hostname filter parse error entry={part} error={error}")
+                }
             }
         }
 
@@ -877,13 +877,13 @@ impl MiddleMan {
         dest_port: &str,
     ) -> Result<MitmOutcome, MitmError> {
         if !self.hostname_filter.allow(server_name, dest_port) {
-            log::debug!(
-                "MitM: skipping connection serverName={server_name} destPort={dest_port}"
-            );
+            log::debug!("MitM: skipping connection serverName={server_name} destPort={dest_port}");
             return Ok(MitmOutcome::Skipped { l_conn, r_conn });
         }
 
-        log::info!("MitM: intercepting HTTPS connection serverName={server_name} destPort={dest_port}");
+        log::info!(
+            "MitM: intercepting HTTPS connection serverName={server_name} destPort={dest_port}"
+        );
 
         let host_config = self
             .cert_manager

@@ -26,7 +26,11 @@ impl Action for Reject {
     }
 
     fn execute(&self, metadata: &mut Metadata) -> Result<bool, BoxError> {
-        log_info_with_addr(&metadata.src_addr(), &metadata.dest_addr(), "Reject Request");
+        log_info_with_addr(
+            &metadata.src_addr(),
+            &metadata.dest_addr(),
+            "Reject Request",
+        );
         Ok(false)
     }
 

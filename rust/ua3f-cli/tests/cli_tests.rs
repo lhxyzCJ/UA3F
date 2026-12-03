@@ -323,7 +323,9 @@ fn numeric_flags_reject_invalid_octal_at_parse_time_and_width_at_config_time() {
         ("--desync-inject-ttl", "256", "uint8"),
     ] {
         let cli = Cli::try_parse_from(["ua3f", flag, value]).expect("pflag parse");
-        let error = cli.config().expect_err("width is checked while building config");
+        let error = cli
+            .config()
+            .expect_err("width is checked while building config");
         assert!(
             error.to_string().contains(type_name),
             "{flag} {value}: {error}"
@@ -339,10 +341,7 @@ fn numeric_flags_reject_invalid_octal_at_parse_time_and_width_at_config_time() {
         "255",
     ])
     .expect("parse");
-    assert_eq!(
-        cli.desync_reorder_bytes.as_deref(),
-        Some("4294967295")
-    );
+    assert_eq!(cli.desync_reorder_bytes.as_deref(), Some("4294967295"));
     assert_eq!(cli.desync_inject_ttl.as_deref(), Some("255"));
     cli.config().expect("upper bounds are valid");
 }

@@ -16,8 +16,8 @@ use ua3f_core::config::{Config, RewriteMode};
 use ua3f_core::statistics::Recorder;
 use ua3f_netfilter::{
     Backend, Firewall, FirewallHooks, NetfilterError, Nft, Runner, SystemRunner,
-    IPT_RULE_IGNORE_IP, IPT_RULE_IGNORE_LAN, IPT_RULE_IGNORE_PORTS, IPT_RULE_IGNORE_REPLY,
-    LANSET, SKIP_IPSET,
+    IPT_RULE_IGNORE_IP, IPT_RULE_IGNORE_LAN, IPT_RULE_IGNORE_PORTS, IPT_RULE_IGNORE_REPLY, LANSET,
+    SKIP_IPSET,
 };
 use ua3f_rewrite::rewrite::new_rewriter;
 
@@ -330,7 +330,9 @@ impl FirewallHooks for NfqueueServer {
         ipt.new_chain(TABLE, CHAIN)?;
         let position = detect_nfqueue_position(fw);
         match position {
-            Some(position) => ipt.insert(TABLE, JUMP_POINT, position, &["-p", "tcp", "-j", CHAIN])?,
+            Some(position) => {
+                ipt.insert(TABLE, JUMP_POINT, position, &["-p", "tcp", "-j", CHAIN])?
+            }
             None => ipt.append(TABLE, JUMP_POINT, &["-p", "tcp", "-j", CHAIN])?,
         }
         ipt.append(TABLE, CHAIN, IPT_RULE_IGNORE_REPLY)?;
@@ -354,8 +356,20 @@ impl FirewallHooks for NfqueueServer {
             TABLE,
             CHAIN,
             &[
-                "-m", "conntrack", "--ctdir", "ORIGINAL", "--ctstate", "ESTABLISHED", "-m",
-                "length", "--length", "41:0xffff", "-j", "NFQUEUE", "--queue-num", &queue,
+                "-m",
+                "conntrack",
+                "--ctdir",
+                "ORIGINAL",
+                "--ctstate",
+                "ESTABLISHED",
+                "-m",
+                "length",
+                "--length",
+                "41:0xffff",
+                "-j",
+                "NFQUEUE",
+                "--queue-num",
+                &queue,
                 "--queue-bypass",
             ],
         )?;

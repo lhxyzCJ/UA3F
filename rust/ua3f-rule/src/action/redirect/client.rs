@@ -423,7 +423,12 @@ fn connect_one(addr: SocketAddr, timeout: NextTimeout) -> std::io::Result<TcpStr
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    socket.set_mark(SO_MARK)?;
+    if let Err(error) = socket.set_mark(SO_MARK) {
+        // Go's `sendRequest` ignores the `SetsockoptInt` result inside the
+        // RawConn Control callback and still dials; unprivileged CI runners
+        // get EPERM here.
+        log::warn!("redirect client: failed to set SO_MARK={SO_MARK}: {error}");
+    }
 
     match (timeout.not_zero(), socket2::SockAddr::from(addr)) {
         (Some(timeout), addr) => socket.connect_timeout(&addr, *timeout)?,

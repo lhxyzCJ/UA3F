@@ -155,9 +155,10 @@ pub fn new_url_action(
         ActionType::Redirect307 => {
             Box::new(Redirect307::new(&rule.rewrite_regex, &rule.rewrite_value)?)
         }
-        ActionType::RedirectHeader => {
-            Box::new(RedirectHeader::new(&rule.rewrite_regex, &rule.rewrite_value)?)
-        }
+        ActionType::RedirectHeader => Box::new(RedirectHeader::new(
+            &rule.rewrite_regex,
+            &rule.rewrite_value,
+        )?),
         _ => return None,
     })
 }

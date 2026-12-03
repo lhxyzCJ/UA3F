@@ -1381,7 +1381,10 @@ fn test_json_rule_list_matches_go_encoding_json() {
 
     // Go panics on `[null]`; we return a clear error instead.
     let error = parse_rule_list_json("[null]").expect_err("null element must fail");
-    assert!(error.to_string().contains("rule must be a JSON object"), "{error}");
+    assert!(
+        error.to_string().contains("rule must be a JSON object"),
+        "{error}"
+    );
 
     // An object where a slice is expected is an error.
     assert!(parse_rule_list_json(r#"{"type":"FINAL"}"#).is_err());

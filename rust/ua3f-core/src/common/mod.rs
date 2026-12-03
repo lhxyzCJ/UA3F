@@ -18,8 +18,8 @@ use thiserror::Error;
 pub use connlink::{socket_cookie, ConnLink, ConnStream, ConnWriter, TcpConn};
 pub use frame::{FragmentConfig, Frame};
 pub use http1::{
-    Http1Error, Http1Reader, ResponseFraming, read_request, read_response, serialize_response,
-    serialize_response_with_framing, write_request, write_response,
+    read_request, read_response, serialize_response, serialize_response_with_framing,
+    write_request, write_response, Http1Error, Http1Reader, ResponseFraming,
 };
 pub use metadata::{decode_body, encode_body, HttpRequest, HttpResponse, Metadata};
 pub use packet::{NfAttribute, Packet, PacketError};
@@ -229,8 +229,14 @@ pub struct RewriteDecision {
 impl fmt::Debug for RewriteDecision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RewriteDecision")
-            .field("action", &self.action.as_ref().map(|action| action.action_type()))
-            .field("matched_rule", &self.matched_rule.as_ref().map(|rule| rule.rule_type()))
+            .field(
+                "action",
+                &self.action.as_ref().map(|action| action.action_type()),
+            )
+            .field(
+                "matched_rule",
+                &self.matched_rule.as_ref().map(|rule| rule.rule_type()),
+            )
             .field("need_cache", &self.need_cache)
             .field("need_skip", &self.need_skip)
             .field("redirect", &self.redirect)

@@ -27,7 +27,10 @@ fn test_filepath_join_matches_go() {
 fn test_log_paths() {
     let dir = get_log_dir();
     assert!(!dir.is_empty());
-    assert_eq!(get_log_file_path(), std::path::Path::new(dir).join(LOG_FILE_NAME));
+    assert_eq!(
+        get_log_file_path(),
+        std::path::Path::new(dir).join(LOG_FILE_NAME)
+    );
 
     let stats = get_stats_file_path("./x/**/*.json");
     assert_eq!(stats.to_string_lossy(), format!("{dir}/x/**/*.json"));

@@ -149,8 +149,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     // Register it before starting so `close_system` can roll back rules,
     // queues and TC links when `start` fails part-way (Go assigns
     // `apiSrv.Helper` before `Helper.Start`).
-    let (helper_handle, helper_state) =
-        Registered::new(new_netlink_server(Arc::new(cfg.clone())));
+    let (helper_handle, helper_state) = Registered::new(new_netlink_server(Arc::new(cfg.clone())));
     let helper: SharedRestartable = Arc::new(AsyncMutex::new(Box::new(helper_handle)));
     api.state().set_helper(helper);
     let helper_start = match helper_state.lock() {
@@ -168,8 +167,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     // Desync (reorder / inject) — no-op unless enabled. Registered before
     // `start` for the same rollback reason as the helper.
-    let (desync_handle, desync_state) =
-        Registered::new(new_desync_server(Arc::new(cfg.clone())));
+    let (desync_handle, desync_state) = Registered::new(new_desync_server(Arc::new(cfg.clone())));
     let desync: SharedRestartable = Arc::new(AsyncMutex::new(Box::new(desync_handle)));
     api.state().set_desync(desync);
     let desync_start = match desync_state.lock() {

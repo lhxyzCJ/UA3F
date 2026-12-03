@@ -11,7 +11,9 @@ pub struct Direct {
 
 impl Direct {
     pub fn new(recorder: Option<Arc<Recorder>>) -> Self {
-        Self { _recorder: recorder }
+        Self {
+            _recorder: recorder,
+        }
     }
 }
 

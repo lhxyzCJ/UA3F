@@ -244,9 +244,7 @@ fn no_proxy_matches(no_proxy: &str, host: &str, port: u16) -> bool {
         if entry_host.is_empty() {
             continue;
         }
-        if host.eq_ignore_ascii_case(&entry_host)
-            || host.ends_with(&format!(".{entry_host}"))
-        {
+        if host.eq_ignore_ascii_case(&entry_host) || host.ends_with(&format!(".{entry_host}")) {
             return true;
         }
     }
@@ -333,8 +331,7 @@ fn parse_domain_list(data: &[u8]) -> Vec<Vec<u8>> {
 /// `strings.TrimSpace` over bytes: Unicode whitespace when the line is valid
 /// UTF-8, ASCII whitespace otherwise. Invalid bytes are never modified.
 fn trim_space_bytes(line: &[u8]) -> &[u8] {
-    let is_ascii_space =
-        |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+    let is_ascii_space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
     let mut line = line;
     while let Some((first, rest)) = line.split_first() {
         if !is_ascii_space(*first) {

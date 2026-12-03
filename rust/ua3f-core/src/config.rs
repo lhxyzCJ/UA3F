@@ -251,8 +251,7 @@ impl<'de> Deserialize<'de> for Rule {
                         // `null` for a string field is Go's zero value, and
                         // `null` for `continue` is `false`.
                         "type" => {
-                            rule.rule_type =
-                                map.next_value::<Option<String>>()?.unwrap_or_default()
+                            rule.rule_type = map.next_value::<Option<String>>()?.unwrap_or_default()
                         }
                         "matchheader" => {
                             rule.match_header =

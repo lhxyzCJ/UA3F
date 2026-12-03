@@ -233,11 +233,20 @@ fn cert_manager_caches_certificates() {
     let ca = Arc::new(Ca::generate().expect("generate CA"));
     let manager = CertManager::new(ca);
 
-    let first = manager.get_certificate_for_host("example.com").expect("first");
-    let second = manager.get_certificate_for_host("example.com").expect("second");
-    assert!(Arc::ptr_eq(&first, &second), "cached certificate should be reused");
+    let first = manager
+        .get_certificate_for_host("example.com")
+        .expect("first");
+    let second = manager
+        .get_certificate_for_host("example.com")
+        .expect("second");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "cached certificate should be reused"
+    );
 
-    let other = manager.get_certificate_for_host("other.com").expect("other");
+    let other = manager
+        .get_certificate_for_host("other.com")
+        .expect("other");
     assert!(!Arc::ptr_eq(&first, &other));
 }
 
@@ -307,7 +316,9 @@ fn middle_man_disabled_returns_none() {
 fn middle_man_enabled_loads_ca() {
     let ca = Ca::generate().expect("generate CA");
     let config = test_config(&ca, "example.com", true);
-    let middle_man = MiddleMan::new(&config).expect("middle man").expect("enabled");
+    let middle_man = MiddleMan::new(&config)
+        .expect("middle man")
+        .expect("enabled");
     assert!(middle_man.insecure_skip_verify);
     assert!(middle_man.hostname_filter.allow("example.com", "443"));
     assert!(!middle_man.hostname_filter.allow("other.com", "443"));
@@ -317,7 +328,9 @@ fn middle_man_enabled_loads_ca() {
 async fn handle_tls_skips_hosts_outside_the_filter() {
     let ca = Ca::generate().expect("generate CA");
     let config = test_config(&ca, "example.com", true);
-    let middle_man = MiddleMan::new(&config).expect("middle man").expect("enabled");
+    let middle_man = MiddleMan::new(&config)
+        .expect("middle man")
+        .expect("enabled");
 
     let (client_side, l_side) = tokio::io::duplex(1024);
     let (r_side, server_side) = tokio::io::duplex(1024);
@@ -347,12 +360,17 @@ async fn handle_tls_skips_hosts_outside_the_filter() {
 async fn handle_tls_intercepts_and_forwards_plaintext() {
     let ca = Arc::new(Ca::generate().expect("generate CA"));
     let config = test_config(&ca, "example.com", true);
-    let middle_man = MiddleMan::new(&config).expect("middle man").expect("enabled");
+    let middle_man = MiddleMan::new(&config)
+        .expect("middle man")
+        .expect("enabled");
 
     // Upstream TLS server presenting a leaf certificate signed by the CA.
     let upstream_manager = CertManager::new(ca.clone());
-    let upstream_acceptor =
-        TlsAcceptor::from(upstream_manager.get_certificate_for_host("example.com").expect("leaf"));
+    let upstream_acceptor = TlsAcceptor::from(
+        upstream_manager
+            .get_certificate_for_host("example.com")
+            .expect("leaf"),
+    );
 
     let (client_app, middle_client) = tokio::io::duplex(256 * 1024);
     let (middle_server, upstream_app) = tokio::io::duplex(256 * 1024);
@@ -447,7 +465,10 @@ async fn handle_tls_intercepts_and_forwards_plaintext() {
     let response = client.await.expect("client task");
     upstream.await.expect("upstream task");
     let text = String::from_utf8_lossy(&response);
-    assert!(text.contains("HTTP/1.1 200 OK"), "unexpected response: {text}");
+    assert!(
+        text.contains("HTTP/1.1 200 OK"),
+        "unexpected response: {text}"
+    );
 }
 
 // A tiny block_on for sync tests that need to await.
@@ -501,7 +522,8 @@ fn encoded_p12_has_no_friendly_name() {
     // `friendlyName` is a BMPString; `UA3F` would appear as UTF-16BE.
     let friendly_name = [0x00, b'U', 0x00, b'A', 0x00, b'3', 0x00, b'F'];
     assert!(
-        !der.windows(friendly_name.len()).any(|window| window == friendly_name),
+        !der.windows(friendly_name.len())
+            .any(|window| window == friendly_name),
         "Go's pkcs12.Modern encoder writes no friendlyName"
     );
 }

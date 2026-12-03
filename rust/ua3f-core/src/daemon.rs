@@ -178,10 +178,7 @@ pub fn is_package_installed(package: &str) -> bool {
     }
 
     if is_command_available("apk") {
-        if let Ok(output) = Command::new("apk")
-            .args(["info", "-e", package])
-            .output()
-        {
+        if let Ok(output) = Command::new("apk").args(["info", "-e", package]).output() {
             return String::from_utf8_lossy(&output.stdout).contains(package);
         }
         return false;
@@ -286,10 +283,12 @@ pub fn get_group_id(group_name: &str) -> Result<u32, DaemonError> {
     for line in content.lines() {
         let parts: Vec<&str> = line.split(':').collect();
         if parts.len() >= 3 && parts[0] == group_name {
-            return parts[2].parse::<u32>().map_err(|source| DaemonError::GroupIdParse {
-                group: group_name.to_string(),
-                source,
-            });
+            return parts[2]
+                .parse::<u32>()
+                .map_err(|source| DaemonError::GroupIdParse {
+                    group: group_name.to_string(),
+                    source,
+                });
         }
     }
     Err(DaemonError::GroupNotFound(group_name.to_string()))
