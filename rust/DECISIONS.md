@@ -245,9 +245,10 @@ the netlink helper/desync), so `ua3f-api` does not depend on crates that are
 not ported yet. Reloading is injected as a `ConfigLoader` closure (the CLI
 builds it from the same settings sources), replacing the global viper reload.
 `/logs` streams `log::Broadcaster` messages: WebSocket when the client
-upgrades, otherwise a chunked `text/plain` body (Go's two paths); the blocking
-`std::sync::mpsc` receiver is drained on a `spawn_blocking` thread into a
-tokio channel.
+upgrades, otherwise a chunked `text/plain` body (Go's two paths); the
+`std::sync::mpsc` receiver is drained by a lightweight Tokio task (`try_recv`
+plus a 25 ms poll) into a Tokio channel, so `/logs` clients do not consume
+blocking-pool threads.
 
 ## A18. MitM: `openssl` for certificates, `rustls` for TLS
 
@@ -547,7 +548,8 @@ the differences below remain deliberate or library-limited.
   differently even though fancy-regex supports x-mode.
 * **Cross-host redirect auth**: ureq's `SameHost` keeps `Authorization` only
   for an exact host and a same-or-more-secure scheme; Go also forwards it to
-  subdomains and keeps `Cookie`/`Cookie2` across redirects.
+  subdomains, keeps it on an HTTPS→HTTP same-host downgrade, and keeps
+  `Cookie`/`Cookie2` across redirects.
 * **URL dot segments**: `url::Url` normalizes `.`/`..` path segments; Go sends
   the path as written by `RequestURI`.
 * **Trailer cap scope**: the 16 KiB trailer cap is global. Go's plain HTTP
