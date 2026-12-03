@@ -181,8 +181,14 @@ impl Ca {
 
     /// `DecodeP12`.
     pub fn decode_p12(p12_base64: &str, passphrase: &str) -> Result<Self, MitmError> {
+        // Go's `base64.StdEncoding` ignores CR/LF; Rust's STANDARD engine does
+        // not, so strip them first (spaces stay invalid).
+        let compact: String = p12_base64
+            .chars()
+            .filter(|ch| *ch != '\r' && *ch != '\n')
+            .collect();
         let data = base64::engine::general_purpose::STANDARD
-            .decode(p12_base64)
+            .decode(&compact)
             .map_err(|error| MitmError::Base64(error.to_string()))?;
         let pkcs12 = openssl::pkcs12::Pkcs12::from_der(&data)
             .map_err(|error| MitmError::DecodePkcs12(error.to_string()))?;
@@ -923,7 +929,7 @@ fn build_connector(insecure_skip_verify: bool) -> Result<TlsConnector, MitmError
     let config = if insecure_skip_verify {
         rustls::ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification::new()))
             .with_no_client_auth()
     } else {
         let mut roots = RootCertStore::empty();
@@ -940,9 +946,21 @@ fn build_connector(insecure_skip_verify: bool) -> Result<TlsConnector, MitmError
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-/// `InsecureSkipVerify: true`: accepts any server certificate.
+/// `InsecureSkipVerify: true`: accepts any server certificate, but still
+/// verifies the TLS handshake signature like Go's `crypto/tls` does.
 #[derive(Debug)]
-struct NoCertificateVerification;
+struct NoCertificateVerification {
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl NoCertificateVerification {
+    fn new() -> Self {
+        let provider = rustls::crypto::ring::default_provider();
+        Self {
+            algorithms: provider.signature_verification_algorithms,
+        }
+    }
+}
 
 impl ServerCertVerifier for NoCertificateVerification {
     fn verify_server_cert(
@@ -958,35 +976,24 @@ impl ServerCertVerifier for NoCertificateVerification {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-        ]
+        self.algorithms.supported_schemes()
     }
 }
 

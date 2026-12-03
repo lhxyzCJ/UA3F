@@ -290,6 +290,26 @@ fn encode_decode_p12_roundtrip() {
 }
 
 #[test]
+fn decode_p12_ignores_crlf_like_go_base64() {
+    let ca = Ca::generate().expect("generate CA");
+    let encoded = ca.encode_p12("secret-pass").expect("encode p12");
+    // Go's base64.StdEncoding ignores CR/LF; wrap the payload at 64 columns.
+    let wrapped = encoded
+        .as_bytes()
+        .chunks(64)
+        .map(|chunk| std::str::from_utf8(chunk).expect("ascii"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+
+    let decoded = Ca::decode_p12(&wrapped, "secret-pass").expect("decode p12");
+    assert_eq!(
+        decoded.cert_der().expect("der"),
+        ca.cert_der().expect("der"),
+        "decoded CA certificate should match"
+    );
+}
+
+#[test]
 fn decode_p12_rejects_wrong_passphrase() {
     let ca = Ca::generate().expect("generate CA");
     let encoded = ca.encode_p12("right-pass").expect("encode p12");

@@ -502,6 +502,32 @@ fn cert_without_subcommand_prints_help_to_stdout() {
 }
 
 #[test]
+fn bare_cert_and_completion_help_ignore_missing_config() {
+    for args in [vec!["cert"], vec!["completion"]] {
+        let output = ua3f_command()
+            .env("UA3F_CONFIG", "/definitely/not/here.yaml")
+            .args(&args)
+            .output()
+            .expect("run ua3f");
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert!(
+            stdout(&output).contains("Usage:"),
+            "{args:?}: {}",
+            stdout(&output)
+        );
+    }
+
+    // A runnable subcommand still merges the config file first.
+    let output = ua3f_command()
+        .env("UA3F_CONFIG", "/definitely/not/here.yaml")
+        .args(["cert", "generate"])
+        .output()
+        .expect("run ua3f");
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stderr(&output).contains("ua3f:"), "{}", stderr(&output));
+}
+
+#[test]
 fn cert_generate_ignores_config_and_accepts_empty_output() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = dir.path().join("bad.yaml");

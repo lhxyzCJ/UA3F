@@ -52,6 +52,8 @@ const API_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const LOGS_STREAM_DEADLINE: Duration = Duration::from_secs(30);
 /// Go sets a per-message 10 s write deadline on `/logs` WebSockets.
 const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the async `/logs` forwarders poll the sync broadcaster queue.
+const LOG_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Loads a fresh [`Config`] from the same sources the process started with
 /// (`config.ReloadFromFile` in Go).
@@ -134,25 +136,16 @@ impl ApiState {
         }
     }
 
-    pub fn set_server(&self, server: SharedServer) {
-        *self
-            .server
-            .try_lock()
-            .expect("server handle not set during startup") = Some(server);
+    pub async fn set_server(&self, server: SharedServer) {
+        *self.server.lock().await = Some(server);
     }
 
-    pub fn set_desync(&self, desync: SharedRestartable) {
-        *self
-            .desync
-            .try_lock()
-            .expect("desync handle not set during startup") = Some(desync);
+    pub async fn set_desync(&self, desync: SharedRestartable) {
+        *self.desync.lock().await = Some(desync);
     }
 
-    pub fn set_helper(&self, helper: SharedRestartable) {
-        *self
-            .helper
-            .try_lock()
-            .expect("helper handle not set during startup") = Some(helper);
+    pub async fn set_helper(&self, helper: SharedRestartable) {
+        *self.helper.lock().await = Some(helper);
     }
 }
 
@@ -345,15 +338,25 @@ fn listen_backlog_from(path: &str) -> i32 {
 }
 
 /// Binds like `net.Listen("tcp", addr)`: `SO_REUSEADDR` plus the host
-/// `somaxconn` backlog, not the std/mio default of 128.
+/// `somaxconn` backlog, not the std/mio default of 128. Every resolved
+/// address is tried until one binds and listens; the last error wins.
 fn bind_listener_sync(addr: &str) -> io::Result<std::net::TcpListener> {
-    let mut addresses = addr.to_socket_addrs()?;
-    let address = addresses.next().ok_or_else(|| {
+    let mut last_error: Option<io::Error> = None;
+    for address in addr.to_socket_addrs()? {
+        match bind_address_sync(address) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("no socket address for {addr}"),
         )
-    })?;
+    }))
+}
+
+fn bind_address_sync(address: SocketAddr) -> io::Result<std::net::TcpListener> {
     let domain = if address.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -1334,18 +1337,23 @@ fn handle_chunked(state: Arc<ApiState>) -> Response {
     // `/logs` stream ends after that long rather than running until the client
     // disconnects.
     let deadline = std::time::Instant::now() + LOGS_STREAM_DEADLINE;
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         while std::time::Instant::now() < deadline
             && !shutting_down.load(std::sync::atomic::Ordering::SeqCst)
         {
-            match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
+            if tx.is_closed() {
+                break;
+            }
+            match receiver.try_recv() {
                 Ok(message) => {
                     if tx.send(Ok(Bytes::from(message))).is_err() {
                         break;
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(LOG_POLL_INTERVAL).await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             }
         }
     });
@@ -1378,16 +1386,21 @@ fn spawn_broadcast_forwarder(
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let receiver = broadcaster.subscribe();
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         while !shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
-            match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
+            if tx.is_closed() {
+                break;
+            }
+            match receiver.try_recv() {
                 Ok(message) => {
                     if tx.send(message).is_err() {
                         break;
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(LOG_POLL_INTERVAL).await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             }
         }
     });
@@ -1591,7 +1604,7 @@ mod tests {
         }
     }
 
-    fn stub_state_with_rewriter() -> (Arc<ApiState>, Arc<AtomicUsize>) {
+    async fn stub_state_with_rewriter() -> (Arc<ApiState>, Arc<AtomicUsize>) {
         let cfg = rule_config();
         let state = test_state(cfg.clone());
         let restarts = Arc::new(AtomicUsize::new(0));
@@ -1600,7 +1613,7 @@ mod tests {
             rewriter: Some(rewriter),
             restarts: restarts.clone(),
         })));
-        state.set_server(server);
+        state.set_server(server).await;
         (state, restarts)
     }
 
@@ -1656,7 +1669,7 @@ mod tests {
 
     #[tokio::test]
     async fn rules_endpoints_return_the_rewriter_rules() {
-        let (state, _) = stub_state_with_rewriter();
+        let (state, _) = stub_state_with_rewriter().await;
         let (status, value) = get_json(state.clone(), "/rules").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["header"].as_array().unwrap().len(), 1);
@@ -1681,7 +1694,7 @@ mod tests {
             rewriter: Some(rewriter),
             restarts: Arc::new(AtomicUsize::new(0)),
         })));
-        state.set_server(server);
+        state.set_server(server).await;
         state
     }
 
@@ -1912,7 +1925,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_reloads_config_and_restarts_the_server() {
-        let (state, restarts) = stub_state_with_rewriter();
+        let (state, restarts) = stub_state_with_rewriter().await;
         let new_cfg = Config {
             port: 9999,
             ..Default::default()
@@ -1939,7 +1952,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_without_loader_is_an_error() {
-        let (state, _) = stub_state_with_rewriter();
+        let (state, _) = stub_state_with_rewriter().await;
         let response = router(state)
             .oneshot(
                 HttpRequest::builder()
@@ -2115,7 +2128,7 @@ mod tests {
             rewriter: Some(Arc::new(PanicRewriter)),
             restarts: Arc::new(AtomicUsize::new(0)),
         })));
-        state.set_server(server);
+        state.set_server(server).await;
 
         let response = send(
             state.clone(),

@@ -46,7 +46,13 @@ impl<T: Server + Restartable + 'static> Restartable for Registered<T> {
         let mut server = guard.take().ok_or_else(|| {
             ServerError::Message("registered server already consumed".to_string())
         })?;
-        Restartable::restart(&mut server, cfg)
+        match Restartable::restart(&mut server, cfg) {
+            Ok(restarted) => Ok(restarted),
+            Err(error) => {
+                *guard = Some(server);
+                Err(error)
+            }
+        }
     }
 
     fn close(&mut self) -> Result<(), ServerError> {
@@ -91,29 +97,32 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
-    // Go's `initConfig` runs before the version/generate-config/cert handling:
-    // it reads and merges the config file but performs no type conversion or
-    // validation. A configured-but-unreadable or malformed file stays fatal,
-    // while a readable file with invalid values cannot block `-v`, `-g` or
-    // `cert`.
+    // Cobra prints help for a non-runnable parent command (`cert`,
+    // `completion`) without running `OnInitialize` (`initConfig`), so these
+    // must not touch the config file. Every runnable command still loads the
+    // config first: Go's `initConfig` runs before `runRoot` (`-v`, `-g`) and
+    // before a `cert` subcommand's `RunE`.
+    if let Some(command) = &cli.command {
+        match command {
+            Commands::Cert { command: None } => return print_cert_help(),
+            Commands::Completion { shell: None } => return print_completion_help(),
+            _ => {}
+        }
+    }
+    // `initConfig` reads and merges the config file but performs no type
+    // conversion or validation. A configured-but-unreadable or malformed file
+    // stays fatal, while a readable file with invalid values cannot block
+    // `-v`, `-g` or a `cert` subcommand.
     let settings = cli.settings().map_err(|error| error.to_string())?;
     if let Some(command) = &cli.command {
         match command {
-            Commands::Cert { command } => {
-                return match command {
-                    Some(command) => run_cert_command(command),
-                    None => print_cert_help(),
-                };
+            Commands::Cert { command: Some(command) } => return run_cert_command(command),
+            Commands::Completion { shell: Some(shell) } => {
+                print!("{}", completion_script(*shell));
+                return Ok(());
             }
-            Commands::Completion { shell } => {
-                return match shell {
-                    Some(shell) => {
-                        print!("{}", completion_script(*shell));
-                        Ok(())
-                    }
-                    None => print_completion_help(),
-                };
-            }
+            // Handled above before the config was loaded.
+            Commands::Cert { command: None } | Commands::Completion { shell: None } => {}
         }
     }
     if cli.version.unwrap_or(false) {
@@ -151,7 +160,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     // `apiSrv.Helper` before `Helper.Start`).
     let (helper_handle, helper_state) = Registered::new(new_netlink_server(Arc::new(cfg.clone())));
     let helper: SharedRestartable = Arc::new(AsyncMutex::new(Box::new(helper_handle)));
-    api.state().set_helper(helper);
+    api.state().set_helper(helper).await;
     let helper_start = match helper_state.lock() {
         Ok(mut guard) => match guard.as_mut() {
             Some(server) => Server::start(server),
@@ -169,7 +178,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     // `start` for the same rollback reason as the helper.
     let (desync_handle, desync_state) = Registered::new(new_desync_server(Arc::new(cfg.clone())));
     let desync: SharedRestartable = Arc::new(AsyncMutex::new(Box::new(desync_handle)));
-    api.state().set_desync(desync);
+    api.state().set_desync(desync).await;
     let desync_start = match desync_state.lock() {
         Ok(mut guard) => match guard.as_mut() {
             Some(server) => Server::start(server),
@@ -191,7 +200,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
     };
     let server: SharedServer = Arc::new(AsyncMutex::new(server));
-    api.state().set_server(server.clone());
+    api.state().set_server(server.clone()).await;
     {
         let mut guard = server.lock().await;
         if let Err(error) = guard.start() {
@@ -297,6 +306,25 @@ mod tests {
         let (component, starts, closes) = fake();
         let (mut registered, _state) = Registered::new(component);
         // `close_system` runs this after a failed start.
+        registered.close().expect("close");
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_restart_keeps_the_registered_component_closable() {
+        let (component, starts, closes) = fake();
+        let (mut registered, _state) = Registered::new(component);
+        for _ in 0..2 {
+            let error = match registered.restart(&Config::default()) {
+                Ok(_) => panic!("restart should fail"),
+                Err(error) => error,
+            };
+            // The original server is put back after each failure, not left
+            // consumed ("already consumed" on the next attempt).
+            assert_eq!(error.to_string(), "not used");
+        }
+        // `close_system` still reaches the component.
         registered.close().expect("close");
         assert_eq!(starts.load(Ordering::SeqCst), 0);
         assert_eq!(closes.load(Ordering::SeqCst), 1);
