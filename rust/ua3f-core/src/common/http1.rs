@@ -338,7 +338,7 @@ impl<S: AsyncRead + Unpin> Http1Reader<S> {
         let mut actual = HeaderMap::new();
         let mut bytes_read = 0usize;
         loop {
-            let line = self.read_chunk_line(CHUNK_LINE_BYTES - 2).await?;
+            let line = self.read_chunk_line(MAX_TRAILER_BYTES).await?;
             bytes_read = bytes_read.saturating_add(line.len() + 2);
             if bytes_read > MAX_TRAILER_BYTES {
                 return Err(Http1Error::InvalidChunked(
@@ -650,7 +650,7 @@ impl<S: AsyncRead + Unpin> BodyReader<'_, S> {
                     return Ok(Some(terminator));
                 }
                 BodyState::Trailers { mut bytes_read } => {
-                    let line = self.reader.read_chunk_line(CHUNK_LINE_BYTES - 2).await?;
+                    let line = self.reader.read_chunk_line(MAX_TRAILER_BYTES).await?;
                     bytes_read = bytes_read.saturating_add(line.len() + 2);
                     if bytes_read > MAX_TRAILER_BYTES {
                         return Err(Http1Error::InvalidChunked(

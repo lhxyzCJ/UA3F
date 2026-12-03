@@ -549,6 +549,10 @@ the differences below remain deliberate or library-limited.
   subdomains and keeps `Cookie`/`Cookie2` across redirects.
 * **URL dot segments**: `url::Url` normalizes `.`/`..` path segments; Go sends
   the path as written by `RequestURI`.
+* **Trailer cap scope**: the 16 KiB trailer cap is global. Go's plain HTTP
+  proxy uses 4 KiB net/http readers, so a 4-16 KiB trailer block is accepted on
+  that path here but rejected by Go; the block is fully consumed, so framing
+  stays aligned.
 * **Redirect fallback latency**: addresses are tried sequentially rather than
   with Go `net.Dialer`'s 300 ms IPv4/IPv6 Happy Eyeballs race, so a blackholed
   first address can delay a redirect longer.

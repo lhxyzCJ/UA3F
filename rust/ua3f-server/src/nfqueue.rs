@@ -467,10 +467,36 @@ impl std::fmt::Debug for NfqueueServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ua3f_netfilter::MockRunner;
+    use ua3f_netfilter::{MockRunner, RunOutput};
+
+    fn responder(
+        listing: &'static str,
+    ) -> impl Fn(&str, &[String], Option<&str>) -> std::io::Result<RunOutput> + Send + Sync + 'static
+    {
+        move |program, args, _| {
+            let stdout = if program == "ipset" && args.len() == 1 && args[0] == "--version" {
+                "ipset v7.15, protocol version: 7".to_string()
+            } else if program == "iptables"
+                && args.len() == 4
+                && args[0] == "-t"
+                && args[1] == TABLE
+                && args[2] == "-S"
+                && args[3] == JUMP_POINT
+            {
+                listing.to_string()
+            } else {
+                String::new()
+            };
+            Ok(RunOutput {
+                status: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        }
+    }
 
     fn build() -> (NfqueueServer, Arc<MockRunner>) {
-        let mock = Arc::new(MockRunner::new());
+        let mock = Arc::new(MockRunner::new().with_responder(responder("")));
         let runner: Arc<dyn Runner> = mock.clone();
         let cfg = Config {
             port: 1127,
@@ -517,9 +543,9 @@ mod tests {
 
     #[test]
     fn jump_is_inserted_before_existing_helper_rules() {
-        let mock = Arc::new(MockRunner::new().with_stdout(
+        let mock = Arc::new(MockRunner::new().with_responder(responder(
             "-P POSTROUTING ACCEPT\n-A POSTROUTING -p tcp -j NFQUEUE --queue-num 10301 --queue-bypass\n",
-        ));
+        )));
         let runner: Arc<dyn Runner> = mock.clone();
         let cfg = Config {
             port: 1127,
