@@ -42,8 +42,8 @@ const CHUNK_LINE_BYTES: usize = 4096;
 /// Go's `chunkedReader` excess-overhead limit.
 const CHUNK_OVERHEAD_LIMIT: i64 = 16 * 1024;
 /// Go limits a chunked trailer block to what fits in the reader's buffer
-/// (`seeUpcomingDoubleCRLF`); use a fixed 4 KiB cap.
-const MAX_TRAILER_BYTES: usize = 4096;
+/// (`seeUpcomingDoubleCRLF`); UA3F's Go servers use a 16 KiB bufio reader.
+const MAX_TRAILER_BYTES: usize = 16 * 1024;
 
 /// Errors raised while reading or writing HTTP/1.1 messages.
 #[derive(Debug, thiserror::Error)]
@@ -232,15 +232,20 @@ impl<S: AsyncRead + Unpin> Http1Reader<S> {
         }
     }
 
-    /// Reads the raw head (start line + headers, including the final CRLF).
+    /// Reads a message head (start line + headers) and returns it with CRLF
+    /// line endings.
+    ///
+    /// Go's `net/textproto` accepts bare LF line endings, so the header block
+    /// may end with `\n\n` or a mixture of `\n` and `\r\n` terminators. The raw
+    /// bytes are consumed up to the terminator and normalized to CRLF for the
+    /// parsers below.
     pub async fn read_head(&mut self) -> Result<Vec<u8>, Http1Error> {
         loop {
-            if let Some(index) = find_double_crlf(self.buffered()) {
-                let end = index + 4;
+            if let Some(end) = find_head_terminator(self.buffered()) {
                 if end > self.max_head_bytes {
                     return Err(Http1Error::HeadersTooLarge(self.max_head_bytes));
                 }
-                let head = self.buffered()[..end].to_vec();
+                let head = normalize_line_endings(&self.buffered()[..end]);
                 self.consume(end);
                 return Ok(head);
             }
@@ -1881,6 +1886,47 @@ fn find_crlf(haystack: &[u8]) -> Option<usize> {
     haystack.windows(2).position(|window| window == b"\r\n")
 }
 
-fn find_double_crlf(haystack: &[u8]) -> Option<usize> {
-    haystack.windows(4).position(|window| window == b"\r\n\r\n")
+/// Returns the end (exclusive) of a message head: the first blank line
+/// terminated by LF, CRLF, or a mixture of both.
+fn find_head_terminator(haystack: &[u8]) -> Option<usize> {
+    let mut line_start = 0;
+    while line_start < haystack.len() {
+        let lf = line_start
+            + haystack[line_start..]
+                .iter()
+                .position(|&byte| byte == b'\n')?;
+        let line_end = if lf > line_start && haystack[lf - 1] == b'\r' {
+            lf - 1
+        } else {
+            lf
+        };
+        if line_end == line_start {
+            return Some(lf + 1);
+        }
+        line_start = lf + 1;
+    }
+    None
+}
+
+/// Rewrites bare LF line endings as CRLF, leaving existing CRLF pairs intact.
+fn normalize_line_endings(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        match raw[index] {
+            b'\r' if raw.get(index + 1) == Some(&b'\n') => {
+                out.extend_from_slice(b"\r\n");
+                index += 2;
+            }
+            b'\n' => {
+                out.extend_from_slice(b"\r\n");
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    out
 }

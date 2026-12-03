@@ -4,7 +4,7 @@
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
@@ -448,7 +448,7 @@ fn join_host_port(host: &str, port: &str) -> String {
 pub fn decode_body(body: &[u8], encoding: &str) -> io::Result<Vec<u8>> {
     match encoding.to_ascii_lowercase().as_str() {
         "gzip" => {
-            let mut decoder = GzDecoder::new(body);
+            let mut decoder = MultiGzDecoder::new(body);
             let mut decoded = Vec::new();
             decoder.read_to_end(&mut decoded)?;
             Ok(decoded)

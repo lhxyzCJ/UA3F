@@ -257,6 +257,14 @@ fn test_decode_body_variants() {
 }
 
 #[test]
+fn test_decode_body_gzip_concatenated_members() {
+    let mut encoded = encode_body(b"first", "gzip").unwrap();
+    encoded.extend_from_slice(&encode_body(b"second", "gzip").unwrap());
+
+    assert_eq!(decode_body(&encoded, "gzip").unwrap(), b"firstsecond");
+}
+
+#[test]
 fn test_metadata_log_fields() {
     let mut metadata = metadata_with_request("http://example.com/path", "example.com");
     metadata.request.as_mut().unwrap().remote_addr = "10.0.0.9:1111".to_string();

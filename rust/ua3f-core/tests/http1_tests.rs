@@ -112,6 +112,27 @@ async fn read_request_with_content_length_body() {
 }
 
 #[tokio::test]
+async fn read_request_accepts_lf_and_mixed_line_endings() {
+    let cases: [&[u8]; 4] = [
+        b"POST /x HTTP/1.1\nHost: example.com\nContent-Length: 5\n\nhello",
+        b"POST /x HTTP/1.1\r\nHost: example.com\nContent-Length: 5\r\n\nhello",
+        b"POST /x HTTP/1.1\nHost: example.com\r\nContent-Length: 5\n\r\nhello",
+        b"POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello",
+    ];
+    for raw in cases {
+        let mut reader = reader(raw);
+        let request = read_request(&mut reader)
+            .await
+            .expect("read")
+            .expect("request");
+        assert_eq!(request.method, Method::POST);
+        assert_eq!(request.request_uri(), "/x");
+        assert_eq!(request.host, "example.com");
+        assert_eq!(request.body.as_deref(), Some(b"hello".as_slice()));
+    }
+}
+
+#[tokio::test]
 async fn read_request_with_chunked_body() {
     let raw = b"POST /submit HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
     let mut reader = reader(raw);
@@ -187,6 +208,23 @@ async fn read_response_content_length() {
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.version, Version::HTTP_11);
     assert_eq!(response.body.as_deref(), Some(b"hello".as_slice()));
+}
+
+#[tokio::test]
+async fn read_response_accepts_lf_and_mixed_line_endings() {
+    let cases: [&[u8]; 4] = [
+        b"HTTP/1.1 200 OK\nContent-Type: text/plain\nContent-Length: 5\n\nhello",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\nContent-Length: 5\r\n\nhello",
+        b"HTTP/1.1 200 OK\nContent-Type: text/plain\r\nContent-Length: 5\n\r\nhello",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+    ];
+    for raw in cases {
+        let mut reader = reader(raw);
+        let response = read_response(&mut reader, false).await.expect("read");
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.status_text, "OK");
+        assert_eq!(response.body.as_deref(), Some(b"hello".as_slice()));
+    }
 }
 
 #[tokio::test]
@@ -851,10 +889,24 @@ async fn excessive_chunk_extension_overhead_is_rejected() {
 }
 
 #[tokio::test]
+async fn trailer_block_between_4_kib_and_16_kib_is_accepted() {
+    let mut raw =
+        Vec::from(&b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"[..]);
+    for index in 0..500 {
+        raw.extend_from_slice(format!("X-Trailer-{index}: value\r\n").as_bytes());
+    }
+    raw.extend_from_slice(b"\r\n");
+    let mut reader = Http1Reader::new(BytesReader::new(&raw));
+    let request = read_request(&mut reader).await.expect("trailer block");
+    assert!(request.body.is_some());
+    assert!(reader.buffered().is_empty());
+}
+
+#[tokio::test]
 async fn oversized_trailer_block_is_rejected() {
     let mut raw =
         Vec::from(&b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"[..]);
-    for index in 0..300 {
+    for index in 0..1400 {
         raw.extend_from_slice(format!("X-Trailer-{index}: value\r\n").as_bytes());
     }
     raw.extend_from_slice(b"\r\n");
