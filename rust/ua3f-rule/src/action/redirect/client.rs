@@ -19,7 +19,7 @@ use flate2::read::MultiGzDecoder;
 use http::{header, HeaderMap, HeaderValue};
 use ua3f_core::common::http1::{response_body_allowed, serialize_response};
 use ua3f_core::common::{ConnLink, HttpRequest, HttpResponse};
-use ureq3::config::Config;
+use ureq3::config::{Config, RedirectAuthHeaders};
 use ureq3::tls::{Certificate, RootCerts, TlsConfig};
 use ureq3::unversioned::resolver::DefaultResolver;
 use ureq3::unversioned::transport::{
@@ -342,6 +342,7 @@ fn build_agent() -> Agent {
         .proxy(None)
         .http_status_as_error(false)
         .max_redirects(10)
+        .redirect_auth_headers(RedirectAuthHeaders::SameHost)
         .tls_config(tls)
         .build();
 
@@ -401,10 +402,9 @@ impl<In: Transport> Connector<In> for MarkedTcpConnector {
                         timeout_read: None,
                     })));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    last_error = Some(error);
-                }
-                Err(error) => return Err(UreqError::Io(error)),
+                // Go's `net.Dialer` tries every resolved address and reports
+                // the last failure; only the successful dial is returned.
+                Err(error) => last_error = Some(error),
             }
         }
 

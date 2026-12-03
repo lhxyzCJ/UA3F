@@ -2,7 +2,7 @@
 //! remote URL as suffix. The list loads asynchronously, like the Go code.
 //!
 //! The remote loader mirrors Go's `http.Get` defaults: `HTTP_PROXY` /
-//! `HTTPS_PROXY` / `ALL_PROXY` with `NO_PROXY`, up to ten redirects, and the
+//! `HTTPS_PROXY` with `NO_PROXY`, up to ten redirects, and the
 //! `Go-http-client/1.1` user agent. The list parser works on bytes with Go's
 //! 64 KiB scanner token limit and keeps invalid UTF-8 intact.
 
@@ -158,8 +158,8 @@ fn load_from_url(url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Go's `http.ProxyFromEnvironment` selection: the scheme-specific variable
-/// first, then `ALL_PROXY`; an HTTPS URL never falls back to `HTTP_PROXY` (or
-/// vice versa). `NO_PROXY` and the built-in localhost/loopback bypass apply.
+/// only; an HTTPS URL never falls back to `HTTP_PROXY` (or vice versa).
+/// `NO_PROXY` and the built-in localhost/loopback bypass apply.
 fn proxy_for_url(url: &Url) -> Option<String> {
     let host = match url.host()? {
         Host::Domain(domain) => domain.to_ascii_lowercase(),
@@ -175,7 +175,7 @@ fn proxy_for_url(url: &Url) -> Option<String> {
         "http" => &["HTTP_PROXY", "http_proxy"],
         _ => return None,
     };
-    let proxy = env_value(scheme_names).or_else(|| env_value(&["ALL_PROXY", "all_proxy"]))?;
+    let proxy = env_value(scheme_names)?;
     Some(normalize_proxy_url(&proxy))
 }
 
@@ -240,11 +240,22 @@ fn no_proxy_matches(no_proxy: &str, host: &str, port: u16) -> bool {
             }
             continue;
         }
-        let entry_host = entry_host.trim_start_matches('.').to_ascii_lowercase();
+        let entry_host = entry_host.to_ascii_lowercase();
         if entry_host.is_empty() {
             continue;
         }
-        if host.eq_ignore_ascii_case(&entry_host) || host.ends_with(&format!(".{entry_host}")) {
+        // Go normalizes `*.example.com` to `.example.com`. A leading dot
+        // matches subdomains only; a plain name also matches the bare host.
+        let (pattern, match_host) = if let Some(rest) = entry_host.strip_prefix("*.") {
+            (format!(".{rest}"), false)
+        } else if entry_host.starts_with('.') {
+            (entry_host, false)
+        } else {
+            (format!(".{entry_host}"), true)
+        };
+        if host.to_ascii_lowercase().ends_with(&pattern)
+            || (match_host && host.eq_ignore_ascii_case(&pattern[1..]))
+        {
             return true;
         }
     }
@@ -382,12 +393,23 @@ mod tests {
     #[test]
     fn no_proxy_entries_match_like_go() {
         assert!(no_proxy_matches("example.com", "www.example.com", 80));
-        assert!(no_proxy_matches(".example.com", "example.com", 80));
         assert!(no_proxy_matches("example.com:8080", "example.com", 8080));
         assert!(!no_proxy_matches("example.com:8080", "example.com", 80));
         assert!(no_proxy_matches("10.0.0.0/8", "10.1.2.3", 443));
         assert!(no_proxy_matches("*.local, localhost", "localhost", 80));
         assert!(!no_proxy_matches("badexample.com", "example.com", 80));
+    }
+
+    #[test]
+    fn no_proxy_domain_patterns_match_like_go() {
+        // A leading dot (or `*.`) matches subdomains only.
+        assert!(!no_proxy_matches(".example.com", "example.com", 80));
+        assert!(no_proxy_matches(".example.com", "www.example.com", 80));
+        assert!(!no_proxy_matches("*.example.com", "example.com", 80));
+        assert!(no_proxy_matches("*.example.com", "www.example.com", 80));
+        // A plain name matches the bare host and subdomains.
+        assert!(no_proxy_matches("example.com", "example.com", 80));
+        assert!(no_proxy_matches("example.com", "www.example.com", 80));
     }
 
     #[test]
@@ -422,9 +444,16 @@ mod tests {
         );
 
         std::env::set_var("ALL_PROXY", "http://all.test:8080");
+        // Go's `httpproxy` reads only HTTP_PROXY/HTTPS_PROXY/NO_PROXY.
         assert_eq!(
             proxy_for_url(&Url::parse("https://example.com/list").unwrap()),
-            Some("http://all.test:8080".to_string())
+            None
+        );
+
+        std::env::set_var("HTTPS_PROXY", "http://secure.test:3128");
+        assert_eq!(
+            proxy_for_url(&Url::parse("https://example.com/list").unwrap()),
+            Some("http://secure.test:3128".to_string())
         );
 
         std::env::set_var("NO_PROXY", "example.com");
