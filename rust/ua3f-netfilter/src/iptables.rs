@@ -44,6 +44,28 @@ pub const IPT_RULE_IGNORE_PORTS: &[&str] = &[
     "RETURN",
 ];
 
+/// Minimum `ipset` major version accepted by Go's `ipset.Check`.
+const IPSET_MIN_MAJOR_VERSION: u32 = 6;
+
+/// Parses the major version from an `ipset --version` line such as
+/// `ipset v7.15, protocol version: 7`.
+fn parse_ipset_major_version(output: &str) -> Option<u32> {
+    let (_, rest) = output.split_once('v')?;
+    let (major, _) = rest.split_once('.')?;
+    major.parse().ok()
+}
+
+/// Whether `ipset --version` reports a supported version. The binary may print
+/// its version to stdout or stderr.
+fn ipset_version_supported(output: &RunOutput) -> bool {
+    if !output.success() {
+        return false;
+    }
+    parse_ipset_major_version(&output.stdout)
+        .or_else(|| parse_ipset_major_version(&output.stderr))
+        .is_some_and(|major| major >= IPSET_MIN_MAJOR_VERSION)
+}
+
 /// iptables/ipset command helper.
 pub struct Iptables<'a> {
     runner: &'a Arc<dyn Runner>,
@@ -116,7 +138,7 @@ impl<'a> Iptables<'a> {
     /// Whether the `ipset` binary is usable (`ipset --version`).
     pub fn ipset_check(&self) -> bool {
         match self.runner.run("ipset", &["--version".to_string()]) {
-            Ok(output) => output.success(),
+            Ok(output) => ipset_version_supported(&output),
             Err(_) => false,
         }
     }
@@ -164,7 +186,7 @@ impl<'a> Iptables<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::MockRunner;
+    use crate::runner::{MockRunner, RunOutput};
 
     #[test]
     fn append_renders_iptables_command_with_wait() {
@@ -279,5 +301,42 @@ mod tests {
             assert_eq!(invocation.program, "ipset");
             assert!(!invocation.args.iter().any(|arg| arg == "--wait"));
         }
+    }
+
+    #[test]
+    fn ipset_version_requires_major_six() {
+        let supported = |stdout: &str| {
+            ipset_version_supported(&RunOutput {
+                status: Some(0),
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        };
+        assert!(supported("ipset v7.15, protocol version: 7"));
+        assert!(supported("ipset v6.0, protocol version: 6"));
+        assert!(!supported("ipset v5.4, protocol version: 5"));
+        assert!(!supported("not an ipset version"));
+    }
+
+    #[test]
+    fn ipset_version_reads_stderr_and_requires_success() {
+        let output = RunOutput {
+            status: Some(0),
+            stdout: String::new(),
+            stderr: "ipset v7.15, protocol version: 7".to_string(),
+        };
+        assert!(ipset_version_supported(&output));
+        let output = RunOutput {
+            status: Some(1),
+            stdout: "ipset v7.15, protocol version: 7".to_string(),
+            stderr: String::new(),
+        };
+        assert!(!ipset_version_supported(&output));
+        let output = RunOutput {
+            status: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(!ipset_version_supported(&output));
     }
 }

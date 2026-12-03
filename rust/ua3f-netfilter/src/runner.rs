@@ -70,7 +70,13 @@ impl Runner for SystemRunner {
         {
             use std::io::Write;
             if let Some(mut pipe) = child.stdin.take() {
-                pipe.write_all(stdin.as_bytes())?;
+                if let Err(err) = pipe.write_all(stdin.as_bytes()) {
+                    // The child closed stdin; close our end and reap it before
+                    // reporting the original error.
+                    drop(pipe);
+                    let _ = child.wait();
+                    return Err(err);
+                }
             }
         }
         let output = child.wait_with_output()?;
