@@ -116,7 +116,9 @@ async fn run(cli: Cli) -> Result<(), String> {
     let settings = cli.settings().map_err(|error| error.to_string())?;
     if let Some(command) = &cli.command {
         match command {
-            Commands::Cert { command: Some(command) } => return run_cert_command(command),
+            Commands::Cert {
+                command: Some(command),
+            } => return run_cert_command(command),
             Commands::Completion { shell: Some(shell) } => {
                 print!("{}", completion_script(*shell));
                 return Ok(());

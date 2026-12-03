@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::firewall::NetfilterError;
-use crate::runner::Runner;
+use crate::runner::{RunOutput, Runner};
 
 /// `! -i br-lan -j RETURN`
 pub const IPT_RULE_IGNORE_BR_LAN: &[&str] = &["!", "-i", "br-lan", "-j", "RETURN"];
@@ -186,7 +186,7 @@ impl<'a> Iptables<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::{MockRunner, RunOutput};
+    use crate::runner::MockRunner;
 
     #[test]
     fn append_renders_iptables_command_with_wait() {
