@@ -1,6 +1,10 @@
 name: Regenerate Cargo.lock (temporary)
 
 on:
+  push:
+    branches: [rust]
+    paths:
+      - ".github/workflows/lockfile.yml"
   workflow_dispatch:
 
 permissions:
