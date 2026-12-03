@@ -296,11 +296,8 @@ impl HttpServer {
             } else {
                 socket2::Domain::IPV6
             };
-            let socket = socket2::Socket::new(
-                domain,
-                socket2::Type::STREAM,
-                Some(socket2::Protocol::TCP),
-            )?;
+            let socket =
+                socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
             socket.set_reuse_address(true)?;
             if address.is_ipv6() && address.ip().is_unspecified() {
                 let _ = socket.set_only_v6(false);
